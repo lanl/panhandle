@@ -7,7 +7,7 @@ license = "MIT"
 description = "Panhandle provides the ability to monitor execve syscalls to identify specific interesting user behavior, as well as the ability to monitor specific shells (bash and zsh) on a linux host. Several optional filters enable an administrator to selectively apply criterion to examine desired user behavior. These include UID filtering as well as filtering for the use of specific executables. Specified events are logged for further reporting and/or analysis. Logging options include file or terminal output for selected events."
 
 [dependencies]
-panhandle-common = { path = "../panhandle-common", features = ["user"] }
+panhandle-common = { path = "../panhandle-common" }
 aya.workspace = true
 aya-log = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "net", "signal"] }
@@ -16,7 +16,6 @@ bytes = "1.10.1"
 clap = { version = "4.6.0", features = ["derive"] }
 hostname = "0.4.1"
 reqwest = { version = "0.13.1", features = ["json"] }
-chrono = "0.4.41"
 serde_json = "1.0.150"
 syslog = "7.0.0"
 url = "2.5.7"
@@ -31,6 +30,7 @@ linux-taskstats = "0.7.0"
 yaml_serde = "0.10.7"
 thiserror = "2.0"
 log = "0.4"
+time = { workspace = true }
 
 [build-dependencies]
 aya-build = { workspace = true }

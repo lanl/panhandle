@@ -91,7 +91,7 @@ MATRIX_BIN=""
 if [ "${VERIFY_SKIP_MATRIX:-0}" != "1" ]; then
     echo "=== Building the option matrix ==="
     matrix_rel=$(cd "$PANHANDLE_DIR" && cargo test -p panhandle --test functional_integration --no-run 2>&1 |
-        grep -o 'target/debug/deps/functional_integration-[0-9a-f]*' | tail -1)
+        grep -o 'target/debug/build/panhandle/[0-9a-f]*/out/functional_integration-[0-9a-f]*' | tail -1)
     if [ -z "$matrix_rel" ]; then
         echo "Option matrix build failed, aborting." >&2
         exit 1

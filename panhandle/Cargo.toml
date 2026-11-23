@@ -11,4 +11,5 @@ aya-log = { version = "0.4.0", default-features = false }
 aya-log-ebpf = { version = "0.3.0", default-features = false }
 tokio = { version = "1.52.2", default-features = false }
 which = { version = "8.0.2", features = [ "real-sys" ]}
+time = { version = "0.3.55", features = ["serde", "formatting"] }
 

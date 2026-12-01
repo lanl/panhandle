@@ -1543,6 +1543,7 @@ dependencies = [
  "bytes",
  "clap",
  "hostname",
+ "libc",
  "linux-taskstats",
  "log",
  "machine-info",

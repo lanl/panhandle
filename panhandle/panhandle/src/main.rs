@@ -16,8 +16,12 @@ use panhandle::{
 };
 use reqwest::Client;
 use simplelog::*;
+use std::os::unix::fs::OpenOptionsExt;
 use tokio::{
-    signal,
+    signal::{
+        self,
+        unix::{SignalKind, signal},
+    },
     task::JoinHandle,
     time::{Duration, sleep},
 };
@@ -32,9 +36,10 @@ mod monitor_process_bounds;
 mod unit_tests;
 // Use explicit imports to avoid conflicts with panhandle_common
 use helpers::{
-    consume_execve_ebpf_map, consume_shell_ebpf_map, consume_socket_stats_ebpf_map,
-    get_canonical_executable_list, resolve_comm_list_mode, validate_count, validate_syslog,
-    validate_url,
+    OUTPUT_QUEUE_CAPACITY, OutputSinks, consume_execve_ebpf_map, consume_shell_ebpf_map,
+    consume_socket_stats_ebpf_map, effective_include_uid, get_canonical_executable_list,
+    redact_url_credentials, resolve_comm_list_mode, spawn_output_worker, validate_count,
+    validate_syslog, validate_url,
 };
 use input_configs::*;
 use monitor_cpu_usage::*;
@@ -43,6 +48,38 @@ use monitor_io_usage::*;
 use monitor_network_usage::*;
 use monitor_process_bounds::*;
 use panhandle_common::*;
+
+/// How long shutdown waits for the output queue to drain to HTTP/syslog.
+const OUTPUT_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Resolves when the first of `tasks` finishes, with its index and result. Pending
+/// forever when `tasks` is empty.
+async fn first_finished(
+    tasks: &mut [(&'static str, JoinHandle<()>)],
+) -> (usize, Result<(), tokio::task::JoinError>) {
+    std::future::poll_fn(|cx| {
+        for (index, (_, handle)) in tasks.iter_mut().enumerate() {
+            if let std::task::Poll::Ready(result) = std::pin::Pin::new(handle).poll(cx) {
+                return std::task::Poll::Ready((index, result));
+            }
+        }
+        std::task::Poll::Pending
+    })
+    .await
+}
+
+/// A copy of `args` safe to print: credentials in the --http URL are masked.
+fn redact_args_for_display(args: &RawArgs) -> RawArgs {
+    let mut shown = args.clone();
+    if let Some(OutputCommand::Output {
+        http: Some(ref mut url),
+        ..
+    }) = shown.output
+    {
+        *url = redact_url_credentials(url);
+    }
+    shown
+}
 
 /// Validate every user-controlled numeric/list argument up front, before the
 /// root-privilege check and eBPF load later in `main`. Doing this early means
@@ -79,12 +116,45 @@ fn validate_args_or_exit(args: &RawArgs) {
         process::exit(1);
     }
 
-    if let Some(ref executables) = args.executables {
-        let canonical = get_canonical_executable_list(executables);
-        if let Err(e) = validate_count(canonical.len(), EXECUTABLE_COUNT, "executables") {
+    // list entries can't be empty: `--executables a,,b` or `comm_deny: [""]` is almost
+    // certainly a typo, and an empty --block-paths/--comm-* entry would collide with the
+    // all-zero placeholder key in the eBPF maps
+    let list_options: [(&str, &Option<Vec<String>>); 6] = [
+        ("--executables", &args.executables),
+        ("--include-uid", &args.include_uid),
+        ("--syscalls", &args.syscalls),
+        ("--block-paths", &args.block_paths),
+        ("--comm-allow", &args.comm_allow),
+        ("--comm-deny", &args.comm_deny),
+    ];
+    for (option, entries) in list_options {
+        if let Some(entries) = entries
+            && let Err(e) = validate_no_empty_entries(option, entries)
+        {
             eprintln!("{}", e);
             process::exit(1);
         }
+    }
+
+    let unused_blocking_options = blocking_options_without_syscalls(args);
+    if !unused_blocking_options.is_empty() {
+        eprintln!(
+            "warning: {} only take effect together with --syscalls and will be ignored",
+            unused_blocking_options.join(", ")
+        );
+    }
+
+    // the limit applies to the paths the user listed; their canonical forms (e.g.
+    // /usr/bin/ls for /bin/ls) are added on top and don't count against it
+    if let Some(ref executables) = args.executables
+        && let Err(e) = validate_count(
+            executables.len(),
+            EXECUTABLE_COUNT,
+            "--executables paths (canonical forms are added automatically and not counted)",
+        )
+    {
+        eprintln!("{}", e);
+        process::exit(1);
     }
 
     if let Some(ref include_uid) = args.include_uid {
@@ -163,7 +233,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     if args.verbose {
-        println!("Starting Panhandle, using the arguments: \n{:#?}", args);
+        println!(
+            "Starting Panhandle, using the arguments: \n{:#?}",
+            redact_args_for_display(&args)
+        );
     }
 
     validate_args_or_exit(&args);
@@ -250,7 +323,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             // Set up logging, either to a file or terminal based on args:
             if let Some(path) = file {
-                let file: File = File::options().append(true).create(true).open(&path)?;
+                // a new log file is created owner-only; the permissions of an existing
+                // file are left alone. O_NOFOLLOW refuses to log through a symlink.
+                let file: File = File::options()
+                    .append(true)
+                    .create(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(&path)
+                    .map_err(|e| format!("Failed to open log file {}: {}", path.display(), e))?;
                 if args.debug {
                     println!("log file: {}", path.display());
                 }
@@ -286,28 +367,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let hostname = match hostname::get() {
         Ok(os_str) => match os_str.into_string() {
             Ok(name) => Arc::new(name),
-            Err(_) => Arc::new("UNKOWN_HOST".to_string()),
+            Err(_) => Arc::new("UNKNOWN_HOST".to_string()),
         },
         Err(_) => Arc::new("UNKNOWN_HOST".to_string()),
     };
 
     // set up executable vars
+    // (the --executables count limit was already checked by validate_args_or_exit)
     let mut canonical_executable_vec = Vec::new();
     if let Some(executables) = args.executables {
         canonical_executable_vec.append(&mut get_canonical_executable_list(&executables));
-        if let Err(e) = validate_count(
-            canonical_executable_vec.len(),
-            EXECUTABLE_COUNT,
-            "executables",
-        ) {
-            info!("{}", e);
-            process::exit(1);
-        };
     };
 
     // set up include uids
-    let include_uid_bool = args.include_uid.is_some();
-    let only_these_uids_vec: Vec<u32> = match args.include_uid {
+    let include_uid = effective_include_uid(args.include_uid);
+    let include_uid_bool = include_uid.is_some();
+    let only_these_uids_vec: Vec<u32> = match include_uid {
         Some(inc) => {
             let mut uids = Vec::with_capacity(inc.len());
             for uid_string in &inc {
@@ -445,6 +520,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
+    // eBPF event consumers only format events and log them locally; remote delivery
+    // (HTTP/syslog, which can block for seconds) happens on this bounded queue's own
+    // worker task so a slow endpoint can't make the kernel ring buffers overflow
+    let output_sinks = OutputSinks {
+        client: Client::new(),
+        http: http_bool,
+        url: global_url.clone(),
+        syslog: syslog_bool,
+        syslog_address: syslog_address.clone(),
+        hostname: hostname.clone(),
+        json: args.json,
+        debug: args.debug,
+    };
+    let (output_queue, output_worker) = if output_sinks.any_remote() {
+        let (queue, worker) =
+            spawn_output_worker(output_sinks, OUTPUT_QUEUE_CAPACITY, OUTPUT_FLUSH_TIMEOUT);
+        (Some(queue), Some(worker))
+    } else {
+        (None, None)
+    };
+    // every eBPF consumer task, watched below so one that stops is never silent
+    let mut consumer_handles: Vec<(&'static str, JoinHandle<()>)> = Vec::new();
+
     // move to if statements for the main program args
     // goal is to try to allow a combination of all of the args
     // this introduces some code duplication
@@ -568,9 +666,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let socket_async_fd = ebpf_loader::create_ring_buffer_async_fd(&mut ebpf, "socket_events")?;
         let net_stats_consumer = net_stats.clone();
-        tokio::task::spawn(consume_socket_stats_ebpf_map(
-            socket_async_fd,
-            net_stats_consumer,
+        consumer_handles.push((
+            "socket stats consumer",
+            tokio::task::spawn(consume_socket_stats_ebpf_map(
+                socket_async_fd,
+                net_stats_consumer,
+            )),
         ));
 
         let json_output = args.json;
@@ -658,7 +759,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         memory_fault_handle = Some(tokio::task::spawn(async move {
             loop {
-                let _ = procfs_helpers::get_major_faults(
+                procfs_helpers::get_major_faults(
                     threshold_fault_count,
                     &args.json,
                     &http_bool,
@@ -689,7 +790,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let client = Client::new();
         memory_usage_handle = Some(tokio::task::spawn(async move {
             loop {
-                let _ = procfs_helpers::get_all_memory_usage(
+                procfs_helpers::get_all_memory_usage(
                     &args.json,
                     &http_bool,
                     &syslog_bool,
@@ -739,9 +840,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let net_wait_async_fd =
             ebpf_loader::create_ring_buffer_async_fd(&mut ebpf, "net_wait_events")?;
         let net_wait_consumer = net_wait.clone();
-        tokio::task::spawn(consume_net_wait_ebpf_map(
-            net_wait_async_fd,
-            net_wait_consumer,
+        consumer_handles.push((
+            "network wait consumer",
+            tokio::task::spawn(consume_net_wait_ebpf_map(
+                net_wait_async_fd,
+                net_wait_consumer,
+            )),
         ));
 
         let url = global_url.clone();
@@ -839,27 +943,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let async_fd = ebpf_loader::create_ring_buffer_async_fd(&mut ebpf, "readline_events")?;
 
         let ref_executable_vec: Vec<String> = canonical_executable_vec.clone();
-        let ref_global_url = global_url.clone();
-        let ref_syslog_address = syslog_address.clone();
-        let client = Client::new();
         let ref_hostname = hostname.clone();
 
         // now spawn the async stuff
-        tokio::task::spawn(async move {
-            consume_shell_ebpf_map(
-                &client,
+        consumer_handles.push((
+            "bash consumer",
+            tokio::task::spawn(consume_shell_ebpf_map(
                 async_fd,
                 ref_executable_vec,
-                ref_global_url,
-                http_bool,
-                ref_syslog_address,
                 ref_hostname,
-                syslog_bool,
                 args.json,
-                args.debug,
-            )
-            .await;
-        });
+                output_queue.clone(),
+            )),
+        ));
     }
     if args.zsh {
         // canonicalize the path and then convert to string
@@ -887,27 +983,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let async_fd = ebpf_loader::create_ring_buffer_async_fd(&mut ebpf, "zlentry_events")?;
 
         let ref_executable_vec: Vec<String> = canonical_executable_vec.clone();
-        let ref_global_url = global_url.clone();
-        let ref_syslog_address = syslog_address.clone();
-        let client = Client::new();
         let ref_hostname = hostname.clone();
 
         // now spawn the async stuff
-        tokio::task::spawn(async move {
-            consume_shell_ebpf_map(
-                &client,
+        consumer_handles.push((
+            "zsh consumer",
+            tokio::task::spawn(consume_shell_ebpf_map(
                 async_fd,
                 ref_executable_vec,
-                ref_global_url,
-                http_bool,
-                ref_syslog_address,
                 ref_hostname,
-                syslog_bool,
                 args.json,
-                args.debug,
-            )
-            .await;
-        });
+                output_queue.clone(),
+            )),
+        ));
     }
     if should_run_default_execve_monitor(
         args.syscall_execve,
@@ -934,58 +1022,90 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ebpf_loader::create_ring_buffer_async_fd(&mut ebpf, "panhandle_execve_events")?;
 
         let ref_executable_vec: Vec<String> = canonical_executable_vec.clone();
-        let ref_global_url = global_url.clone();
-        let ref_syslog_address = syslog_address.clone();
-        let client = Client::new();
         let ref_hostname = hostname.clone();
 
         // now spawn the async stuff
-        tokio::task::spawn(async move {
-            consume_execve_ebpf_map(
-                &client,
+        consumer_handles.push((
+            "execve consumer",
+            tokio::task::spawn(consume_execve_ebpf_map(
                 async_fd,
                 ref_executable_vec,
-                ref_global_url,
-                http_bool,
-                ref_syslog_address,
                 ref_hostname,
-                syslog_bool,
                 args.json,
-                args.debug,
-            )
-            .await;
-        });
+                output_queue.clone(),
+            )),
+        ));
     }
     // every BTF-based program is attached by now; free the parsed kernel BTF instead of
     // holding it for the daemon's lifetime
     drop(shared_btf);
 
     debug!("monitoring for events in ebpf-land...");
-    // await the escape signal - this may need to change based on the method of running the program
-    signal::ctrl_c().await?;
-    debug!("cleanly exiting program as requested");
+    // Wait for ctrl-c or SIGTERM (systemctl stop), or for any monitor/consumer task to
+    // stop on its own, which only happens on a panic or an unrecoverable error.
+    let mut sigterm = signal(SignalKind::terminate())?;
+    let mut monitors: Vec<(&'static str, JoinHandle<()>)> = [
+        ("memory fault monitor", memory_fault_handle),
+        ("memory usage monitor", memory_usage_handle),
+        ("socket monitor", socket_handle),
+        ("io monitor", io_handle),
+        ("cpu monitor", cpu_handle),
+        ("gpu monitor", gpu_handle),
+        ("bound monitor", bound_handle),
+    ]
+    .into_iter()
+    .filter_map(|(name, handle)| handle.map(|h| (name, h)))
+    .chain(consumer_handles)
+    .collect();
+
+    let mut finished: Option<usize> = None;
+    tokio::select! {
+        result = signal::ctrl_c() => {
+            result?;
+            debug!("received ctrl-c, cleanly exiting program as requested");
+        }
+        _ = sigterm.recv() => {
+            debug!("received SIGTERM, cleanly exiting program as requested");
+        }
+        (index, result) = first_finished(&mut monitors) => {
+            let name = monitors[index].0;
+            match result {
+                Ok(()) => {
+                    error!("the {} stopped unexpectedly, exiting", name);
+                }
+                Err(e) => {
+                    error!("the {} failed ({}), exiting", name, e);
+                }
+            }
+            finished = Some(index);
+        }
+    }
+    // a finished JoinHandle must not be awaited again below
+    if let Some(index) = finished {
+        drop(monitors.remove(index));
+    }
+
     // Abort the monitors, then wait for each to actually stop before returning: one
     // that's mid-scan inside block_in_place can't be interrupted, and if main returned
     // first it would reach its next sleep() on a runtime that's shutting down, which
     // panics. Bounded so a stuck scan can't hang shutdown.
-    let monitors: Vec<JoinHandle<()>> = [
-        memory_fault_handle,
-        memory_usage_handle,
-        socket_handle,
-        io_handle,
-        cpu_handle,
-        gpu_handle,
-        bound_handle,
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    for monitor in &monitors {
+    for (_, monitor) in &monitors {
         monitor.abort();
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    for monitor in monitors {
+    for (_, monitor) in monitors {
         let _ = tokio::time::timeout_at(deadline, monitor).await;
+    }
+    // with every producer stopped, send what's left in the output queue (bounded by
+    // OUTPUT_FLUSH_TIMEOUT inside the worker)
+    drop(output_queue);
+    if let Some(worker) = output_worker {
+        worker.request_shutdown();
+        let _ =
+            tokio::time::timeout(OUTPUT_FLUSH_TIMEOUT + Duration::from_secs(1), worker.join).await;
+    }
+    if finished.is_some() {
+        process::exit(1);
     }
     Ok(())
 }

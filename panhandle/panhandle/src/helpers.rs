@@ -1,12 +1,27 @@
 use aya::maps::{MapData, RingBuf};
 use port_check::*;
 use procfs::process::Process;
-use reqwest::{Client, Error, Response, header::CONTENT_TYPE};
-use simplelog::{debug, error, info};
-use std::{fs::canonicalize, sync::Arc};
-use syslog::{Error as SyslogError, Facility, Formatter3164};
-use time::OffsetDateTime;
-use tokio::{io::unix::AsyncFd, net::lookup_host, time::Duration};
+use reqwest::{Client, Error, header::CONTENT_TYPE};
+use simplelog::{debug, error, info, warn};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    fs::canonicalize,
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
+};
+use syslog::{Error as SyslogError, Facility, Formatter3164, Logger, LoggerBackend};
+use time::{OffsetDateTime, format_description::BorrowedFormatItem};
+use tokio::{
+    io::unix::AsyncFd,
+    net::lookup_host,
+    sync::{Notify, mpsc},
+    task::JoinHandle,
+    time::{Duration, sleep},
+};
 use url::Url;
 use uzers::get_user_by_uid;
 
@@ -36,30 +51,223 @@ pub fn event_matches_executable_filter(filter: &[String], candidate: &str) -> bo
     filter.is_empty() || filter.iter().any(|s| s == candidate)
 }
 
+/// How long a consumer waits before polling a ring buffer again after `readable_mut()`
+/// fails, so a persistent error can't spin a worker thread at 100% CPU.
+pub const READABLE_ERROR_BACKOFF: Duration = Duration::from_millis(100);
+
+/// Consecutive `readable_mut()` failures (about 5s at `READABLE_ERROR_BACKOFF`) after
+/// which a consumer gives up. Its task then ends, and main treats that as fatal instead
+/// of letting monitoring stop without anyone noticing.
+pub const MAX_CONSECUTIVE_READABLE_ERRORS: u32 = 50;
+
+/// Shared handling for a failed `readable_mut()` in the ring buffer consumers: log it,
+/// back off, and return `false` once the consumer should stop.
+async fn readable_error_backoff(name: &str, err: &std::io::Error, consecutive: &mut u32) -> bool {
+    *consecutive = consecutive.saturating_add(1);
+    if *consecutive == 1 {
+        error!("{} ring buffer poll failed: {}", name, err);
+    }
+    if *consecutive >= MAX_CONSECUTIVE_READABLE_ERRORS {
+        error!(
+            "{} ring buffer poll failed {} times in a row ({}), stopping this consumer",
+            name, consecutive, err
+        );
+        return false;
+    }
+    sleep(READABLE_ERROR_BACKOFF).await;
+    true
+}
+
+/// Decode a fixed-size, NUL-padded C string buffer from an eBPF event. The buffer is
+/// cut at the first NUL *before* decoding: whatever follows it is stale scratch data,
+/// and an invalid byte there (or a multi-byte char cut off at the end of the buffer)
+/// must not blank out the whole field. Invalid UTF-8 in the string itself becomes U+FFFD.
+pub fn decode_c_string(buf: &[u8]) -> Cow<'_, str> {
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end])
+}
+
+/// Decode each slot of an argv/envp-style array with `decode_c_string`, trimmed, with
+/// empty (unused) slots skipped. Bounded by the array's fixed slot count.
+pub fn decode_c_string_slots<const N: usize>(slots: &[[u8; N]]) -> Vec<String> {
+    slots
+        .iter()
+        .map(|slot| decode_c_string(slot).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// `[year]-[month]-[day]_[hour]:[minute]:[second]` event timestamp format, parsed once.
+static EVENT_TIMESTAMP_FORMAT: LazyLock<Vec<BorrowedFormatItem<'static>>> = LazyLock::new(|| {
+    time::format_description::parse_borrowed::<1>("[year]-[month]-[day]_[hour]:[minute]:[second]")
+        .expect("static timestamp format description is valid")
+});
+
+/// Format an event timestamp as `YYYY-MM-DD_HH:MM:SS`.
+pub fn format_event_timestamp(ts: OffsetDateTime) -> String {
+    ts.format(&EVENT_TIMESTAMP_FORMAT).unwrap_or_default()
+}
+
+/// Plain-text rendering of a shell (bash/zsh) readline event.
+pub fn format_shell_event_plain(
+    hostname: &str,
+    moniker: &str,
+    data: &Readline,
+    ts_utc: &str,
+) -> String {
+    format!(
+        "application: panhandle, hostname: {}, moniker: {}, entry: {}, command: {}, uid: {}, pid: {}, gid: {}, tgid: {}, ts_utc: '{}'",
+        hostname,
+        moniker,
+        decode_c_string(&data.entry).trim(),
+        decode_c_string(&data.command).trim(),
+        data.uid,
+        data.pid,
+        data.gid,
+        data.tgid,
+        ts_utc
+    )
+}
+
+/// Plain-text rendering of an execve event.
+pub fn format_execve_event_plain(
+    hostname: &str,
+    moniker: &str,
+    data: &ExecveEvent,
+    ts_utc: &str,
+) -> String {
+    use std::fmt::Write;
+    let mut out = format!(
+        "application: panhandle, hostname: {}, moniker: {}, filename: {}, command: {}, uid: {}, pid: {}, gid: {}, tgid: {}, args: [",
+        hostname,
+        moniker,
+        decode_c_string(&data.filename).trim(),
+        decode_c_string(&data.command).trim(),
+        data.uid,
+        data.pid,
+        data.gid,
+        data.tgid,
+    );
+    for arg in decode_c_string_slots(&data.argv) {
+        let _ = write!(out, "{arg},");
+    }
+    out.push_str("], envs: [");
+    for env in decode_c_string_slots(&data.envp) {
+        let _ = write!(out, "{env},");
+    }
+    let _ = write!(out, "], ts_utc: '{}'", ts_utc);
+    out
+}
+
+/// Render one shell event (`None` when the `--executables` filter excludes it).
+pub fn render_shell_event(
+    data: &Readline,
+    executable_filter: &[String],
+    hostname: &str,
+    json: bool,
+    ts_utc: &str,
+) -> Option<String> {
+    let command = decode_c_string(&data.command);
+    let command = command.trim();
+    if !event_matches_executable_filter(executable_filter, command) {
+        debug!(
+            "skipping event with path: '{}' not in the list to monitor: '{:?}'",
+            command, executable_filter
+        );
+        return None;
+    }
+    let user = resolve_username(data.uid);
+    Some(if json {
+        format_shell_event_json(
+            hostname,
+            &user,
+            decode_c_string(&data.entry).trim(),
+            command,
+            data.uid,
+            data.pid,
+            data.gid,
+            data.tgid,
+            ts_utc,
+        )
+    } else {
+        format_shell_event_plain(hostname, &user, data, ts_utc)
+    })
+}
+
+/// Render one execve event (`None` when the `--executables` filter excludes it).
+pub fn render_execve_event(
+    data: &ExecveEvent,
+    executable_filter: &[String],
+    hostname: &str,
+    json: bool,
+    ts_utc: &str,
+) -> Option<String> {
+    let filename = decode_c_string(&data.filename);
+    let filename = filename.trim();
+    if !event_matches_executable_filter(executable_filter, filename) {
+        debug!(
+            "skipping event with path: '{}' not in the list to monitor: '{:?}'",
+            filename, executable_filter
+        );
+        return None;
+    }
+    let user = resolve_username(data.uid);
+    Some(if json {
+        let args = decode_c_string_slots(&data.argv);
+        let envs = decode_c_string_slots(&data.envp);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let envs: Vec<&str> = envs.iter().map(String::as_str).collect();
+        format_execve_event_json(
+            hostname,
+            &user,
+            filename,
+            decode_c_string(&data.command).trim(),
+            data.uid,
+            data.pid,
+            data.gid,
+            data.tgid,
+            &args,
+            &envs,
+            ts_utc,
+        )
+    } else {
+        format_execve_event_plain(hostname, &user, data, ts_utc)
+    })
+}
+
+/// Log an event to the local outputs (terminal/file) right away, and hand it to the
+/// remote output queue (HTTP/syslog) if one is configured. The local log is written
+/// inline so the file audit trail stays complete even if the remote queue has to drop.
+fn emit_event(message: String, queue: Option<&OutputQueue>) {
+    info!("{}", message);
+    if let Some(queue) = queue {
+        queue.push(message);
+    }
+}
+
 /// this is a method to handle the display of the shell (bash, zsh) ebpf events
 pub async fn consume_shell_ebpf_map(
-    client: &Client,
     mut async_fd: AsyncFd<RingBuf<MapData>>,
-    ref_executable_vec: Vec<String>,
-    global_url: Arc<String>,
-    http: bool,
-    syslog_address: Arc<String>,
+    executable_vec: Vec<String>,
     hostname: Arc<String>,
-    syslog: bool,
     json: bool,
-    debug: bool,
+    queue: Option<OutputQueue>,
 ) {
-    // set up vecs needed internal to the loop because of no Copy trait implementation
-    let executable_vec = ref_executable_vec;
-
-    // main cpu loop
+    let mut consecutive_errors = 0u32;
     loop {
-        let Ok(mut guard) = async_fd.readable_mut().await else {
-            continue;
+        let mut guard = match async_fd.readable_mut().await {
+            Ok(guard) => guard,
+            Err(e) => {
+                if readable_error_backoff("shell", &e, &mut consecutive_errors).await {
+                    continue;
+                }
+                return;
+            }
         };
+        consecutive_errors = 0;
 
-        // drain the currently-readable items into owned copies before doing any async work,
-        // since the ring buffer only hands out borrowed slices while the guard is held
+        // drain the currently-readable items into owned copies before doing any other
+        // work, since the ring buffer only hands out borrowed slices while the guard is held
         let mut events: Vec<Readline> = Vec::new();
         let ring_buf = guard.get_inner_mut();
         while let Some(item) = ring_buf.next() {
@@ -70,111 +278,14 @@ pub async fn consume_shell_ebpf_map(
         }
         guard.clear_ready();
 
+        let ts_utc = format_event_timestamp(OffsetDateTime::now_utc());
         for data in &events {
-            // process the command to fix artifacts in the scratch
-            let mut command: &str = core::str::from_utf8(&data.command)
-                .unwrap_or_default()
-                .trim_end_matches('\0');
-            if let Some((prefix, _)) = command.split_once("\0") {
-                command = prefix.trim();
-            }
-
-            // escape if matching the list of binaries to exclude
-            if !event_matches_executable_filter(&executable_vec, command) {
-                debug!(
-                    "skipping event with path: '{}' not in the list to monitor: '{:?}'",
-                    command, &executable_vec
-                );
-                // skip only this event, the rest of the drained batch is unrelated to it
-                continue;
-            }
-
-            // get the moniker of the uid of the event
-            let user = resolve_username(data.uid);
-
-            // timestamp
-            let utc = OffsetDateTime::now_utc();
-            let format = time::format_description::parse_borrowed::<1>(
-                "[year]-[month]-[day]_[hour]:[minute]:[second]",
-            )
-            .unwrap();
-            let formatted_utc = utc.format(&format).unwrap_or_default();
-
-            // if json string is desired
-            if json {
-                let json_string = format_shell_event_json(
-                    &hostname,
-                    &user,
-                    core::str::from_utf8(&data.entry)
-                        .unwrap_or_default()
-                        .trim_end_matches("\0")
-                        .trim(),
-                    command,
-                    data.uid,
-                    data.pid,
-                    data.gid,
-                    data.tgid,
-                    &formatted_utc,
-                );
-                if http {
-                    let http_string = Arc::new(json_string.clone());
-                    let result =
-                        send_http_post(client, &global_url, &http_string, &json, &debug).await;
-                    match result {
-                        Ok(()) => {}
-                        Err(result) => {
-                            error!("HTTP POST Failed: {:?}", result);
-                        }
-                    }
-                }
-
-                if syslog {
-                    let syslog_string = Arc::new(json_string.clone());
-                    let result =
-                        send_syslog(&hostname, &syslog_string, &syslog_address, &json, &debug)
-                            .await;
-                    match result {
-                        Ok(()) => {}
-                        Err(result) => {
-                            error!("SYSLOG SEND Failed: {:?}", result);
-                        }
-                    }
-                }
-
-                // --debug doesn't change the format here (only the `[DEBUG]`-level log
-                // lines elsewhere do); log it as-is rather than mangling it with a
-                // backslash-wrapped Debug-formatted re-escape of the already-valid JSON.
-                info!("{}", json_string);
-            } else {
-                let string = format!(
-                    "application: panhandle, hostname: {}, moniker: {}, {}, ts_utc: '{}'",
-                    hostname, user, data, formatted_utc
-                );
-                if http {
-                    let http_string = Arc::new(string.clone());
-                    let result =
-                        send_http_post(client, &global_url, &http_string, &json, &debug).await;
-                    match result {
-                        Ok(()) => {}
-                        Err(result) => {
-                            error!("HTTP POST Failed: {:?}", result);
-                        }
-                    }
-                }
-                if syslog {
-                    let syslog_string = Arc::new(string.clone());
-                    let result =
-                        send_syslog(&hostname, &syslog_string, &syslog_address, &json, &debug)
-                            .await;
-                    match result {
-                        Ok(()) => {}
-                        Err(result) => {
-                            error!("SYSLOG SEND Failed: {:?}", result);
-                        }
-                    }
-                }
-                // this is the human readable output
-                info!("{}", string);
+            // a non-matching event is skipped individually, the rest of the drained
+            // batch is unrelated to it
+            if let Some(message) =
+                render_shell_event(data, &executable_vec, &hostname, json, &ts_utc)
+            {
+                emit_event(message, queue.as_ref());
             }
         }
     }
@@ -182,28 +293,27 @@ pub async fn consume_shell_ebpf_map(
 
 /// this is a method to handle the display of the execve ebpf events
 pub async fn consume_execve_ebpf_map(
-    client: &Client,
     mut async_fd: AsyncFd<RingBuf<MapData>>,
-    ref_executable_vec: Vec<String>,
-    global_url: Arc<String>,
-    http: bool,
-    syslog_address: Arc<String>,
+    executable_vec: Vec<String>,
     hostname: Arc<String>,
-    syslog: bool,
     json: bool,
-    debug: bool,
+    queue: Option<OutputQueue>,
 ) {
-    // set up vecs needed internal to the loop because of no Copy trait implementation
-    let executable_vec = ref_executable_vec;
-
-    // main cpu loop
+    let mut consecutive_errors = 0u32;
     loop {
-        let Ok(mut guard) = async_fd.readable_mut().await else {
-            continue;
+        let mut guard = match async_fd.readable_mut().await {
+            Ok(guard) => guard,
+            Err(e) => {
+                if readable_error_backoff("execve", &e, &mut consecutive_errors).await {
+                    continue;
+                }
+                return;
+            }
         };
+        consecutive_errors = 0;
 
-        // drain the currently-readable items into owned copies before doing any async work,
-        // since the ring buffer only hands out borrowed slices while the guard is held
+        // drain the currently-readable items into owned copies before doing any other
+        // work, since the ring buffer only hands out borrowed slices while the guard is held
         let mut events: Vec<ExecveEvent> = Vec::new();
         let ring_buf = guard.get_inner_mut();
         while let Some(item) = ring_buf.next() {
@@ -214,140 +324,203 @@ pub async fn consume_execve_ebpf_map(
         }
         guard.clear_ready();
 
+        let ts_utc = format_event_timestamp(OffsetDateTime::now_utc());
         for data in &events {
-            // process the command to fix artifacts in the scratch
-            let mut command = core::str::from_utf8(&data.command)
-                .unwrap_or_default()
-                .trim_end_matches('\0');
-            if let Some((prefix, _)) = command.split_once("\0") {
-                command = prefix.trim();
-            }
-
-            // parse the filename and clean up any existence of artifacts
-            let mut filename = core::str::from_utf8(&data.filename)
-                .unwrap_or_default()
-                .trim_end_matches('\0');
-            if let Some((prefix, _)) = filename.split_once("\0") {
-                filename = prefix.trim();
-            }
-
-            // escape if matching the list of binaries to exclude
-            if !event_matches_executable_filter(&executable_vec, filename) {
-                debug!(
-                    "skipping event with path: '{}' not in the list to monitor: '{:?}'",
-                    filename, &executable_vec
-                );
-                // skip only this event, the rest of the drained batch is unrelated to it
-                continue;
-            }
-
-            // get the moniker of the uid of the event
-            let user = resolve_username(data.uid);
-
-            // timestamp
-            let utc = OffsetDateTime::now_utc();
-            let format = time::format_description::parse_borrowed::<1>(
-                "[year]-[month]-[day]_[hour]:[minute]:[second]",
-            )
-            .unwrap();
-            let formatted_utc = utc.format(&format).unwrap_or_default();
-
-            // log this event, the main thing!
-            if json {
-                let mut envvec: Vec<&str> = Vec::new();
-                for env_ptr in &data.envp {
-                    let mut env: &str = core::str::from_utf8(env_ptr).unwrap_or_default().trim();
-                    if !env.starts_with('\u{0}') {
-                        if let Some((prefix, _)) = env.split_once("\0") {
-                            env = prefix;
-                        }
-                        envvec.push(env.trim_end_matches('\0'));
-                    }
-                }
-                let mut argvec: Vec<&str> = Vec::new();
-                for arg_ptr in &data.argv {
-                    let mut arg: &str = core::str::from_utf8(arg_ptr).unwrap_or_default().trim();
-                    if !arg.starts_with('\u{0}') {
-                        if let Some((prefix, _)) = arg.split_once("\0") {
-                            arg = prefix;
-                        }
-                        argvec.push(arg.trim_end_matches('\0'));
-                    }
-                }
-                let json_string: String = format_execve_event_json(
-                    &hostname,
-                    &user,
-                    filename,
-                    command,
-                    data.uid,
-                    data.pid,
-                    data.gid,
-                    data.tgid,
-                    &argvec,
-                    &envvec,
-                    &formatted_utc,
-                );
-                if http {
-                    let http_string: Arc<String> = Arc::new(json_string.clone());
-                    let result: Result<(), Error> =
-                        send_http_post(client, &global_url.clone(), &http_string, &json, &debug)
-                            .await;
-                    match result {
-                        Ok(()) => {}
-                        Err(result) => {
-                            error!("HTTP POST Failed: {:?}", result);
-                        }
-                    }
-                }
-                if syslog {
-                    let syslog_string: Arc<String> = Arc::new(json_string.clone());
-                    let result: Result<(), SyslogError> =
-                        send_syslog(&hostname, &syslog_string, &syslog_address, &json, &debug)
-                            .await;
-                    match result {
-                        Ok(()) => {}
-                        Err(result) => {
-                            error!("SYSLOG SEND Failed: {:?}", result);
-                        }
-                    }
-                }
-                // --debug doesn't change the format here (only the `[DEBUG]`-level log
-                // lines elsewhere do); log it as-is rather than mangling it with a
-                // backslash-wrapped Debug-formatted re-escape of the already-valid JSON.
-                info!("{}", json_string);
-            } else {
-                let string = format!(
-                    "application: panhandle, hostname: {}, moniker: {}, {}, ts_utc: '{}'",
-                    hostname, user, data, formatted_utc
-                );
-                if http {
-                    let http_string: Arc<String> = Arc::new(string.clone());
-                    let result: Result<(), Error> =
-                        send_http_post(client, &global_url, &http_string, &json, &debug).await;
-                    match result {
-                        Ok(()) => {}
-                        Err(result) => {
-                            error!("HTTP POST Failed: {:?}", result);
-                        }
-                    }
-                }
-                if syslog {
-                    let syslog_string: Arc<String> = Arc::new(string.clone());
-                    let result: Result<(), SyslogError> =
-                        send_syslog(&hostname, &syslog_string, &syslog_address, &json, &debug)
-                            .await;
-                    match result {
-                        Ok(()) => {}
-                        Err(result) => {
-                            error!("SYSLOG SEND Failed: {:?}", result);
-                        }
-                    }
-                }
-                // this is the human readable output
-                info!("{}", string);
+            // a non-matching event is skipped individually, the rest of the drained
+            // batch is unrelated to it
+            if let Some(message) =
+                render_execve_event(data, &executable_vec, &hostname, json, &ts_utc)
+            {
+                emit_event(message, queue.as_ref());
             }
         }
     }
+}
+
+/// Capacity of the remote output queue, in messages. An execve JSON message is at most
+/// roughly 12 KiB (20 args x 400 B + 20 envs x 120 B + fields), so a full queue holds
+/// about 12 MiB in the worst case.
+pub const OUTPUT_QUEUE_CAPACITY: usize = 1024;
+
+/// How often the output worker reports (and resets) the dropped-message count.
+pub const DROPPED_REPORT_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Remote output destinations (HTTP and/or syslog) for the output worker.
+#[derive(Clone)]
+pub struct OutputSinks {
+    pub client: Client,
+    pub http: bool,
+    pub url: Arc<String>,
+    pub syslog: bool,
+    pub syslog_address: Arc<String>,
+    pub hostname: Arc<String>,
+    pub json: bool,
+    pub debug: bool,
+}
+
+impl OutputSinks {
+    /// Whether any remote destination is configured (otherwise no queue is needed).
+    pub fn any_remote(&self) -> bool {
+        self.http || self.syslog
+    }
+
+    async fn deliver(&self, message: &str) {
+        if self.http
+            && let Err(e) =
+                send_http_post(&self.client, &self.url, message, &self.json, &self.debug).await
+        {
+            error!("HTTP POST Failed: {}", e);
+        }
+        if self.syslog
+            && let Err(e) = send_syslog(
+                &self.hostname,
+                message,
+                &self.syslog_address,
+                &self.json,
+                &self.debug,
+            )
+            .await
+        {
+            log_syslog_error(&e);
+        }
+    }
+}
+
+/// Adds one to a counter, saturating at `u64::MAX` instead of wrapping.
+pub fn saturating_increment(counter: &AtomicU64) {
+    let mut current = counter.load(Ordering::Relaxed);
+    while let Err(actual) = counter.compare_exchange_weak(
+        current,
+        current.saturating_add(1),
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    ) {
+        current = actual;
+    }
+}
+
+/// Producer side of the bounded remote output queue. Cheap to clone; every clone feeds
+/// the same single worker, so messages pushed by one consumer keep their order.
+#[derive(Clone)]
+pub struct OutputQueue {
+    tx: mpsc::Sender<String>,
+    dropped: Arc<AtomicU64>,
+}
+
+impl OutputQueue {
+    /// Queue a message without waiting. When the queue is full (or the worker is gone)
+    /// the message is dropped and counted instead of stalling the caller, which would
+    /// let the eBPF ring buffer overflow. Returns whether the message was queued.
+    pub fn push(&self, message: String) -> bool {
+        match self.tx.try_send(message) {
+            Ok(()) => true,
+            Err(_) => {
+                saturating_increment(&self.dropped);
+                false
+            }
+        }
+    }
+
+    /// Messages dropped since the worker last reported.
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+}
+
+/// Handle to the output worker task spawned by `spawn_output_worker`.
+pub struct OutputWorker {
+    pub join: JoinHandle<()>,
+    shutdown: Arc<Notify>,
+}
+
+impl OutputWorker {
+    /// Ask the worker to stop accepting new messages, send what is already queued
+    /// (bounded by the flush timeout given to `spawn_output_worker`), then exit.
+    pub fn request_shutdown(&self) {
+        self.shutdown.notify_one();
+    }
+}
+
+/// The warning reported when messages were dropped, in the configured format.
+pub fn dropped_messages_report(hostname: &str, json: bool, count: u64, ts_utc: &str) -> String {
+    if json {
+        serde_json::json!({
+            "application": "panhandle",
+            "hostname": hostname,
+            "warning": "output queue full, events dropped",
+            "dropped": count,
+            "ts_utc": ts_utc,
+        })
+        .to_string()
+    } else {
+        format!(
+            "application: panhandle, hostname: {}, warning: output queue full, {} events dropped, ts_utc: '{}'",
+            hostname, count, ts_utc
+        )
+    }
+}
+
+async fn report_dropped(sinks: &OutputSinks, dropped: &AtomicU64) {
+    let count = dropped.swap(0, Ordering::Relaxed);
+    if count == 0 {
+        return;
+    }
+    let report = dropped_messages_report(
+        &sinks.hostname,
+        sinks.json,
+        count,
+        &format_event_timestamp(OffsetDateTime::now_utc()),
+    );
+    warn!("{}", report);
+    sinks.deliver(&report).await;
+}
+
+/// Spawn the task that sends queued messages to the remote destinations one at a time,
+/// in order. Every `DROPPED_REPORT_INTERVAL` it reports how many messages were dropped
+/// because the queue was full (if any) and resets the count. On shutdown it closes the
+/// queue and sends whatever was already queued, for at most `flush_timeout`.
+pub fn spawn_output_worker(
+    sinks: OutputSinks,
+    capacity: usize,
+    flush_timeout: Duration,
+) -> (OutputQueue, OutputWorker) {
+    let (tx, mut rx) = mpsc::channel::<String>(capacity.max(1));
+    let dropped = Arc::new(AtomicU64::new(0));
+    let shutdown = Arc::new(Notify::new());
+    let queue = OutputQueue {
+        tx,
+        dropped: dropped.clone(),
+    };
+    let worker_shutdown = shutdown.clone();
+    let join = tokio::spawn(async move {
+        let mut report_tick = tokio::time::interval(DROPPED_REPORT_INTERVAL);
+        report_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                biased;
+                _ = worker_shutdown.notified() => break,
+                message = rx.recv() => match message {
+                    Some(message) => sinks.deliver(&message).await,
+                    None => break,
+                },
+                _ = report_tick.tick() => report_dropped(&sinks, &dropped).await,
+            }
+        }
+        rx.close();
+        let flush = async {
+            while let Some(message) = rx.recv().await {
+                sinks.deliver(&message).await;
+            }
+            report_dropped(&sinks, &dropped).await;
+        };
+        if tokio::time::timeout(flush_timeout, flush).await.is_err() {
+            warn!(
+                "output queue not fully flushed within {:?} at shutdown",
+                flush_timeout
+            );
+        }
+    });
+    (queue, OutputWorker { join, shutdown })
 }
 
 /// Drain `SocketStatsEvent` deltas off the socket_events ring buffer and fold each one
@@ -448,182 +621,297 @@ pub fn format_execve_event_json(
     .to_string()
 }
 
-/// send to specified syslog address.
-pub async fn send_syslog(
-    hostname: &String, // hostname
-    arc_string: &Arc<String>,
-    syslog_address: &Arc<String>,
-    json: &bool,  // free-form message bool for json vs. text
-    debug: &bool, // help with debugging
-) -> Result<(), SyslogError> {
-    // The syslog crate's connect+write calls are synchronous; unlike every procfs-scan
-    // path in this codebase, they weren't isolated from the async executor, so a
-    // slow/firewalled remote TCP target could stall the worker thread (and therefore
-    // execve/shell event processing for every process on the host) for as long as the
-    // OS connect timeout takes. block_in_place tells tokio this closure may block, so
-    // it moves other tasks off this worker thread instead of getting stuck behind it.
-    tokio::task::block_in_place(|| {
-        send_syslog_blocking(hostname, arc_string, syslog_address, json, debug)
-    })
+/// Largest syslog message body sent over UDP. A datagram above roughly 2 KiB may be
+/// truncated or dropped by relays (RFC 3164 recommends 1024 bytes, most servers accept
+/// 2048), so longer messages are cut to this size, plus the RFC 3164 header, and end
+/// with `SYSLOG_TRUNCATION_MARKER`. Use TCP for full-length execve events.
+pub const SYSLOG_UDP_MAX_MESSAGE: usize = 1800;
+
+/// Appended to a syslog message cut to `SYSLOG_UDP_MAX_MESSAGE`.
+pub const SYSLOG_TRUNCATION_MARKER: &str = "...[truncated]";
+
+/// First and maximum wait before reconnecting after a syslog connect/write failure.
+/// The wait doubles after each failed reconnect and resets after a successful send.
+pub const SYSLOG_RECONNECT_BACKOFF_MIN: Duration = Duration::from_secs(1);
+pub const SYSLOG_RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(60);
+
+/// Cut `message` to at most `max` bytes (on a char boundary, marker included) and append
+/// `SYSLOG_TRUNCATION_MARKER`. Shorter messages are returned unchanged.
+pub fn truncate_with_marker(message: &str, max: usize) -> Cow<'_, str> {
+    if message.len() <= max {
+        return Cow::Borrowed(message);
+    }
+    let mut cut = max.saturating_sub(SYSLOG_TRUNCATION_MARKER.len());
+    while !message.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    Cow::Owned(format!("{}{}", &message[..cut], SYSLOG_TRUNCATION_MARKER))
 }
 
-fn send_syslog_blocking(
-    hostname: &String,
-    arc_string: &Arc<String>,
-    syslog_address: &Arc<String>,
-    json: &bool,
-    debug: &bool,
-) -> Result<(), SyslogError> {
-    // set formatter for syslog message
+/// The syslog transport selected by an address (`host:port/tcp`, `host:port/udp`, or
+/// anything else for the local socket), and the `host:port` part for remote ones.
+pub fn syslog_transport(address: &str) -> (SyslogTransport, &str) {
+    if let Some(host_and_port) = address.strip_suffix("/tcp") {
+        (SyslogTransport::Tcp, host_and_port)
+    } else if let Some(host_and_port) = address.strip_suffix("/udp") {
+        (SyslogTransport::Udp, host_and_port)
+    } else {
+        (SyslogTransport::Unix, address)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyslogTransport {
+    Tcp,
+    Udp,
+    Unix,
+}
+
+/// Build the exact syslog message body for `message`: NULs removed from plain text,
+/// cut to `SYSLOG_UDP_MAX_MESSAGE` on UDP, and newline-terminated on TCP for framing.
+/// JSON messages are passed through as-is (they're produced by serde_json already).
+pub fn prepare_syslog_message(message: &str, transport: SyslogTransport, json: bool) -> String {
+    let message: Cow<'_, str> = if json || !message.contains('\0') {
+        Cow::Borrowed(message)
+    } else {
+        Cow::Owned(message.replace('\0', ""))
+    };
+    let mut out = match transport {
+        SyslogTransport::Udp => truncate_with_marker(&message, SYSLOG_UDP_MAX_MESSAGE).into_owned(),
+        _ => message.into_owned(),
+    };
+    if transport == SyslogTransport::Tcp {
+        out.push('\n');
+    }
+    out
+}
+
+type SyslogLogger = Logger<LoggerBackend, Formatter3164>;
+
+/// A long-lived syslog connection, reused across messages.
+struct SyslogConnection {
+    address: String,
+    hostname: String,
+    logger: Option<SyslogLogger>,
+    backoff: Duration,
+    retry_at: Option<Instant>,
+}
+
+/// Most distinct (address, hostname) connections kept open. Production only ever uses
+/// one; when more are used (tests), the oldest one is closed.
+const SYSLOG_MAX_CONNECTIONS: usize = 4;
+
+static SYSLOG_CONNECTIONS: Mutex<Vec<SyslogConnection>> = Mutex::new(Vec::new());
+
+fn connect_syslog(hostname: &str, address: &str) -> Result<SyslogLogger, SyslogError> {
     let formatter = Formatter3164 {
         facility: Facility::LOG_USER,
         hostname: Some(hostname.to_string()),
         process: "panhandle".into(),
         pid: std::process::id(),
     };
+    match syslog_transport(address) {
+        (SyslogTransport::Tcp, host_and_port) => syslog::tcp(formatter, host_and_port),
+        (SyslogTransport::Udp, host_and_port) => syslog::udp(formatter, "0.0.0.0:0", host_and_port),
+        (SyslogTransport::Unix, _) => syslog::unix(formatter),
+    }
+}
 
-    // slice off /udp or /tcp to get the address
-    let host_and_port = syslog_address
-        .trim_end_matches("/tcp")
-        .trim_end_matches("/udp");
+/// Last time a syslog error was logged (ms since UNIX epoch) and how many were skipped
+/// since then, so an unreachable server can't flood the local log.
+static SYSLOG_ERROR_LAST_LOGGED_MS: AtomicU64 = AtomicU64::new(0);
+static SYSLOG_ERRORS_SUPPRESSED: AtomicU64 = AtomicU64::new(0);
+const SYSLOG_ERROR_LOG_INTERVAL_MS: u64 = 10_000;
 
-    // create writer for either tcp, udp, or local
-    let mut writer = if syslog_address.ends_with("/tcp") {
-        match syslog::tcp(formatter, host_and_port.to_string()) {
-            Ok(w) => w,
-            Err(e) => {
-                error!("Failed to connect to TCP syslog server: {:?}", e);
-                return Err(e);
-            }
-        }
-    } else if syslog_address.ends_with("/udp") {
-        match syslog::udp(formatter, "0.0.0.0:0", host_and_port.to_string()) {
-            Ok(w) => w,
-            Err(e) => {
-                error!("Failed to connect to UDP syslog server: {:?}", e);
-                return Err(e);
-            }
+/// Log a syslog send failure, at most once every 10 seconds (with a count of the
+/// failures skipped in between).
+pub fn log_syslog_error(err: &SyslogError) {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let last = SYSLOG_ERROR_LAST_LOGGED_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(last) >= SYSLOG_ERROR_LOG_INTERVAL_MS
+        && SYSLOG_ERROR_LAST_LOGGED_MS
+            .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        let suppressed = SYSLOG_ERRORS_SUPPRESSED.swap(0, Ordering::Relaxed);
+        if suppressed > 0 {
+            error!(
+                "SYSLOG SEND Failed: {} ({} more failures not shown)",
+                err, suppressed
+            );
+        } else {
+            error!("SYSLOG SEND Failed: {}", err);
         }
     } else {
-        match syslog::unix(formatter) {
-            Ok(w) => w,
-            Err(e) => {
-                error!("Failed to connect to local syslog: {:?}", e);
-                return Err(e);
+        saturating_increment(&SYSLOG_ERRORS_SUPPRESSED);
+    }
+}
+
+/// send to specified syslog address, over one long-lived connection.
+pub async fn send_syslog(
+    hostname: &str,
+    message: &str,
+    syslog_address: &str,
+    json: &bool,
+    debug: &bool,
+) -> Result<(), SyslogError> {
+    // The syslog crate's connect+write calls are synchronous; block_in_place tells tokio
+    // this closure may block, so it moves other tasks off this worker thread instead of
+    // getting stuck behind a slow or firewalled remote server.
+    tokio::task::block_in_place(|| {
+        send_syslog_blocking(hostname, message, syslog_address, *json, *debug)
+    })
+}
+
+fn send_syslog_blocking(
+    hostname: &str,
+    message: &str,
+    syslog_address: &str,
+    json: bool,
+    debug: bool,
+) -> Result<(), SyslogError> {
+    let (transport, _) = syslog_transport(syslog_address);
+    let payload = prepare_syslog_message(message, transport, json);
+
+    let mut connections = SYSLOG_CONNECTIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let index = match connections
+        .iter()
+        .position(|c| c.address == syslog_address && c.hostname == hostname)
+    {
+        Some(index) => index,
+        None => {
+            if connections.len() >= SYSLOG_MAX_CONNECTIONS {
+                connections.remove(0);
             }
+            connections.push(SyslogConnection {
+                address: syslog_address.to_string(),
+                hostname: hostname.to_string(),
+                logger: None,
+                backoff: SYSLOG_RECONNECT_BACKOFF_MIN,
+                retry_at: None,
+            });
+            connections.len() - 1
         }
     };
+    let conn = &mut connections[index];
+    let now = Instant::now();
 
-    // Convert Arc<String> to normal String for logging
-    let message = arc_string.to_string();
-
-    if *json {
-        match serde_json::from_str::<serde_json::Value>(&message) {
-            Ok(val) => {
-                let mut free_form_message = val.to_string();
-                // Add newline for TCP framing
-                if syslog_address.ends_with("/tcp") {
-                    free_form_message.push('\n');
+    // An existing connection gets one write attempt; if that fails (e.g. the server
+    // restarted) it's dropped and one fresh connection is tried right away.
+    if let Some(logger) = conn.logger.as_mut() {
+        match logger.info(payload.as_str()) {
+            Ok(()) => {
+                if debug {
+                    info!("[DEBUG] message sent to syslog");
                 }
-
-                match writer.info(free_form_message.as_str()) {
-                    Ok(_) => {
-                        if *debug {
-                            info!("[DEBUG] JSON message sent to syslog");
-                        }
-                    }
-                    Err(e) => {
-                        error!("Error sending JSON to syslog: {:?}", e);
-                        return Err(e);
-                    }
-                }
+                return Ok(());
             }
             Err(e) => {
-                error!("Invalid JSON: {:?}", e);
-            }
-        }
-    } else {
-        let mut plaintext_message = message.replace('\0', ""); // remove all \0 characters in message
-        // Add newline for TCP framing
-        if syslog_address.ends_with("/tcp") {
-            plaintext_message.push('\n');
-        }
-
-        match writer.info(plaintext_message.as_str()) {
-            Ok(_) => {
-                if *debug {
-                    info!("[DEBUG] Plaintext message sent to syslog");
-                }
-            }
-            Err(e) => {
-                error!("Error sending plaintext to syslog: {:?}", e);
-                return Err(e);
+                debug!("syslog write failed, reconnecting: {}", e);
+                conn.logger = None;
+                conn.retry_at = None;
             }
         }
     }
 
-    Ok(())
+    // Reconnecting is rate limited by an exponential backoff, so a down server costs
+    // one connect attempt per backoff period instead of one per message.
+    if let Some(retry_at) = conn.retry_at
+        && now < retry_at
+    {
+        return Err(SyslogError::Io(std::io::Error::other(format!(
+            "syslog server {} unavailable, next reconnect attempt in {:?}",
+            syslog_address,
+            retry_at - now
+        ))));
+    }
+
+    let result = connect_syslog(hostname, syslog_address)
+        .and_then(|mut logger| logger.info(payload.as_str()).map(|()| logger));
+    match result {
+        Ok(logger) => {
+            conn.logger = Some(logger);
+            conn.backoff = SYSLOG_RECONNECT_BACKOFF_MIN;
+            conn.retry_at = None;
+            if debug {
+                info!("[DEBUG] message sent to syslog");
+            }
+            Ok(())
+        }
+        Err(e) => {
+            conn.retry_at = Some(now + conn.backoff);
+            conn.backoff = (conn.backoff * 2).min(SYSLOG_RECONNECT_BACKOFF_MAX);
+            Err(e)
+        }
+    }
 }
 
-/// send a http post to a specified http url
+/// Extra attempts `send_http_post` makes after a connection error, timeout, or 5xx.
+pub const HTTP_MAX_RETRIES: u32 = 2;
+/// Wait before the first HTTP retry; doubled before each following one.
+pub const HTTP_RETRY_BACKOFF: Duration = Duration::from_millis(200);
+/// Per-attempt HTTP request timeout.
+pub const HTTP_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Whether a failed HTTP attempt is worth retrying: connection failures, timeouts, and
+/// server-side (5xx) errors. Client errors (4xx) and invalid requests are not.
+pub fn http_error_is_retryable(err: &Error) -> bool {
+    match err.status() {
+        Some(status) => status.is_server_error(),
+        None => err.is_connect() || err.is_timeout() || err.is_request(),
+    }
+}
+
+/// send a http post to a specified http url. Any non-2xx response is an error;
+/// connection errors, timeouts, and 5xx responses are retried up to `HTTP_MAX_RETRIES`
+/// times with a doubling backoff.
 pub async fn send_http_post(
     client: &Client,
-    url: &Arc<String>,
-    arc_string: &Arc<String>,
+    url: &str,
+    message: &str,
     json: &bool,
     debug: &bool,
 ) -> Result<(), Error> {
-    let mut content_type: &str = "text/plain";
-
-    if *json {
-        //send json post
-        let to_json_message: String = arc_string.to_string();
-        content_type = "application/json";
-        match serde_json::from_str::<serde_json::Value>(to_json_message.as_str()) {
-            Ok(val) => {
-                let message = val.to_string();
-                let _response: Response = client
-                    .post(url.to_string().as_str())
-                    .timeout(Duration::from_secs(3))
-                    .header(CONTENT_TYPE, content_type)
-                    .body(message)
-                    .send()
-                    .await?;
-            }
-            Err(val) => {
-                error!("{:?}", val);
-            }
-        }
+    let content_type = if *json {
+        "application/json"
     } else {
-        // send text post
-        let message: String = arc_string.to_string();
-        let response: Response = client
-            .post(url.to_string().as_str())
-            .timeout(Duration::from_secs(3))
-            .header(CONTENT_TYPE, content_type)
-            .body(message)
-            .send()
-            .await?;
-        if *debug {
-            info!(
-                "Completed https request with response code: {:#?}",
-                response.status()
-            );
-        }
-        match response.status() {
-            reqwest::StatusCode::OK => {}
-            reqwest::StatusCode::UNAUTHORIZED => {
-                info!("Unauthorized!");
-            }
-            reqwest::StatusCode::REQUEST_TIMEOUT => {
-                error!("Connection timed out");
-            }
-            _ => {
-                error!("Unexpected error sending HTTP POST!");
-            }
-        }
+        "text/plain"
     };
-    Ok(())
+    let mut backoff = HTTP_RETRY_BACKOFF;
+    let mut attempt = 0;
+    loop {
+        let result = client
+            .post(url)
+            .timeout(HTTP_TIMEOUT)
+            .header(CONTENT_TYPE, content_type)
+            .body(message.to_string())
+            .send()
+            .await
+            .and_then(|response| {
+                if *debug {
+                    info!(
+                        "Completed http request with response code: {}",
+                        response.status()
+                    );
+                }
+                response.error_for_status().map(|_| ())
+            });
+        match result {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt < HTTP_MAX_RETRIES && http_error_is_retryable(&e) => {
+                debug!("HTTP POST attempt {} failed, retrying: {}", attempt + 1, e);
+                attempt += 1;
+                sleep(backoff).await;
+                backoff *= 2;
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// return a modified vec of the args provided plus the canonical paths if those exist
@@ -714,6 +1002,47 @@ pub fn validate_count(len: usize, max: usize, label: &str) -> Result<(), String>
         ))
     } else {
         Ok(())
+    }
+}
+
+/// `url` with any `user:password@` credentials replaced by `***@`, for printing. Strings
+/// that don't parse as a URL are still masked up to the last `@` of their authority.
+pub fn redact_url_credentials(url: &str) -> String {
+    if let Ok(mut parsed) = Url::parse(url) {
+        if parsed.username().is_empty() && parsed.password().is_none() {
+            return url.to_string();
+        }
+        if parsed.set_username("").is_ok() && parsed.set_password(None).is_ok() {
+            let clean = parsed.to_string();
+            if let Some(scheme_end) = clean.find("://") {
+                return format!(
+                    "{}***@{}",
+                    &clean[..scheme_end + 3],
+                    &clean[scheme_end + 3..]
+                );
+            }
+        }
+    }
+    let (scheme, rest) = match url.find("://") {
+        Some(i) => url.split_at(i + 3),
+        None => ("", url),
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    match rest[..authority_end].rfind('@') {
+        Some(at) => format!("{}***{}", scheme, &rest[at..]),
+        None => url.to_string(),
+    }
+}
+
+/// The `--include-uid` list to apply: an empty list counts as not given (with a warning),
+/// because enabling the include filter with no UIDs would silently monitor nothing.
+pub fn effective_include_uid(include_uid: Option<Vec<String>>) -> Option<Vec<String>> {
+    match include_uid {
+        Some(uids) if uids.is_empty() => {
+            warn!("--include-uid / include_uid is empty, ignoring it (all UIDs are monitored)");
+            None
+        }
+        other => other,
     }
 }
 
@@ -809,47 +1138,16 @@ pub async fn output_message(
     client: &Client,
     debug: &bool,
 ) {
-    if *http {
-        if *use_json {
-            let arc_string = Arc::new(json_string.clone());
-            let result = send_http_post(client, global_url, &arc_string, use_json, debug).await;
-            match result {
-                Ok(()) => {}
-                Err(result) => {
-                    error!("HTTP POST Failed: {:?}", result);
-                }
-            }
-        } else {
-            let arc_string = Arc::new(plain_string.clone());
-            let result = send_http_post(client, global_url, &arc_string, use_json, debug).await;
-            match result {
-                Ok(()) => {}
-                Err(result) => {
-                    error!("HTTP POST Failed: {:?}", result);
-                }
-            }
-        }
+    let remote_message: &str = if *use_json { json_string } else { plain_string };
+    if *http
+        && let Err(e) = send_http_post(client, global_url, remote_message, use_json, debug).await
+    {
+        error!("HTTP POST Failed: {}", e);
     }
-    if *syslog {
-        if *use_json {
-            let arc_string = Arc::new(json_string.clone());
-            let result = send_syslog(hostname, &arc_string, syslog_address, use_json, debug).await;
-            match result {
-                Ok(()) => {}
-                Err(result) => {
-                    error!("SYSLOG SEND Failed: {:?}", result);
-                }
-            }
-        } else {
-            let arc_string = Arc::new(plain_string.clone());
-            let result = send_syslog(hostname, &arc_string, syslog_address, use_json, debug).await;
-            match result {
-                Ok(()) => {}
-                Err(result) => {
-                    error!("SYSLOG SEND Failed: {:?}", result);
-                }
-            }
-        }
+    if *syslog
+        && let Err(e) = send_syslog(hostname, remote_message, syslog_address, use_json, debug).await
+    {
+        log_syslog_error(&e);
     }
     if *debug || *use_json {
         // json_string is always populated here when either flag is set (see
@@ -913,14 +1211,170 @@ pub fn get_process_uid(pid: u32) -> Option<u32> {
     Some(Process::new(pid as i32).ok()?.status().ok()?.ruid)
 }
 
+/// Upper bound on cached UID -> username entries (resolved and unknown UIDs alike).
+pub const USERNAME_CACHE_MAX_ENTRIES: usize = 4096;
+/// How long a resolved username is trusted, so renamed or removed users are picked up.
+pub const USERNAME_CACHE_TTL: Duration = Duration::from_secs(300);
+/// How long an unknown UID stays cached, shorter so newly created users show up soon.
+pub const USERNAME_CACHE_NEGATIVE_TTL: Duration = Duration::from_secs(30);
+/// Minimum time between full sweeps of expired entries.
+pub const USERNAME_CACHE_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone)]
+struct UsernameCacheEntry {
+    /// `None` caches a failed lookup (an unknown UID).
+    name: Option<String>,
+    inserted_at: Instant,
+    expires_at: Instant,
+}
+
+/// UID -> username cache with a hard size limit and TTL expiry. Every function takes
+/// the current time as an argument, so tests can move the clock forward without
+/// sleeping.
+///
+/// - Positive entries expire after `ttl`, negative (unknown UID) ones after
+///   `negative_ttl`. Both count toward `max_entries`.
+/// - Expired entries are removed by `sweep`, which `insert` runs at most once every
+///   `sweep_interval` (and always when the cache is full), so UIDs looked up only once
+///   don't pile up.
+/// - When the cache is still full after a sweep, the oldest entry is evicted.
+#[derive(Debug)]
+pub struct UsernameCache {
+    entries: HashMap<u32, UsernameCacheEntry>,
+    max_entries: usize,
+    ttl: Duration,
+    negative_ttl: Duration,
+    sweep_interval: Duration,
+    last_sweep: Option<Instant>,
+}
+
+impl UsernameCache {
+    pub fn new(
+        max_entries: usize,
+        ttl: Duration,
+        negative_ttl: Duration,
+        sweep_interval: Duration,
+    ) -> Self {
+        Self {
+            entries: HashMap::new(),
+            max_entries: max_entries.max(1),
+            ttl,
+            negative_ttl,
+            sweep_interval,
+            last_sweep: None,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// The cached lookup result for `uid`, if there is one and it hasn't expired:
+    /// `Some(Some(name))` for a known user, `Some(None)` for a cached unknown UID.
+    pub fn get(&self, uid: u32, now: Instant) -> Option<Option<String>> {
+        self.entries
+            .get(&uid)
+            .filter(|entry| now < entry.expires_at)
+            .map(|entry| entry.name.clone())
+    }
+
+    /// Remove every expired entry.
+    pub fn sweep(&mut self, now: Instant) {
+        self.entries.retain(|_, entry| now < entry.expires_at);
+        self.last_sweep = Some(now);
+    }
+
+    /// Cache a lookup result (`None` for an unknown UID).
+    pub fn insert(&mut self, uid: u32, name: Option<String>, now: Instant) {
+        let sweep_due = self
+            .last_sweep
+            .is_none_or(|last| now.saturating_duration_since(last) >= self.sweep_interval);
+        let full = !self.entries.contains_key(&uid) && self.entries.len() >= self.max_entries;
+        if sweep_due || full {
+            self.sweep(now);
+        }
+        if !self.entries.contains_key(&uid) && self.entries.len() >= self.max_entries {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.inserted_at)
+                .map(|(uid, _)| *uid);
+            if let Some(oldest) = oldest {
+                self.entries.remove(&oldest);
+            }
+        }
+        let ttl = if name.is_some() {
+            self.ttl
+        } else {
+            self.negative_ttl
+        };
+        self.entries.insert(
+            uid,
+            UsernameCacheEntry {
+                name,
+                inserted_at: now,
+                expires_at: now + ttl,
+            },
+        );
+    }
+
+    /// The username for `uid`: from the cache when fresh, otherwise from `lookup`
+    /// (whose result is cached). Unknown UIDs come back as "unknown".
+    pub fn resolve(
+        &mut self,
+        uid: u32,
+        now: Instant,
+        lookup: impl FnOnce(u32) -> Option<String>,
+    ) -> String {
+        let name = match self.get(uid, now) {
+            Some(cached) => cached,
+            None => {
+                let looked_up = lookup(uid);
+                self.insert(uid, looked_up.clone(), now);
+                looked_up
+            }
+        };
+        name.unwrap_or_else(|| "unknown".to_string())
+    }
+}
+
+static USERNAME_CACHE: LazyLock<Mutex<UsernameCache>> = LazyLock::new(|| {
+    Mutex::new(UsernameCache::new(
+        USERNAME_CACHE_MAX_ENTRIES,
+        USERNAME_CACHE_TTL,
+        USERNAME_CACHE_NEGATIVE_TTL,
+        USERNAME_CACHE_SWEEP_INTERVAL,
+    ))
+});
+
+fn lookup_username(uid: u32) -> Option<String> {
+    get_user_by_uid(uid).map(|u| u.name().to_string_lossy().into_owned())
+}
+
 /// Resolve a UID to its username, falling back to "unknown" rather than failing outright
 /// when the UID doesn't map to a known user (e.g. an NSS/LDAP lookup failure) -- the UID
-/// itself is still meaningful even when the name isn't available. This can hit
-/// network-backed NSS, so callers polling many processes in --verbose mode should cache
-/// the result per UID for the duration of a single poll (most processes on a host share a
-/// handful of UIDs), the same way parent-comm lookups are already cached.
+/// itself is still meaningful even when the name isn't available. Results (including
+/// unknown UIDs) are cached process-wide in a bounded TTL cache (see `UsernameCache`),
+/// since this can hit network-backed NSS and is called for every event.
 pub fn resolve_username(uid: u32) -> String {
-    get_user_by_uid(uid)
-        .map(|u| u.name().to_string_lossy().into_owned())
-        .unwrap_or_else(|| "unknown".to_string())
+    let now = Instant::now();
+    let cached = USERNAME_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(uid, now);
+    if let Some(name) = cached {
+        return name.unwrap_or_else(|| "unknown".to_string());
+    }
+    // look up without holding the lock, so one slow NSS query doesn't stall every
+    // other consumer's (cached) lookups
+    let looked_up = lookup_username(uid);
+    USERNAME_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(uid, looked_up.clone(), Instant::now());
+    looked_up.unwrap_or_else(|| "unknown".to_string())
 }

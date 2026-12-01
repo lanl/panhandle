@@ -16,12 +16,14 @@ Monitor events from the bash shell using the readline function.
 .TP
 \fB-c, --config\fP
 Pass arguments from a config file in YAML or JSON, the default config file is located at \fI/opt/panhandle/panhandle.yaml\fP. Arguments provided in the command line will overwrite those given in the config file.
+On/off options (such as \fB--json\fP, \fB--quiet\fP, \fB--cpu\fP or \fB--bash\fP) are combined instead: an option enabled in the config file stays enabled and cannot be turned off from the command line; edit the config file to disable it.
+In a config file, \fBsyslog:\fP with no value (or an empty string) means local syslog (\fI/dev/log\fP), the same as a bare \fB--syslog\fP.
 .TP
 \fB-d, --debug\fP
 Invalidates json option and returns output to help identify why the program might not pick up on desired events.
 .TP
 \fB-e, --executables\fI <EXECUTABLES>\fR
-Specify a comma separated list of absolute executable paths to exclusively monitor. Maximum limit is 20.
+Specify a comma separated list of absolute executable paths to exclusively monitor. Maximum limit is 20 paths as listed; the canonical form of each path (e.g. /usr/bin/ls for /bin/ls) is added automatically and does not count against the limit. Empty entries are rejected.
 .TP
 \fB--pid-list\fI <PIDS>\fR
 Specify a list of PIDs to track when using the following metric collection options: CPU, GPU, memory, memory_faults, socket, io, bound. Leaving empty defaults to showing global (all PIDs) usage.
@@ -42,7 +44,7 @@ Print help
 Omit logging stdout to the terminal.
 .TP
 \fB--include-uid\fI <UID(s)>\fR
-Only include events from the specified uid(s), can be a comma separated list. Maximum limit is 10. Does not override --exclude-min-uid/--exclude-max-uid: a uid in the excluded range is still excluded even if it's listed here.
+Only include events from the specified uid(s), can be a comma separated list. Maximum limit is 10. Does not override --exclude-min-uid/--exclude-max-uid: a uid in the excluded range is still excluded even if it's listed here. An empty list is ignored (with a warning) rather than excluding every uid.
 .TP
 \fB-j, --json\fP
 Output events as valid json strings separated by newlines.
@@ -104,6 +106,8 @@ The comm is the kernel's short process name: the file name the process was start
 Scope --syscalls blocking to a single cgroup v2 directory (e.g. /sys/fs/cgroup/myjob.slice)
 instead of blocking system-wide. Requires a kernel with LsmCgroup support (6.0+) and, like
 --syscalls generally, "bpf" in the kernel's active LSM list to actually enforce anything.
+.IP
+\fB--cgroup\fP, \fB--comm-allow\fP, \fB--comm-deny\fP and \fB--block-paths\fP only take effect together with \fB--syscalls\fP; panhandle prints a warning when they are given without it. Empty list entries are rejected.
 .SS "output subcommand"
 Output destinations are only available via the \fBoutput\fP subcommand, placed after any
 other options on the command line (e.g. \fBpanhandle --bash output --file /var/log/panhandle.log\fP).
@@ -111,10 +115,10 @@ With no \fBoutput\fP subcommand given, events are only written to stdout (unless
 is set). All three destinations below may be combined.
 .TP
 \fB--file\fI <FILE>\fR
-Specify the absolute path to the desired log file.
+Specify the absolute path to the desired log file. A new log file is created with mode 0600; the permissions of an existing file are left unchanged. The path must not be a symbolic link.
 .TP
 \fB--http\fI <URL>\fR
-Output events to the specified HTTP endpoint.
+Output events to the specified HTTP endpoint. Each event is sent as a POST (\fIapplication/json\fP with \fB--json\fP, otherwise \fItext/plain\fP); any non-2xx response counts as a failure, and connection errors, timeouts and 5xx responses are retried twice. Credentials in the URL are masked in \fB--verbose\fP output.
 .TP
 \fB--syslog\fI [<SYSLOG>]\fR
 Output events to syslog. Local or remote options are supported.
@@ -123,6 +127,10 @@ Local example: --syslog /dev/log or --syslog unix or --syslog
 Remote TCP example: --syslog hpcsyslog.lanl.gov:514/tcp
 Remote UDP example: --syslog hpcsyslog.lanl.gov:514/udp
 .fi
+.IP
+One connection to the syslog server is kept open and reused; after a failure it is reopened, waiting longer between attempts (1 second, doubling up to 1 minute) while the server stays unreachable. Over UDP, messages longer than 1800 bytes are cut and end with "...[truncated]"; execve events with many arguments or environment variables can exceed this, so use TCP to receive them in full.
+.IP
+HTTP and syslog sends happen in the background through a queue of up to 1024 events, so a slow destination does not cause kernel events to be lost. If the queue fills up, new events are not sent to HTTP/syslog (they are still written to the terminal and \fB--file\fP), and a warning with the number of dropped events is logged at most every 10 seconds. On shutdown (\fBctrl-c\fP or SIGTERM, e.g. \fBsystemctl stop\fP) queued events are sent for up to 5 seconds.
 .SH FILES
 .TP
 \fC/opt/panhandle/panhandle.yaml\fR

@@ -11,6 +11,9 @@ use panhandle_common::{MAX_COMM_LENGTH, MAX_PATH_LENGTH};
 /// desired user behavior. These include UID filtering as well as filtering for the use of specific executables.
 /// Specified events are logged for further reporting and/or analysis. Logging options include file, http, syslog,
 /// or terminal output for selected events.
+///
+/// Note: on/off options (e.g. --json, --quiet, --cpu) are combined with the config file's
+/// values: an option enabled in the config file cannot be turned off from the command line.
 #[derive(Parser, Debug, Clone, Deserialize, PartialEq, Default)]
 #[command(
     version,
@@ -309,9 +312,31 @@ pub struct ConfigArgs {
 #[derive(Debug, Deserialize, Clone, PartialEq)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum OutputConfig {
-    File { file: std::path::PathBuf },
-    Http { http: String },
-    Syslog { syslog: Option<Option<String>> },
+    File {
+        file: std::path::PathBuf,
+    },
+    Http {
+        http: String,
+    },
+    Syslog {
+        // `syslog:` with no value (YAML null / JSON null) or an empty string means the
+        // local default (/dev/log), the same as a bare `--syslog` on the command line
+        #[serde(deserialize_with = "deserialize_syslog_address")]
+        syslog: Option<Option<String>>,
+    },
+}
+
+/// Deserialize a config-file `syslog` value so that null and "" both mean "local syslog"
+/// (`Some(None)`), rather than serde's default of null -> `None`, which silently
+/// disabled syslog output. A key that is present is always `Some`.
+pub fn deserialize_syslog_address<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value: Option<String> = Option::deserialize(deserializer)?;
+    Ok(Some(value.filter(|addr| !addr.trim().is_empty())))
 }
 
 // into function to convert structure of config args to structure of cli args, as main is expecting
@@ -630,7 +655,7 @@ pub async fn load_config_args(config_path: String) -> Result<ConfigArgs, String>
     }
 
     let contents = fs::read_to_string(path_ref)
-        .unwrap_or_else(|e| format!("Failed to read config file {}: {}", path, e));
+        .map_err(|e| format!("Failed to read config file {}: {}", path, e))?;
 
     // store deserialized config args
     match path_ref.extension().and_then(|e| e.to_str()) {
@@ -645,7 +670,9 @@ pub async fn load_config_args(config_path: String) -> Result<ConfigArgs, String>
 // Clap validation functions for comm and path lengths for process blocking feature.
 // Also reused directly on config-file-sourced values, which don't go through clap.
 pub fn validate_path_length(s: &str) -> Result<String, String> {
-    if s.len() > MAX_PATH_LENGTH {
+    if s.is_empty() {
+        Err("Path must not be empty".to_string())
+    } else if s.len() > MAX_PATH_LENGTH {
         Err(format!(
             "Path exceeds maximum length of {} bytes (got {} bytes): {}",
             MAX_PATH_LENGTH,
@@ -658,7 +685,9 @@ pub fn validate_path_length(s: &str) -> Result<String, String> {
 }
 
 pub fn validate_comm_length(s: &str) -> Result<String, String> {
-    if s.len() > MAX_COMM_LENGTH {
+    if s.is_empty() {
+        Err("Process name (comm) must not be empty".to_string())
+    } else if s.len() > MAX_COMM_LENGTH {
         Err(format!(
             "Process name (comm) exceeds maximum length of {} bytes (got {} bytes): {}",
             MAX_COMM_LENGTH,
@@ -686,4 +715,36 @@ pub fn validate_syscalls(syscalls: &[String]) -> Result<(), String> {
         )),
         None => Ok(()),
     }
+}
+
+/// Error if any entry of a list-valued option is empty (e.g. `--executables a,,b` or
+/// `executables: [""]`). An empty --block-paths/--comm-* entry would also collide with the
+/// all-zero placeholder key in the eBPF maps.
+pub fn validate_no_empty_entries(option: &str, entries: &[String]) -> Result<(), String> {
+    if entries.iter().any(|entry| entry.trim().is_empty()) {
+        Err(format!("{} must not contain empty entries", option))
+    } else {
+        Ok(())
+    }
+}
+
+/// Options that only take effect together with --syscalls and were given without it.
+pub fn blocking_options_without_syscalls(args: &RawArgs) -> Vec<&'static str> {
+    if args.syscalls.is_some() {
+        return Vec::new();
+    }
+    let mut unused = Vec::new();
+    if args.cgroup.is_some() {
+        unused.push("--cgroup");
+    }
+    if args.comm_allow.is_some() {
+        unused.push("--comm-allow");
+    }
+    if args.comm_deny.is_some() {
+        unused.push("--comm-deny");
+    }
+    if args.block_paths.is_some() {
+        unused.push("--block-paths");
+    }
+    unused
 }

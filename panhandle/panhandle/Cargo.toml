@@ -33,6 +33,7 @@ linux-taskstats = "0.7.0"
 yaml_serde = "0.10.7"
 thiserror = "2.0"
 log = "0.4"
+libc = "0.2"
 time = { workspace = true }
 
 [build-dependencies]

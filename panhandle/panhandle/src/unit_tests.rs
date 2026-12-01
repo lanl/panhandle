@@ -2979,3 +2979,664 @@ mod tests {
         assert!(map.get(&2).is_none());
     }
 }
+
+// Tests for the output pipeline, config, and validation fixes: NUL-cut decoding, the
+// UID cache, syslog/HTTP delivery, the output queue, and argument validation.
+#[cfg(test)]
+mod output_pipeline_tests {
+    use std::{
+        sync::{Arc, Mutex},
+        time::{Duration, Instant},
+    };
+
+    use panhandle_common::*;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    use crate::{helpers::*, input_configs::*};
+
+    #[test]
+    fn test_decode_c_string_cuts_at_first_nul_before_decoding() {
+        // stale, invalid UTF-8 scratch data after the NUL must not erase the field
+        let buf = *b"/usr/bin/ls\0\xff\xfe junk\0\0";
+        assert_eq!(decode_c_string(&buf), "/usr/bin/ls");
+
+        // no NUL at all: the whole buffer is the string
+        assert_eq!(decode_c_string(b"abc"), "abc");
+
+        // a multi-byte char cut off at the end of the buffer keeps the rest
+        let cut = [b'h', b'i', 0xC3];
+        assert_eq!(decode_c_string(&cut), "hi\u{FFFD}");
+
+        // all zero / leading NUL is an empty string
+        assert_eq!(decode_c_string(&[0u8; 8]), "");
+        assert_eq!(decode_c_string(b"\0abc"), "");
+    }
+
+    #[test]
+    fn test_decode_c_string_slots_skips_empty_and_trims() {
+        let mut slots = [[0u8; 8]; 3];
+        slots[0][..4].copy_from_slice(b" ls ");
+        slots[0][5] = 0xFF; // stale data after the NUL
+        slots[2][..2].copy_from_slice(b"-l");
+        assert_eq!(decode_c_string_slots(&slots), vec!["ls", "-l"]);
+    }
+
+    #[test]
+    fn test_render_execve_event_ignores_stale_bytes_after_nul() {
+        let mut event = ExecveEvent::new_for_test();
+        event.uid = u32::MAX;
+        event.filename[..7].copy_from_slice(b"/bin/ls");
+        event.filename[8] = 0xFF;
+        event.command[..2].copy_from_slice(b"sh");
+        event.command[3] = 0xFE;
+        event.argv[0][..2].copy_from_slice(b"ls");
+        event.argv[0][3] = 0xFF;
+        event.envp[0][..6].copy_from_slice(b"HOME=/");
+
+        let json = render_execve_event(&event, &[], "node1", true, "2026-12-01_00:00:00")
+            .expect("unfiltered event is rendered");
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["filename"], "/bin/ls");
+        assert_eq!(value["command"], "sh");
+        assert_eq!(value["args"], serde_json::json!(["ls"]));
+        assert_eq!(value["envs"], serde_json::json!(["HOME=/"]));
+        assert_eq!(value["moniker"], "unknown");
+
+        let plain = render_execve_event(&event, &[], "node1", false, "ts").unwrap();
+        assert!(plain.contains("filename: /bin/ls, command: sh,"), "{plain}");
+        assert!(plain.contains("args: [ls,], envs: [HOME=/,]"), "{plain}");
+
+        // the --executables filter still applies to the decoded filename
+        let filter = vec!["/usr/bin/ssh".to_string()];
+        assert!(render_execve_event(&event, &filter, "node1", true, "ts").is_none());
+        let filter = vec!["/bin/ls".to_string()];
+        assert!(render_execve_event(&event, &filter, "node1", true, "ts").is_some());
+    }
+
+    #[test]
+    fn test_render_shell_event_ignores_stale_bytes_after_nul() {
+        let mut event = Readline::new_for_test();
+        event.uid = u32::MAX;
+        event.command[..4].copy_from_slice(b"bash");
+        event.command[5] = 0xFF;
+        event.entry[..5].copy_from_slice(b"ls -l");
+        event.entry[6] = 0xC3;
+        let json = render_shell_event(&event, &[], "node1", true, "ts").unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["command"], "bash");
+        assert_eq!(value["entry"], "ls -l");
+        let plain = render_shell_event(&event, &[], "node1", false, "ts").unwrap();
+        assert!(plain.contains("entry: ls -l, command: bash,"), "{plain}");
+    }
+
+    #[test]
+    fn test_format_event_timestamp() {
+        let ts = time::OffsetDateTime::from_unix_timestamp(1_796_130_245).unwrap();
+        assert_eq!(format_event_timestamp(ts), "2026-12-01_13:04:05");
+    }
+
+    fn test_cache(max: usize) -> UsernameCache {
+        UsernameCache::new(
+            max,
+            Duration::from_secs(300),
+            Duration::from_secs(30),
+            Duration::from_secs(60),
+        )
+    }
+
+    #[test]
+    fn test_username_cache_never_exceeds_max() {
+        let mut cache = test_cache(8);
+        let start = Instant::now();
+        for uid in 0..1000u32 {
+            let now = start + Duration::from_millis(uid as u64);
+            let name = if uid % 3 == 0 {
+                None
+            } else {
+                Some(format!("user{uid}"))
+            };
+            cache.insert(uid, name, now);
+            assert!(cache.len() <= 8, "cache grew to {}", cache.len());
+        }
+        // the oldest entries were evicted, the newest kept
+        let now = start + Duration::from_secs(1);
+        assert_eq!(cache.get(999, now), Some(None));
+        assert_eq!(cache.get(998, now), Some(Some("user998".to_string())));
+        assert_eq!(cache.get(0, now), None);
+    }
+
+    #[test]
+    fn test_username_cache_sweep_evicts_expired_entries() {
+        let mut cache = test_cache(100);
+        let start = Instant::now();
+        for uid in 0..10 {
+            cache.insert(uid, Some(format!("user{uid}")), start);
+        }
+        assert_eq!(cache.len(), 10);
+
+        // nothing expires before the TTL
+        cache.sweep(start + Duration::from_secs(299));
+        assert_eq!(cache.len(), 10);
+
+        // an explicit sweep after the TTL removes them all, without any lookup
+        cache.sweep(start + Duration::from_secs(300));
+        assert!(cache.is_empty());
+
+        // insert also sweeps periodically, so one-off UIDs don't accumulate
+        for uid in 0..10 {
+            cache.insert(uid, Some(format!("user{uid}")), start);
+        }
+        cache.insert(
+            500,
+            Some("late".to_string()),
+            start + Duration::from_secs(400),
+        );
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn test_username_cache_negative_entries_expire_sooner() {
+        let mut cache = test_cache(100);
+        let start = Instant::now();
+        cache.insert(1, None, start);
+        cache.insert(2, Some("alice".to_string()), start);
+
+        let soon = start + Duration::from_secs(29);
+        assert_eq!(cache.get(1, soon), Some(None));
+        let later = start + Duration::from_secs(30);
+        assert_eq!(cache.get(1, later), None, "negative entry should expire");
+        assert_eq!(cache.get(2, later), Some(Some("alice".to_string())));
+        assert_eq!(cache.get(2, start + Duration::from_secs(300)), None);
+
+        // negative entries count toward the bound too
+        let mut small = test_cache(2);
+        for uid in 0..5 {
+            small.insert(uid, None, start);
+        }
+        assert_eq!(small.len(), 2);
+    }
+
+    #[test]
+    fn test_username_cache_resolve_uses_lookup_once_until_expiry() {
+        let mut cache = test_cache(16);
+        let start = Instant::now();
+        let mut calls = 0;
+        let mut lookup = |now| {
+            cache.resolve(7, now, |_| {
+                calls += 1;
+                Some("bob".to_string())
+            })
+        };
+        assert_eq!(lookup(start), "bob");
+        assert_eq!(lookup(start + Duration::from_secs(10)), "bob");
+        assert_eq!(lookup(start + Duration::from_secs(301)), "bob");
+        assert_eq!(calls, 2);
+
+        let mut cache = test_cache(16);
+        assert_eq!(cache.resolve(9, start, |_| None), "unknown");
+        assert_eq!(
+            cache.resolve(9, start + Duration::from_secs(1), |_| Some("x".into())),
+            "unknown",
+            "cached negative result is reused"
+        );
+        assert_eq!(
+            cache.resolve(9, start + Duration::from_secs(31), |_| Some("x".into())),
+            "x"
+        );
+    }
+
+    #[test]
+    fn test_syslog_config_null_and_empty_mean_local() {
+        let parse_yaml = |yaml: &str| -> ConfigArgs { yaml_serde::from_str(yaml).unwrap() };
+        let parse_json = |json: &str| -> ConfigArgs { serde_json::from_str(json).unwrap() };
+        let local = Some(vec![OutputConfig::Syslog { syslog: Some(None) }]);
+
+        assert_eq!(parse_yaml("output:\n  - syslog:\n").output, local);
+        assert_eq!(parse_yaml("output:\n  - syslog: ~\n").output, local);
+        assert_eq!(parse_yaml("output:\n  - syslog: \"\"\n").output, local);
+        assert_eq!(
+            parse_json(r#"{"output": [{"syslog": null}]}"#).output,
+            local
+        );
+        assert_eq!(parse_json(r#"{"output": [{"syslog": ""}]}"#).output, local);
+
+        let remote = Some(vec![OutputConfig::Syslog {
+            syslog: Some(Some("host:514/tcp".to_string())),
+        }]);
+        assert_eq!(
+            parse_yaml("output:\n  - syslog: host:514/tcp\n").output,
+            remote
+        );
+        assert_eq!(
+            parse_json(r#"{"output": [{"syslog": "host:514/tcp"}]}"#).output,
+            remote
+        );
+
+        // a null syslog entry in a config file turns syslog on, like a bare --syslog
+        let args: RawArgs = parse_yaml("output:\n  - file: /tmp/x.log\n  - syslog:\n").into();
+        match args.output {
+            Some(OutputCommand::Output { syslog, .. }) => assert_eq!(syslog, Some(None)),
+            other => panic!("unexpected output {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_load_config_args_null_syslog_from_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = dir.path().join("c.yaml");
+        std::fs::write(&yaml, "output:\n  - syslog:\n").unwrap();
+        let json = dir.path().join("c.json");
+        std::fs::write(&json, r#"{"output": [{"syslog": null}]}"#).unwrap();
+        for path in [yaml, json] {
+            let config = load_config_args(path.to_string_lossy().to_string())
+                .await
+                .unwrap();
+            assert_eq!(
+                config.output,
+                Some(vec![OutputConfig::Syslog { syslog: Some(None) }])
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_load_config_args_read_error_is_returned() {
+        // a directory exists but can't be read as a file
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::create_dir(&path).unwrap();
+        let err = load_config_args(path.to_string_lossy().to_string())
+            .await
+            .unwrap_err();
+        assert!(err.starts_with("Failed to read config file"), "{err}");
+    }
+
+    #[test]
+    fn test_effective_include_uid_empty_is_unset() {
+        assert_eq!(effective_include_uid(Some(Vec::new())), None);
+        assert_eq!(effective_include_uid(None), None);
+        assert_eq!(
+            effective_include_uid(Some(vec!["1000".to_string()])),
+            Some(vec!["1000".to_string()])
+        );
+    }
+
+    #[test]
+    fn test_empty_entries_rejected() {
+        assert!(validate_path_length("").is_err());
+        assert!(validate_comm_length("").is_err());
+        assert!(validate_path_length("/etc/shadow").is_ok());
+        assert!(validate_comm_length("bash").is_ok());
+
+        let ok = vec!["a".to_string(), "b".to_string()];
+        assert!(validate_no_empty_entries("--comm-deny", &ok).is_ok());
+        for bad in [vec!["a".to_string(), String::new()], vec!["  ".to_string()]] {
+            let err = validate_no_empty_entries("--comm-deny", &bad).unwrap_err();
+            assert!(err.contains("--comm-deny"), "{err}");
+        }
+
+        // clap rejects an empty entry in a comma-separated list
+        use clap::Parser;
+        assert!(RawArgs::try_parse_from(["panhandle", "--comm-deny", "bash,"]).is_err());
+        assert!(RawArgs::try_parse_from(["panhandle", "--block-paths", ",/etc"]).is_err());
+    }
+
+    #[test]
+    fn test_blocking_options_without_syscalls() {
+        let args = RawArgs {
+            comm_deny: Some(vec!["bash".to_string()]),
+            cgroup: Some("/sys/fs/cgroup/x".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            blocking_options_without_syscalls(&args),
+            vec!["--cgroup", "--comm-deny"]
+        );
+        let args = RawArgs {
+            syscalls: Some(vec!["open".to_string()]),
+            ..args
+        };
+        assert!(blocking_options_without_syscalls(&args).is_empty());
+        assert!(blocking_options_without_syscalls(&RawArgs::default()).is_empty());
+    }
+
+    #[test]
+    fn test_redact_url_credentials() {
+        assert_eq!(
+            redact_url_credentials("https://user:secret@example.com:8443/path?q=1"),
+            "https://***@example.com:8443/path?q=1"
+        );
+        assert_eq!(
+            redact_url_credentials("http://token@example.com/"),
+            "http://***@example.com/"
+        );
+        assert_eq!(
+            redact_url_credentials("http://example.com/a@b"),
+            "http://example.com/a@b"
+        );
+        assert_eq!(redact_url_credentials("not a url"), "not a url");
+        assert_eq!(
+            redact_url_credentials("weird://us er:p@ss@host/x"),
+            "weird://***@host/x"
+        );
+    }
+
+    #[test]
+    fn test_truncate_with_marker() {
+        assert_eq!(truncate_with_marker("short", 100), "short");
+        let long = "x".repeat(5000);
+        let cut = truncate_with_marker(&long, SYSLOG_UDP_MAX_MESSAGE);
+        assert_eq!(cut.len(), SYSLOG_UDP_MAX_MESSAGE);
+        assert!(cut.ends_with(SYSLOG_TRUNCATION_MARKER));
+        // never splits a multi-byte char
+        let wide = "é".repeat(2000);
+        let cut = truncate_with_marker(&wide, 101);
+        assert!(cut.len() <= 101);
+        assert!(cut.ends_with(SYSLOG_TRUNCATION_MARKER));
+    }
+
+    #[test]
+    fn test_prepare_syslog_message_per_transport() {
+        let long = "y".repeat(4000);
+        let udp = prepare_syslog_message(&long, SyslogTransport::Udp, false);
+        assert!(udp.len() <= SYSLOG_UDP_MAX_MESSAGE);
+        let tcp = prepare_syslog_message(&long, SyslogTransport::Tcp, true);
+        assert_eq!(tcp.len(), long.len() + 1);
+        assert!(tcp.ends_with('\n'));
+        assert_eq!(
+            prepare_syslog_message("a\0b", SyslogTransport::Unix, false),
+            "ab"
+        );
+        assert_eq!(
+            syslog_transport("h:514/tcp"),
+            (SyslogTransport::Tcp, "h:514")
+        );
+        assert_eq!(
+            syslog_transport("h:514/udp"),
+            (SyslogTransport::Udp, "h:514")
+        );
+        assert_eq!(syslog_transport("/dev/log").0, SyslogTransport::Unix);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_send_syslog_udp_reuses_connection_and_truncates() {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let address = format!("127.0.0.1:{}/udp", socket.local_addr().unwrap().port());
+
+        let long = "z".repeat(10_000);
+        send_syslog("host", "first", &address, &false, &false)
+            .await
+            .unwrap();
+        send_syslog("host", &long, &address, &false, &false)
+            .await
+            .unwrap();
+
+        let mut buf = [0u8; 65536];
+        let (len1, src1) = socket.recv_from(&mut buf).unwrap();
+        assert!(String::from_utf8_lossy(&buf[..len1]).contains("first"));
+        let (len2, src2) = socket.recv_from(&mut buf).unwrap();
+        let second = String::from_utf8_lossy(&buf[..len2]);
+        assert!(second.ends_with(SYSLOG_TRUNCATION_MARKER), "{second}");
+        assert!(len2 < 2048, "datagram of {len2} bytes");
+        // both datagrams came from the same (reused) socket
+        assert_eq!(src1, src2);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_send_syslog_tcp_down_backs_off_instead_of_reconnecting() {
+        // grab a free port, then close it so nothing is listening
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let address = format!("127.0.0.1:{port}/tcp");
+        assert!(
+            send_syslog("host", "a", &address, &false, &false)
+                .await
+                .is_err()
+        );
+        // a second send right away doesn't try to connect again
+        let err = send_syslog("host", "b", &address, &false, &false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("next reconnect attempt"), "{err}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_send_syslog_tcp_keeps_one_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("127.0.0.1:{}/tcp", listener.local_addr().unwrap().port());
+        let accepted = Arc::new(Mutex::new(0usize));
+        let received = Arc::new(Mutex::new(String::new()));
+        {
+            let accepted = accepted.clone();
+            let received = received.clone();
+            tokio::spawn(async move {
+                loop {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    *accepted.lock().unwrap() += 1;
+                    let received = received.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        while let Ok(n) = stream.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            received
+                                .lock()
+                                .unwrap()
+                                .push_str(&String::from_utf8_lossy(&buf[..n]));
+                        }
+                    });
+                }
+            });
+        }
+        for i in 0..3 {
+            send_syslog("host", &format!("msg{i}"), &address, &false, &false)
+                .await
+                .unwrap();
+        }
+        for _ in 0..50 {
+            if received.lock().unwrap().contains("msg2") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(received.lock().unwrap().contains("msg0"));
+        assert!(received.lock().unwrap().contains("msg2"));
+        assert_eq!(*accepted.lock().unwrap(), 1);
+    }
+
+    /// One request seen by `fake_http_server`.
+    #[derive(Debug, Clone)]
+    struct SeenRequest {
+        content_type: String,
+        body: String,
+    }
+
+    /// Minimal HTTP/1.1 server answering each request with the next status from
+    /// `statuses` (the last one repeats), recording every request.
+    async fn fake_http_server(statuses: Vec<u16>) -> (String, Arc<Mutex<Vec<SeenRequest>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/ingest", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_server = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut data = Vec::new();
+                let mut buf = [0u8; 4096];
+                let (headers, body_start) = loop {
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break (String::new(), 0);
+                    }
+                    data.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break (String::from_utf8_lossy(&data[..pos]).to_string(), pos + 4);
+                    }
+                };
+                if headers.is_empty() {
+                    continue;
+                }
+                let header = |name: &str| {
+                    headers
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+                        })
+                        .unwrap_or_default()
+                };
+                let length: usize = header("content-length").parse().unwrap_or(0);
+                while data.len() < body_start + length {
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    data.extend_from_slice(&buf[..n]);
+                }
+                let index = {
+                    let mut seen = seen_server.lock().unwrap();
+                    seen.push(SeenRequest {
+                        content_type: header("content-type"),
+                        body: String::from_utf8_lossy(&data[body_start..]).to_string(),
+                    });
+                    seen.len() - 1
+                };
+                let status = statuses[index.min(statuses.len() - 1)];
+                let response = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (url, seen)
+    }
+
+    #[tokio::test]
+    async fn test_send_http_post_status_handling() {
+        let client = reqwest::Client::new();
+
+        // 2xx: success, one request, JSON body sent byte-for-byte
+        let (url, seen) = fake_http_server(vec![204]).await;
+        let body = r#"{"b":1,"a":"x"}"#;
+        send_http_post(&client, &url, body, &true, &false)
+            .await
+            .unwrap();
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].body, body);
+        assert_eq!(requests[0].content_type, "application/json");
+
+        // 4xx: an error for JSON and text alike, and not retried
+        for json in [true, false] {
+            let (url, seen) = fake_http_server(vec![401]).await;
+            let err = send_http_post(&client, &url, "m", &json, &false)
+                .await
+                .unwrap_err();
+            assert_eq!(err.status().map(|s| s.as_u16()), Some(401));
+            assert_eq!(seen.lock().unwrap().len(), 1);
+        }
+
+        // 5xx: retried HTTP_MAX_RETRIES times, then reported
+        let (url, seen) = fake_http_server(vec![503]).await;
+        let err = send_http_post(&client, &url, "m", &false, &false)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status().map(|s| s.as_u16()), Some(503));
+        assert_eq!(seen.lock().unwrap().len(), 1 + HTTP_MAX_RETRIES as usize);
+        assert_eq!(seen.lock().unwrap()[0].content_type, "text/plain");
+
+        // a 5xx followed by success counts as success
+        let (url, seen) = fake_http_server(vec![500, 200]).await;
+        send_http_post(&client, &url, "m", &false, &false)
+            .await
+            .unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    fn http_sinks(url: &str) -> OutputSinks {
+        OutputSinks {
+            client: reqwest::Client::new(),
+            http: true,
+            url: Arc::new(url.to_string()),
+            syslog: false,
+            syslog_address: Arc::new(String::new()),
+            hostname: Arc::new("node1".to_string()),
+            json: false,
+            debug: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_output_queue_keeps_order_and_flushes_on_shutdown() {
+        let (url, seen) = fake_http_server(vec![200]).await;
+        let (queue, worker) = spawn_output_worker(http_sinks(&url), 64, Duration::from_secs(10));
+        for i in 0..5 {
+            assert!(queue.push(format!("event {i}")));
+        }
+        worker.request_shutdown();
+        worker.join.await.unwrap();
+        let bodies: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r.body.clone())
+            .collect();
+        assert_eq!(
+            bodies,
+            (0..5).map(|i| format!("event {i}")).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_output_queue_drops_when_full_and_reports() {
+        let (url, seen) = fake_http_server(vec![200]).await;
+        let (queue, worker) = spawn_output_worker(http_sinks(&url), 2, Duration::from_secs(10));
+        // the current-thread test runtime can't run the worker until we yield, so the
+        // queue fills up after two messages
+        assert!(queue.push("a".to_string()));
+        assert!(queue.push("b".to_string()));
+        assert!(!queue.push("c".to_string()));
+        assert!(!queue.push("d".to_string()));
+        assert_eq!(queue.dropped(), 2);
+
+        worker.request_shutdown();
+        worker.join.await.unwrap();
+        // the dropped count was reported and reset
+        assert_eq!(queue.dropped(), 0);
+        let bodies: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r.body.clone())
+            .collect();
+        assert_eq!(bodies.len(), 3, "{bodies:?}");
+        assert_eq!(&bodies[..2], ["a", "b"]);
+        assert!(bodies[2].contains("2 events dropped"), "{}", bodies[2]);
+    }
+
+    #[test]
+    fn test_saturating_increment_does_not_overflow() {
+        let counter = std::sync::atomic::AtomicU64::new(u64::MAX - 1);
+        saturating_increment(&counter);
+        saturating_increment(&counter);
+        assert_eq!(counter.load(std::sync::atomic::Ordering::Relaxed), u64::MAX);
+    }
+
+    #[test]
+    fn test_dropped_messages_report_formats() {
+        let json = dropped_messages_report("node1", true, 7, "ts");
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["dropped"], 7);
+        let plain = dropped_messages_report("node1", false, 7, "ts");
+        assert!(plain.contains("7 events dropped"));
+    }
+}

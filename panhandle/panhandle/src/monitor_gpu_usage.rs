@@ -1,6 +1,11 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::Arc,
+};
 
-use machine_info::Machine;
+use machine_info::{GraphicsProcessUtilization, GraphicsUsage, Machine};
+use procfs::process::Process;
 use reqwest::Client;
 
 use crate::helpers::*;
@@ -13,18 +18,70 @@ Per process messages contain:
 - Comm (process name)
 - PPID (if verbose)
 - Parent_Comm (if verbose)
-- GPU ID
-- VRAM usage as percentage
+- GPU ID (NVML device index)
+- "VRAM" percentage: NVML's per-process memory *utilisation*, i.e. the share of time
+  the memory controller was busy (bandwidth), NOT the share of VRAM occupied
 - Encoder/Decoder usage
 
 Per GPU messages contain:
 - GPU ID
 - GPU utilization percentage
-- VRAM usage as percentage
-- VRAM usage in bytes
+- "VRAM" percentage: device memory utilisation (bandwidth), NOT occupancy
+- VRAM used, in MB (this one is real occupancy)
 - Encoder/Decoder usage
 - Temperature
+
+The "VRAM"/"VRAM_Percent" names are kept for output compatibility. Occupancy as a
+percentage would need the device's total memory, which machine-info only exposes through
+its heavyweight (and equally panicky) system_info().
 */
+
+/// `machine.graphics_status()`, with its panics contained. machine-info unwrap()s every
+/// NVML call, so an idle GPU (process utilisation NotFound) or one without NVENC
+/// (encoder utilisation NotSupported) panics inside it; uncaught, that would kill the
+/// monitor task for good. A panicking poll is logged and skipped instead.
+/// Note: the process-wide panic hook still runs (and logs) before the unwind is caught.
+pub fn sample_graphics(machine: &Machine) -> Option<Vec<GraphicsUsage>> {
+    match catch_unwind(AssertUnwindSafe(|| machine.graphics_status())) {
+        Ok(gpus) => Some(gpus),
+        Err(panic) => {
+            let why = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .unwrap_or("unknown panic");
+            log::warn!("GPU sampling failed, skipping this poll: {}", why);
+            None
+        }
+    }
+}
+
+/// Collapse NVML's per-process samples to one record per pid: process_utilization_stats
+/// returns one sample per pid per sampling period still in its buffer, so a pid can
+/// appear several times. Each field keeps its maximum across the pid's samples. Order
+/// follows each pid's first appearance. The dedupe set lives only for this call.
+pub fn dedupe_gpu_processes(
+    processes: Vec<GraphicsProcessUtilization>,
+) -> Vec<GraphicsProcessUtilization> {
+    let mut index: HashMap<u32, usize> = HashMap::new();
+    let mut out: Vec<GraphicsProcessUtilization> = Vec::new();
+    for p in processes {
+        match index.get(&p.pid) {
+            Some(&i) => {
+                let existing = &mut out[i];
+                existing.gpu = existing.gpu.max(p.gpu);
+                existing.memory = existing.memory.max(p.memory);
+                existing.encoder = existing.encoder.max(p.encoder);
+                existing.decoder = existing.decoder.max(p.decoder);
+            }
+            None => {
+                index.insert(p.pid, out.len());
+                out.push(p);
+            }
+        }
+    }
+    out
+}
 
 // Fully-owned per-process GPU data gathered during the blocking scan phase.
 struct GpuProcessEntry {
@@ -200,6 +257,10 @@ pub async fn monitor_gpu_usage(
     // reporting loop below only does formatting/output work.
     let gpus: Vec<GpuEntry> = tokio::task::block_in_place(|| {
         let mut gpus = Vec::new();
+        let pid_set: Option<HashSet<u32>> = pid_list.as_ref().map(|p| p.iter().copied().collect());
+        let Some(statuses) = sample_graphics(machine) else {
+            return gpus;
+        };
         // Cache of uid -> username, scoped to this single poll, so N processes owned by
         // the same user cost one username lookup instead of N when --verbose is set --
         // this can hit network-backed NSS (LDAP).
@@ -209,29 +270,38 @@ pub async fn monitor_gpu_usage(
         // cost one /proc/<ppid>/stat read instead of N when --verbose is set.
         let mut parent_comm_cache: HashMap<u32, String> = HashMap::new();
 
-        for gpu in machine.graphics_status() {
+        // graphics_status() enumerates devices in NVML index order.
+        for (gpu_index, gpu) in statuses.into_iter().enumerate() {
             let mut processes = Vec::new();
 
-            for process in gpu.processes {
-                if let Some(pids) = pid_list
-                    && !pids.contains(&{ process.pid })
+            for process in dedupe_gpu_processes(gpu.processes) {
+                if let Some(pids) = &pid_set
+                    && !pids.contains(&process.pid)
                 {
                     continue;
                 }
 
-                let comm = if process.pid > 0 {
-                    get_process_name(process.pid).unwrap_or_else(|| "unknown".to_string())
+                // One /proc/<pid>/stat read gives both comm and ppid.
+                let stat = if process.pid > 0 {
+                    Process::new(process.pid as i32).and_then(|p| p.stat()).ok()
                 } else {
-                    "unknown".to_string()
+                    None
                 };
+                let comm = stat
+                    .as_ref()
+                    .map(|s| s.comm.clone())
+                    .unwrap_or_else(|| "unknown".to_string());
 
                 // Retrieve parent process info only if verbose flag is set
                 let (ppid, parent_comm) = if *verbose {
-                    if let Ok(parent_pid) = get_parent_pid(process.pid) {
-                        let parent_name = cached_parent_comm(&mut parent_comm_cache, parent_pid);
-                        (Some(parent_pid), Some(parent_name))
-                    } else {
-                        (Some(0), Some("unknown".to_string()))
+                    match &stat {
+                        Some(stat) => {
+                            let parent_pid = stat.ppid as u32;
+                            let parent_name =
+                                cached_parent_comm(&mut parent_comm_cache, parent_pid);
+                            (Some(parent_pid), Some(parent_name))
+                        }
+                        None => (Some(0), Some("unknown".to_string())),
                     }
                 } else {
                     (None, None)
@@ -260,7 +330,9 @@ pub async fn monitor_gpu_usage(
                     parent_comm,
                     uid,
                     username,
-                    gpu_id: process.gpu,
+                    // machine-info's `gpu` field is the process's SM utilisation, not a
+                    // device id
+                    gpu_id: gpu_index as u32,
                     vram_percent: process.memory,
                     encoder_percent: process.encoder,
                     decoder_percent: process.decoder,

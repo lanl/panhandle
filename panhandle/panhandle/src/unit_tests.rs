@@ -2979,3 +2979,488 @@ mod tests {
         assert!(map.get(&2).is_none());
     }
 }
+
+// =====================================================================================
+// Monitor fixes: overflow-safe tick conversion, elapsed-time CPU%, first-sample
+// handling, (pid, starttime) keying, per-interval major faults, fdinfo inode parsing,
+// GPU record dedupe, and bounded lifecycle (prune on successful scan only + hard cap)
+// for every long-lived per-process structure.
+// =====================================================================================
+#[cfg(test)]
+mod monitor_fix_tests {
+    use std::{
+        collections::{HashMap, HashSet},
+        sync::{Arc, Mutex},
+        time::{Duration, Instant},
+    };
+
+    use machine_info::GraphicsProcessUtilization;
+    use panhandle_common::{NetStats, NetWaitEvent, SocketStatsEvent};
+
+    use crate::{
+        monitor_cpu_usage::*, monitor_gpu_usage::*, monitor_io_usage::*, monitor_network_usage::*,
+        monitor_process_bounds::*, procfs_helpers::*,
+    };
+
+    // --- item 1: tick -> ns conversion never overflows ---
+
+    #[test]
+    fn ticks_to_ns_matches_naive_for_small_values() {
+        assert_eq!(ticks_to_ns(0, 100), 0);
+        assert_eq!(ticks_to_ns(1, 100), 10_000_000);
+        assert_eq!(ticks_to_ns(12_345, 100), 12_345 * 1_000_000_000 / 100);
+    }
+
+    #[test]
+    fn ticks_to_ns_does_not_overflow() {
+        // 256 cores * 1 year at 100 Hz = ~8e11 ticks; ticks * 1e9 would overflow u64.
+        let ticks: u64 = 256 * 365 * 24 * 3600 * 100;
+        assert!(ticks.checked_mul(1_000_000_000).is_none());
+        assert_eq!(ticks_to_ns(ticks, 100), ticks * 10_000_000);
+        // saturates rather than wrapping when even the result doesn't fit
+        assert_eq!(ticks_to_ns(u64::MAX, 1), u64::MAX);
+        // a zero tick rate can't divide by zero
+        assert_eq!(ticks_to_ns(42, 0), 0);
+    }
+
+    // --- items 2 & 3: elapsed-based CPU% and first-sample handling ---
+
+    #[test]
+    fn elapsed_ns_uses_measured_time_with_fallback() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_millis(1500);
+        assert_eq!(elapsed_ns_since(Some(t0), t1, 1_000_000_000), 1_500_000_000);
+        assert_eq!(elapsed_ns_since(None, t1, 1_000_000_000), 1_000_000_000);
+        // no measurable time passed -> fallback, never a division by zero
+        assert_eq!(elapsed_ns_since(Some(t1), t1, 7), 7);
+    }
+
+    #[test]
+    fn cpu_percent_divides_by_real_elapsed_time() {
+        let mut stats = PidStats::default();
+        let t0 = Instant::now();
+        let interval = 1_000_000_000; // configured 1 s poll
+        // first sample: no baseline -> no percentage, avg/max untouched
+        let (delta, pct) = update_pid_cpu(&mut stats, None, 5_000_000_000, 42, t0, interval, 1);
+        assert_eq!((delta, pct), (0, None));
+        assert_eq!(stats.sample_count, 0);
+        assert_eq!(stats.avg_cpu_percent, 0.0);
+        assert_eq!(stats.max_cpu_percent, 0.0);
+
+        // second sample 2 s later (poll overran), 1 s of CPU -> 50%, not 100%
+        let t1 = t0 + Duration::from_secs(2);
+        let (delta, pct) = update_pid_cpu(
+            &mut stats,
+            Some(5_000_000_000),
+            6_000_000_000,
+            42,
+            t1,
+            interval,
+            2,
+        );
+        assert_eq!(delta, 1_000_000_000);
+        assert_eq!(pct, Some(50.0));
+        assert_eq!(stats.sample_count, 1);
+        assert_eq!(stats.avg_cpu_percent, 50.0);
+        assert_eq!(stats.max_cpu_percent, 50.0);
+        assert_eq!(stats.last_seen, 2);
+    }
+
+    #[test]
+    fn cpu_incremental_mean_is_exact_over_many_samples() {
+        let mut stats = PidStats::default();
+        let t0 = Instant::now();
+        let mut cpu = 0u64;
+        update_pid_cpu(&mut stats, None, cpu, 1, t0, 1, 0);
+        // alternate 0% and 100% for a long time; the mean must stay at 50%
+        for i in 1..=200_000u64 {
+            let prev = cpu;
+            if i % 2 == 0 {
+                cpu += 1_000_000_000;
+            }
+            let t = t0 + Duration::from_secs(i);
+            update_pid_cpu(&mut stats, Some(prev), cpu, 1, t, 1, i);
+        }
+        assert_eq!(stats.sample_count, 200_000);
+        assert!((stats.avg_cpu_percent - 50.0).abs() < 1e-9);
+        assert_eq!(stats.max_cpu_percent, 100.0);
+    }
+
+    #[test]
+    fn build_found_entry_first_sample_has_no_baseline() {
+        use procfs::process::Process;
+        let pid = std::process::id();
+        let stat = Process::new(pid as i32).unwrap().stat().unwrap();
+        let mut last = HashMap::new();
+        let mut stats = HashMap::new();
+        let tps = procfs::ticks_per_second();
+
+        let e1 = build_found_entry(pid, stat.clone(), None, None, tps, 1, &mut last, &mut stats);
+        assert!(!e1.has_baseline);
+        assert_eq!(e1.cpu_percent, 0.0);
+        assert_eq!(
+            stats[&pid].sample_count, 0,
+            "first sample not folded into avg"
+        );
+
+        let e2 = build_found_entry(pid, stat, None, None, tps, 1, &mut last, &mut stats);
+        assert!(e2.has_baseline);
+        assert_eq!(stats[&pid].sample_count, 1);
+    }
+
+    // --- item 7: pid reuse resets history ---
+
+    #[test]
+    fn cpu_pid_reuse_resets_history() {
+        let mut stats = PidStats::default();
+        let t0 = Instant::now();
+        update_pid_cpu(&mut stats, None, 0, 100, t0, 1, 1);
+        update_pid_cpu(
+            &mut stats,
+            Some(0),
+            1_000_000_000,
+            100,
+            t0 + Duration::from_secs(1),
+            1,
+            2,
+        );
+        assert_eq!(stats.max_cpu_percent, 100.0);
+
+        // same pid, different starttime: the old baseline must not be used
+        let (delta, pct) = update_pid_cpu(
+            &mut stats,
+            Some(1_000_000_000),
+            50_000_000_000,
+            999,
+            t0 + Duration::from_secs(2),
+            1,
+            3,
+        );
+        assert_eq!((delta, pct), (0, None));
+        assert_eq!(stats.max_cpu_percent, 0.0);
+        assert_eq!(stats.sample_count, 0);
+        assert_eq!(stats.starttime, Some(999));
+    }
+
+    #[test]
+    fn proc_key_distinguishes_starttime() {
+        let a = ProcKey::new(10, 1);
+        let b = ProcKey::new(10, 2);
+        assert_ne!(a, b);
+        let set: HashSet<ProcKey> = [a, b, a].into_iter().collect();
+        assert_eq!(set.len(), 2);
+    }
+
+    #[test]
+    fn bounds_pid_reuse_resets_net_wait() {
+        let mut map: HashMap<u32, NetWaitStat> = HashMap::new();
+        map.insert(
+            7,
+            NetWaitStat {
+                count: 3,
+                total_ns: 3_000_000,
+                ..Default::default()
+            },
+        );
+        // first poll pins the entry to starttime 50
+        assert_eq!(net_wait_for(&mut map, ProcKey::new(7, 50), 1), (3, 3));
+        // pid 7 reused by a process started at 60: totals reset
+        assert_eq!(net_wait_for(&mut map, ProcKey::new(7, 60), 2), (0, 0));
+        assert_eq!(map[&7].starttime, Some(60));
+        // and pruning against a live set where pid 7 has yet another starttime drops it
+        let live = HashMap::from([(7u32, 70u64)]);
+        prune_net_wait(&mut map, &live);
+        assert!(map.is_empty());
+    }
+
+    #[test]
+    fn network_identity_detects_reuse() {
+        let mut identity = HashMap::new();
+        assert_eq!(
+            check_net_identity(&mut identity, ProcKey::new(5, 1), 1),
+            NetIdentityCheck::Same
+        );
+        assert_eq!(
+            check_net_identity(&mut identity, ProcKey::new(5, 1), 2),
+            NetIdentityCheck::Same
+        );
+        assert_eq!(
+            check_net_identity(&mut identity, ProcKey::new(5, 2), 3),
+            NetIdentityCheck::Reused
+        );
+        // re-pinned to the new process
+        assert_eq!(
+            check_net_identity(&mut identity, ProcKey::new(5, 2), 4),
+            NetIdentityCheck::Same
+        );
+    }
+
+    // --- item 10: major faults compare per-interval deltas ---
+
+    #[test]
+    fn fault_deltas_are_per_interval() {
+        assert_eq!(fault_deltas(None, 10, 4), (10, 4));
+        assert_eq!(fault_deltas(Some((10, 4)), 15, 4), (5, 0));
+        // counters going backwards never underflow
+        assert_eq!(fault_deltas(Some((10, 4)), 3, 1), (0, 0));
+    }
+
+    #[test]
+    fn fault_state_stops_realerting_on_cumulative_count() {
+        let mut state = FaultMonitorState::default();
+        let k = ProcKey::new(1, 1);
+        assert_eq!(state.observe(k, 500, 0, 1), (500, 0)); // over a threshold of 100
+        assert_eq!(state.observe(k, 500, 0, 2), (0, 0)); // no new faults: no re-alert
+        assert_eq!(state.observe(k, 650, 0, 3), (150, 0));
+        // a reused pid starts from its own process-start baseline
+        assert_eq!(state.observe(ProcKey::new(1, 2), 20, 0, 4), (20, 0));
+    }
+
+    // --- item 5: unique inodes from fdinfo ---
+
+    #[test]
+    fn parse_fdinfo_ino_reads_ino_field() {
+        let fdinfo = "pos:\t0\nflags:\t0100002\nmnt_id:\t25\nino:\t123456\n";
+        assert_eq!(parse_fdinfo_ino(fdinfo), Some(123456));
+        assert_eq!(parse_fdinfo_ino("pos:\t0\nflags:\t02\n"), None);
+        assert_eq!(parse_fdinfo_ino("ino:\tnot-a-number\n"), None);
+        // the real file for one of our own fds parses
+        let info = std::fs::read_to_string("/proc/self/fdinfo/0").unwrap_or_default();
+        if info.contains("ino:") {
+            assert!(parse_fdinfo_ino(&info).is_some());
+        }
+    }
+
+    #[test]
+    fn parse_fdinfo_ino_distinguishes_targets_not_links() {
+        use std::os::unix::fs::MetadataExt;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let f2 = std::fs::File::open(file.path()).unwrap();
+        let target_ino = std::fs::metadata(file.path()).unwrap().ino();
+        use std::os::fd::AsRawFd;
+        let info =
+            std::fs::read_to_string(format!("/proc/self/fdinfo/{}", f2.as_raw_fd())).unwrap();
+        assert_eq!(parse_fdinfo_ino(&info), Some(target_ino));
+    }
+
+    // --- item 9: per-namespace socket tables ---
+
+    #[test]
+    fn parse_netns_link_and_owned_socket_matching() {
+        use network_interface::{Addr, NetworkInterface, V4IfAddr};
+        use std::net::{IpAddr, Ipv4Addr};
+
+        assert_eq!(parse_netns_link("net:[4026531840]"), Some(4026531840));
+        assert_eq!(parse_netns_link("mnt:[1]"), None);
+        assert_eq!(parse_netns_link("net:[x]"), None);
+
+        let eth0 = NetworkInterface {
+            name: "eth0".into(),
+            addr: vec![Addr::V4(V4IfAddr {
+                ip: Ipv4Addr::new(10, 0, 0, 5),
+                broadcast: None,
+                netmask: None,
+            })],
+            mac_addr: None,
+            index: 2,
+            internal: false,
+        };
+        let table: SocketTable = HashMap::from([
+            (1, IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            (2, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))),
+            (3, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9))),
+        ]);
+        let ifaces = std::slice::from_ref(&eth0);
+        assert_eq!(
+            match_owned_sockets(&[1, 2], &table, ifaces),
+            Some(("eth0".into(), "10.0.0.5".into()))
+        );
+        // loopback and unknown-interface sockets don't match; unowned inodes are ignored
+        assert_eq!(match_owned_sockets(&[1, 3], &table, ifaces), None);
+        assert_eq!(match_owned_sockets(&[99], &table, ifaces), None);
+
+        let mut tables = NetnsTables::default();
+        assert!(tables.is_empty());
+        tables.insert(4026531840, table);
+        assert_eq!(tables.len(), 1);
+    }
+
+    // --- item 6: GPU dedupe ---
+
+    #[test]
+    fn gpu_processes_are_deduped_by_pid() {
+        let p = |pid, gpu, memory, encoder, decoder| GraphicsProcessUtilization {
+            pid,
+            gpu,
+            memory,
+            encoder,
+            decoder,
+        };
+        let out = dedupe_gpu_processes(vec![
+            p(10, 5, 1, 0, 0),
+            p(20, 1, 1, 1, 1),
+            p(10, 3, 9, 2, 0),
+        ]);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].pid, 10);
+        assert_eq!(
+            (out[0].gpu, out[0].memory, out[0].encoder, out[0].decoder),
+            (5, 9, 2, 0)
+        );
+        assert_eq!(out[1].pid, 20);
+    }
+
+    // --- lifecycle: hard cap ---
+
+    #[test]
+    fn tracking_cap_bounds() {
+        assert_eq!(tracking_cap_for(None), DEFAULT_TRACKING_CAP);
+        assert_eq!(tracking_cap_for(Some(32_768)), 65_536);
+        assert_eq!(tracking_cap_for(Some(100_000)), 200_000);
+        assert_eq!(tracking_cap_for(Some(4_194_304)), MAX_TRACKING_CAP);
+        assert_eq!(tracking_cap_for(Some(1)), DEFAULT_TRACKING_CAP);
+        let cap = tracking_cap();
+        assert!((DEFAULT_TRACKING_CAP..=MAX_TRACKING_CAP).contains(&cap));
+    }
+
+    #[test]
+    fn enforce_cap_evicts_oldest_first() {
+        let mut map: HashMap<u32, u64> = (0..100u32).map(|k| (k, k as u64)).collect();
+        assert_eq!(enforce_cap(&mut map, 100, |_, v| *v), 0, "at cap: no-op");
+        map.insert(100, 100);
+        let evicted = enforce_cap(&mut map, 100, |_, v| *v);
+        assert_eq!(evicted, 11); // down to 90% of the cap
+        assert_eq!(map.len(), 90);
+        assert!((0..11).all(|k| !map.contains_key(&k)), "oldest evicted");
+        assert!((11..=100).all(|k| map.contains_key(&k)), "newest kept");
+    }
+
+    // --- lifecycle: cpu ---
+
+    fn cpu_maps(n: u32) -> (HashMap<u32, u64>, HashMap<u32, PidStats>) {
+        let last = (0..n).map(|p| (p, 0)).collect();
+        let stats = (0..n)
+            .map(|p| {
+                (
+                    p,
+                    PidStats {
+                        last_seen: p as u64,
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        (last, stats)
+    }
+
+    #[test]
+    fn cpu_finish_scan_prunes_dead_only_on_success() {
+        let (mut last, mut stats) = cpu_maps(3);
+        // failed scan: nothing pruned
+        finish_cpu_scan(&mut last, &mut stats, None, 1000);
+        assert_eq!((last.len(), stats.len()), (3, 3));
+        // successful scan: dead pid 1 pruned
+        let live = HashSet::from([0, 2]);
+        finish_cpu_scan(&mut last, &mut stats, Some(&live), 1000);
+        assert_eq!(stats.keys().copied().collect::<HashSet<_>>(), live);
+        assert_eq!(last.keys().copied().collect::<HashSet<_>>(), live);
+    }
+
+    #[test]
+    fn cpu_cap_holds() {
+        let (mut last, mut stats) = cpu_maps(1000);
+        // all "live", but over the cap: oldest-seen evicted from both maps
+        let live: HashSet<u32> = (0..1000).collect();
+        finish_cpu_scan(&mut last, &mut stats, Some(&live), 100);
+        assert!(stats.len() <= 100);
+        assert_eq!(last.len(), stats.len());
+        assert!(stats.contains_key(&999) && !stats.contains_key(&0));
+    }
+
+    // --- lifecycle: major faults ---
+
+    #[test]
+    fn fault_state_prunes_only_on_success_and_caps() {
+        let mut state = FaultMonitorState::default();
+        for pid in 0..10u32 {
+            state.observe(ProcKey::new(pid, 1), 0, 0, pid as u64);
+        }
+        state.finish_scan(None, 1000);
+        assert_eq!(state.prev.len(), 10, "failed scan must not prune");
+
+        let live: HashSet<ProcKey> = (0..5u32).map(|p| ProcKey::new(p, 1)).collect();
+        state.finish_scan(Some(&live), 1000);
+        assert_eq!(state.prev.keys().copied().collect::<HashSet<_>>(), live);
+
+        // a reused pid (new starttime) is a different key: the old entry is pruned
+        let reused: HashSet<ProcKey> = HashSet::from([ProcKey::new(0, 2)]);
+        state.observe(ProcKey::new(0, 2), 0, 0, 20);
+        state.finish_scan(Some(&reused), 1000);
+        assert_eq!(state.prev.len(), 1);
+        assert!(state.prev.contains_key(&ProcKey::new(0, 2)));
+
+        for pid in 0..500u32 {
+            state.observe(ProcKey::new(pid, 9), 0, 0, 100 + pid as u64);
+        }
+        state.finish_scan(None, 50);
+        assert!(state.prev.len() <= 50);
+        assert!(state.prev.contains_key(&ProcKey::new(499, 9)));
+    }
+
+    // --- lifecycle: bounds net-wait ---
+
+    #[test]
+    fn bounds_finish_scan_prunes_only_on_success_and_caps() {
+        let net_wait: SharedNetWaitMap = Arc::new(Mutex::new(HashMap::new()));
+        for pid in 0..10 {
+            apply_net_wait_event(&net_wait, &NetWaitEvent::new(pid, 1));
+        }
+        let mut map = net_wait.lock().unwrap();
+        finish_bounds_scan(&mut map, None, 1000);
+        assert_eq!(map.len(), 10, "failed scan must not prune");
+
+        let live: HashMap<u32, u64> = (0..4).map(|p| (p, 1)).collect();
+        finish_bounds_scan(&mut map, Some(&live), 1000);
+        assert_eq!(map.len(), 4);
+
+        for pid in 100..400u32 {
+            map.insert(
+                pid,
+                NetWaitStat {
+                    last_seen: pid as u64 + 1_000_000,
+                    ..Default::default()
+                },
+            );
+        }
+        finish_bounds_scan(&mut map, None, 50);
+        assert!(map.len() <= 50);
+        assert!(map.contains_key(&399));
+    }
+
+    // --- lifecycle: network stats ---
+
+    #[test]
+    fn network_cap_holds_and_prune_removes_dead() {
+        let net_stats: SharedNetStats = Arc::new(Mutex::new(HashMap::new()));
+        for pid in 0..300 {
+            apply_socket_stats_event(&net_stats, &SocketStatsEvent::new(pid));
+        }
+        enforce_net_stats_cap(&net_stats, 100);
+        assert!(net_stats.lock().unwrap().len() <= 100);
+
+        let survivors: Vec<u32> = net_stats.lock().unwrap().keys().copied().collect();
+        prune_dead_pids(&net_stats, survivors[..10].to_vec());
+        assert_eq!(net_stats.lock().unwrap().len(), survivors.len() - 10);
+    }
+
+    #[test]
+    fn network_byte_counters_saturate() {
+        let net_stats: SharedNetStats =
+            Arc::new(Mutex::new(HashMap::from([(1, NetStats::default())])));
+        net_stats.lock().unwrap().get_mut(&1).unwrap().bytes_sent = u64::MAX - 1;
+        let mut e = SocketStatsEvent::new(1);
+        e.bytes_sent_delta = 10;
+        apply_socket_stats_event(&net_stats, &e);
+        assert_eq!(net_stats.lock().unwrap()[&1].bytes_sent, u64::MAX);
+    }
+}

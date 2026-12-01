@@ -1,12 +1,181 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    hash::Hash,
+    sync::{
+        Arc, Mutex, OnceLock, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
-use procfs::process::all_processes;
+use procfs::process::{Stat, all_processes};
 use reqwest::Client;
 
 use crate::helpers::{
     cached_parent_comm, debug_scan_summary, format_owner, format_state, format_state_prose,
-    get_parent_pid, get_process_uid, json_quoted, output_message, output_needs, resolve_username,
+    get_process_uid, json_quoted, output_message, output_needs, resolve_username,
 };
+
+/// Identity of a process that survives PID reuse: the kernel never hands out the same
+/// (pid, starttime) pair twice during one boot, while a bare pid gets recycled. Per-process
+/// history keyed by this can't be inherited by an unrelated process that reuses the pid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ProcKey {
+    pub pid: u32,
+    /// Field 22 of /proc/<pid>/stat, in clock ticks since boot.
+    pub starttime: u64,
+}
+
+impl ProcKey {
+    pub fn new(pid: u32, starttime: u64) -> Self {
+        ProcKey { pid, starttime }
+    }
+
+    pub fn from_stat(stat: &Stat) -> Self {
+        ProcKey::new(stat.pid as u32, stat.starttime)
+    }
+}
+
+static POLL_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Monotonic, process-wide sequence number. Each monitor poll takes a new value and
+/// stamps the entries it sees with it, so "oldest-seen" eviction is well-defined.
+pub fn next_poll_seq() -> u64 {
+    POLL_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The most recently issued sequence number, without advancing it. Used to stamp
+/// entries created between polls (e.g. by ring-buffer consumers).
+pub fn current_poll_seq() -> u64 {
+    POLL_SEQ.load(Ordering::Relaxed)
+}
+
+/// Cap used when /proc/sys/kernel/pid_max can't be read.
+pub const DEFAULT_TRACKING_CAP: usize = 65_536;
+/// Upper limit on the cap, so a huge pid_max (4M on many modern distros) can't let a
+/// pruning bug grow a map to millions of entries.
+pub const MAX_TRACKING_CAP: usize = 1 << 20;
+
+/// Hard cap on any per-process tracking map: 2x pid_max (there can never be more live
+/// processes than pids, so this only kicks in if pruning failed to keep up), clamped to
+/// [DEFAULT_TRACKING_CAP, MAX_TRACKING_CAP].
+pub fn tracking_cap_for(pid_max: Option<usize>) -> usize {
+    match pid_max {
+        Some(max) => max
+            .saturating_mul(2)
+            .clamp(DEFAULT_TRACKING_CAP, MAX_TRACKING_CAP),
+        None => DEFAULT_TRACKING_CAP,
+    }
+}
+
+/// `tracking_cap_for` this host's pid_max, read once.
+pub fn tracking_cap() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let pid_max = std::fs::read_to_string("/proc/sys/kernel/pid_max")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok());
+        tracking_cap_for(pid_max)
+    })
+}
+
+/// Safety net for per-process maps: if `map` holds more than `cap` entries, evict the
+/// least-recently-seen ones (lowest `last_seen`) down to 90% of `cap`, so a sustained
+/// overflow costs one O(n log n) pass per 10% of churn rather than one per insert.
+/// Returns how many entries were evicted.
+pub fn enforce_cap<K, V>(
+    map: &mut HashMap<K, V>,
+    cap: usize,
+    last_seen: impl Fn(&K, &V) -> u64,
+) -> usize
+where
+    K: Clone + Eq + Hash,
+{
+    if map.len() <= cap {
+        return 0;
+    }
+    let target = cap - cap / 10;
+    let mut by_age: Vec<(u64, K)> = map
+        .iter()
+        .map(|(k, v)| (last_seen(k, v), k.clone()))
+        .collect();
+    by_age.sort_unstable_by_key(|(seen, _)| *seen);
+    let evict = map.len() - target;
+    for (_, key) in by_age.into_iter().take(evict) {
+        map.remove(&key);
+    }
+    evict
+}
+
+/// Lock a module-level monitor state slot, recovering from poisoning (a panic in one
+/// poll shouldn't disable the monitor for the rest of the daemon's life). Callers lock
+/// it only inside `block_in_place`, never across an `.await`.
+pub fn lock_state<S>(slot: &Mutex<S>) -> std::sync::MutexGuard<'_, S> {
+    slot.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Majflt/cmajflt seen at a process's previous poll.
+#[derive(Clone, Copy, Debug)]
+pub struct FaultBaseline {
+    pub majflt: u64,
+    pub cmajflt: u64,
+    pub last_seen: u64,
+}
+
+/// Long-lived state for the major-fault monitor.
+///
+/// `prev` holds one entry per tracked (pid, starttime). Bound: entries for processes that
+/// weren't seen are pruned after every successful /proc scan (not after a failed one),
+/// and `enforce_cap(tracking_cap())` evicts the least-recently-seen entries as a safety net.
+#[derive(Default)]
+pub struct FaultMonitorState {
+    pub prev: HashMap<ProcKey, FaultBaseline>,
+}
+
+/// Faults since the previous observation. With no previous observation the baseline is
+/// process start, so the cumulative counters are the delta. Counters that went
+/// backwards (shouldn't happen) give 0 instead of underflowing.
+pub fn fault_deltas(prev: Option<(u64, u64)>, majflt: u64, cmajflt: u64) -> (u64, u64) {
+    match prev {
+        Some((pm, pc)) => (majflt.saturating_sub(pm), cmajflt.saturating_sub(pc)),
+        None => (majflt, cmajflt),
+    }
+}
+
+impl FaultMonitorState {
+    /// Record this poll's counters for `key` and return the per-interval deltas.
+    pub fn observe(&mut self, key: ProcKey, majflt: u64, cmajflt: u64, seq: u64) -> (u64, u64) {
+        let prev = self.prev.get(&key).map(|b| (b.majflt, b.cmajflt));
+        self.prev.insert(
+            key,
+            FaultBaseline {
+                majflt,
+                cmajflt,
+                last_seen: seq,
+            },
+        );
+        fault_deltas(prev, majflt, cmajflt)
+    }
+
+    /// Drop baselines for processes not in `live`. Call only after a successful scan.
+    pub fn prune(&mut self, live: &HashSet<ProcKey>) {
+        self.prev.retain(|key, _| live.contains(key));
+    }
+
+    pub fn enforce_cap(&mut self, cap: usize) -> usize {
+        enforce_cap(&mut self.prev, cap, |_, b| b.last_seen)
+    }
+
+    /// End-of-poll maintenance. `live` is `None` when the /proc scan failed, in which
+    /// case nothing is pruned (only the cap is enforced).
+    pub fn finish_scan(&mut self, live: Option<&HashSet<ProcKey>>, cap: usize) {
+        if let Some(live) = live {
+            self.prune(live);
+        }
+        self.enforce_cap(cap);
+    }
+}
+
+static FAULT_STATE: Mutex<Option<FaultMonitorState>> = Mutex::new(None);
 
 // Fully-owned per-PID data gathered during the blocking scan phase, so the reporting
 // loop afterward only needs to do async formatting/output work.
@@ -47,69 +216,90 @@ pub async fn get_major_faults(
     let entries: Vec<MajorFaultEntry> = tokio::task::block_in_place(|| {
         let mut entries = Vec::new();
         // Cache of uid -> username, scoped to this single poll, so N processes owned by
-        // the same user cost one username lookup instead of N when --verbose is set --
-        // this can hit network-backed NSS (LDAP).
+        // the same user (the common case) cost one username lookup instead of N when
+        // --verbose is set -- this can hit network-backed NSS (LDAP). Dropped at the end
+        // of the poll, so bounded by the number of distinct uids on the host.
         let mut username_cache: HashMap<u32, String> = HashMap::new();
         // Cache of ppid -> parent comm, scoped to this single poll, so N processes
         // sharing the same parent (common: many children of one shell/container-init)
-        // cost one /proc/<ppid>/stat read instead of N when --verbose is set.
+        // cost one /proc/<ppid>/stat read instead of N when --verbose is set. Dropped at
+        // the end of the poll.
         let mut parent_comm_cache: HashMap<u32, String> = HashMap::new();
+        let pid_set: Option<HashSet<u32>> =
+            pid_filter.as_ref().map(|p| p.iter().copied().collect());
 
+        let mut guard = lock_state(&FAULT_STATE);
+        let fault_state = guard.get_or_insert_with(FaultMonitorState::default);
+        let seq = next_poll_seq();
+
+        // A failed /proc listing leaves the baselines untouched: pruning against an
+        // empty live set would wipe them and re-alert on every process's cumulative
+        // count next poll.
+        let mut scanned_live: Option<HashSet<ProcKey>> = None;
         if let Ok(procs) = all_processes() {
+            let mut live: HashSet<ProcKey> = HashSet::new();
             for proc_res in procs.flatten() {
-                if let Ok(stat) = proc_res.stat()
-                    && (stat.majflt > maj_fault_threshold || stat.cmajflt > maj_fault_threshold)
+                let Ok(stat) = proc_res.stat() else {
+                    continue;
+                };
+                if let Some(pids) = &pid_set
+                    && !pids.contains(&(stat.pid as u32))
                 {
-                    if let Some(pids) = pid_filter
-                        && !pids.contains(&(stat.pid as u32))
-                    {
-                        continue;
-                    }
-
-                    // Retrieve parent process info only if verbose flag is set
-                    let (ppid, parent_comm) = if *verbose {
-                        if let Ok(parent_pid) = get_parent_pid(stat.pid as u32) {
-                            let parent_name =
-                                cached_parent_comm(&mut parent_comm_cache, parent_pid);
-                            (Some(parent_pid), Some(parent_name))
-                        } else {
-                            (Some(0), Some("unknown".to_string()))
-                        }
-                    } else {
-                        (None, None)
-                    };
-
-                    // Retrieve owner info only if verbose flag is set
-                    let (uid, username, state) = if *verbose {
-                        let (uid, username) = match get_process_uid(stat.pid as u32) {
-                            Some(uid) => {
-                                let username = username_cache
-                                    .entry(uid)
-                                    .or_insert_with(|| resolve_username(uid))
-                                    .clone();
-                                (Some(uid), Some(username))
-                            }
-                            None => (None, Some("unknown".to_string())),
-                        };
-                        (uid, username, Some(stat.state))
-                    } else {
-                        (None, None, None)
-                    };
-
-                    entries.push(MajorFaultEntry {
-                        pid: stat.pid,
-                        comm: stat.comm,
-                        ppid,
-                        parent_comm,
-                        uid,
-                        username,
-                        state,
-                        majflt: stat.majflt,
-                        cmajflt: stat.cmajflt,
-                    });
+                    continue;
                 }
+
+                // Threshold applies to faults since the previous poll, not to the
+                // cumulative counters, which never decrease and so would re-alert every
+                // poll forever once crossed.
+                let key = ProcKey::from_stat(&stat);
+                live.insert(key);
+                let (majflt_delta, cmajflt_delta) =
+                    fault_state.observe(key, stat.majflt, stat.cmajflt, seq);
+                if majflt_delta <= maj_fault_threshold && cmajflt_delta <= maj_fault_threshold {
+                    continue;
+                }
+
+                // Retrieve parent process info only if verbose flag is set
+                let (ppid, parent_comm) = if *verbose {
+                    let parent_pid = stat.ppid as u32;
+                    let parent_name = cached_parent_comm(&mut parent_comm_cache, parent_pid);
+                    (Some(parent_pid), Some(parent_name))
+                } else {
+                    (None, None)
+                };
+
+                // Retrieve owner info only if verbose flag is set
+                let (uid, username, state) = if *verbose {
+                    let (uid, username) = match get_process_uid(stat.pid as u32) {
+                        Some(uid) => {
+                            let username = username_cache
+                                .entry(uid)
+                                .or_insert_with(|| resolve_username(uid))
+                                .clone();
+                            (Some(uid), Some(username))
+                        }
+                        None => (None, Some("unknown".to_string())),
+                    };
+                    (uid, username, Some(stat.state))
+                } else {
+                    (None, None, None)
+                };
+
+                entries.push(MajorFaultEntry {
+                    pid: stat.pid,
+                    comm: stat.comm,
+                    ppid,
+                    parent_comm,
+                    uid,
+                    username,
+                    state,
+                    majflt: stat.majflt,
+                    cmajflt: stat.cmajflt,
+                });
             }
+            scanned_live = Some(live);
         }
+        fault_state.finish_scan(scanned_live.as_ref(), tracking_cap());
 
         entries
     });
@@ -428,13 +618,15 @@ pub async fn get_all_memory_usage(
         // it once per poll cycle rather than hardcoding 4 (KB per page), which is wrong
         // on architectures using 16K/64K pages (e.g. some aarch64 configurations).
         let page_size_kb = procfs::page_size() / 1024;
+        let pid_set: Option<HashSet<u32>> =
+            pid_filter.as_ref().map(|p| p.iter().copied().collect());
 
         if let Ok(procs) = all_processes() {
             for proc_res in procs.flatten() {
                 if let Ok(stat) = proc_res.stat()
                     && let Ok(statm) = proc_res.statm()
                 {
-                    if let Some(pids) = pid_filter
+                    if let Some(pids) = &pid_set
                         && !pids.contains(&(stat.pid as u32))
                     {
                         continue;
@@ -454,13 +646,9 @@ pub async fn get_all_memory_usage(
 
                     // Retrieve parent process info only if verbose flag is set
                     let (ppid, parent_comm) = if *verbose {
-                        if let Ok(parent_pid) = get_parent_pid(stat.pid as u32) {
-                            let parent_name =
-                                cached_parent_comm(&mut parent_comm_cache, parent_pid);
-                            (Some(parent_pid), Some(parent_name))
-                        } else {
-                            (Some(0), Some("unknown".to_string()))
-                        }
+                        let parent_pid = stat.ppid as u32;
+                        let parent_name = cached_parent_comm(&mut parent_comm_cache, parent_pid);
+                        (Some(parent_pid), Some(parent_name))
                     } else {
                         (None, None)
                     };

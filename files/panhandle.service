@@ -21,6 +21,9 @@ TimeoutStartSec=5
 # most 8 s
 TimeoutStopSec=15
 ExecStart=/usr/sbin/panhandle --config /opt/panhandle/panhandle.yaml
+# events printed to stdout also go to the journal (readable by the adm and
+# systemd-journal groups), alongside any --file output; set quiet: true in the
+# config to keep them out of the journal
 StandardOutput=journal
 # systemd creates /var/log/panhandle (mode 0700) before opening the error log, so a
 # missing directory (tmpfs /var/log on diskless nodes) can't stop the service

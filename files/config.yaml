@@ -11,7 +11,7 @@ exclude_min_uid: 0
 # executables: [/usr/bin/ssh]        # max 20, absolute paths
 json: true
 # verbose: false
-# quiet: false
+# quiet: false                      # the service also copies stdout (all events) to the journal
 # debug: false
 # bash: false
 # zsh: false

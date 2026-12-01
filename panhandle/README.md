@@ -69,7 +69,7 @@ correctly and include it in the program.
 ./scripts/verify-functionality
 
 # Run tests with code coverage
-cd panhandle && cargo tarpaulin --all-features --workspace --out Html --output-dir coverage
+cd panhandle && cargo tarpaulin --all-features --workspace --exclude panhandle-ebpf --out Html --output-dir coverage
 
 # Generate and open documentation
 cd panhandle && cargo doc --open

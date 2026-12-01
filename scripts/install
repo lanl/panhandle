@@ -1,10 +1,12 @@
 #!/bin/bash
+# installs the Rust toolchains and cargo tools used to build and package panhandle
+set -euo pipefail
 rustup default stable
 rustup toolchain add nightly
 rustup component add rust-src --toolchain nightly
 cargo install cargo-generate-rpm
 cargo install cargo-binstall
-cargo binstall bpf-linker
+cargo binstall --no-confirm bpf-linker
 cargo install bindgen-cli
 cargo install cargo-deny
 cargo install cargo-sbom

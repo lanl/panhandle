@@ -34,7 +34,7 @@ pub struct RawArgs {
     #[serde(default)]
     pub debug: bool,
 
-    /// Pass arguments from a config file in YAML or JSON, the default config file is located at /opt/panhandle/panhandle.yaml. Options with a value given on the command line replace those in the config file; on/off options are enabled if either one enables them.
+    /// Pass arguments from a config file in YAML or JSON. Nothing is read without this option; the packaged service uses /opt/panhandle/panhandle.yaml. Options with a value given on the command line replace those in the config file; on/off options are enabled if either one enables them.
     #[arg(short, long, global = true)]
     pub config: Option<String>,
 
@@ -44,8 +44,8 @@ pub struct RawArgs {
     #[arg(long, value_parser(clap::value_parser!(u32)), global = true)]
     pub exclude_min_uid: Option<u32>,
 
-    /// Exclude a range of uids from monitoring, specify the MAXIMUM uid of the range. Defaults to 999.
-    /// Checked before --include-uid, so a uid inside this range is still excluded even if it's
+    /// Exclude a range of uids from monitoring, specify the MAXIMUM uid of the range. Defaults to 999,
+    /// so root and sudo commands (uid 0) aren't monitored by default. Checked before --include-uid, so a uid inside this range is still excluded even if it's
     /// also listed in --include-uid.
     #[arg(long, value_parser(clap::value_parser!(u32)), global = true)]
     pub exclude_max_uid: Option<u32>,

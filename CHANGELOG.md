@@ -75,6 +75,32 @@
   service starting elsewhere. The service sends stdout to the journal
   (events were written twice to the log file) and allows 15 seconds to
   stop, so queued events are flushed.
+  - Fixed: upgrading the RPM or deb stopped and disabled the service. The
+    uninstall scriptlets now only do that on removal; upgrades run
+    `systemctl daemon-reload` and restart a running service.
+  - Fixed: log rotation restarted panhandle, pausing monitoring and any
+    blocking. It now uses `copytruncate`, rotates daily or past 200 MB
+    (`maxsize`), and the logrotate file is a config file in the RPM.
+  - The service restarts after any exit (`Restart=always`, 5 s apart, up to
+    10 times in 5 minutes), creates `/var/log/panhandle` itself
+    (`LogsDirectory=`, mode 0700), only wants the network rather than
+    requiring it, and adds sandboxing (`ProtectSystem=full`, `/home`
+    read-only, and more; see the unit file). Output files can't be under
+    `/usr`, `/boot`, `/etc` or `/home`.
+  - Release builds use thin LTO, one codegen unit and strip the binary. RPM
+    release numbers carry the distro (e.g. `1.el9`), and GitHub CI also
+    builds el8 and SLES 15.7 packages.
+  - CI builds with the committed `Cargo.lock` (`--locked`) instead of
+    running `cargo update`. One SBOM is kept, in the repository root, and
+    packaged mode 644.
+  - `scripts/release` no longer wipes the version from the man page and
+    commits `Cargo.lock`. `scripts/update` checks the bpf-linker download's
+    SHA-256 and no longer runs `npm audit fix --force`. `scripts/lint` fails
+    on yamllint errors and shellchecks every script. The SLES build scripts
+    package the binary they just built.
+  - The man page explains that uids 0-999 (so root and `sudo` commands)
+    aren't monitored by default, and that `--config` is the only way a
+    config file is read.
 - Monitoring:
   - The default execve monitor also captures `execveat` (and `fexecve`).
   - The execve ring buffer grew from 1 MiB to 8 MiB. Every ring buffer now

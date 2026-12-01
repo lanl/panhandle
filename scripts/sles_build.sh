@@ -1,24 +1,20 @@
 #!/bin/bash
-# script to build on rz-m001
-#export OPENSSL_INCLUDE_DIR="/usr/include/openssl"
-#export OPENSSL_LIB_DIR="/etc/ssl"
-cd /root/skip/panhandle/panhandle || exit
-rm -f /root/skip/panhandle/rpmbuild/sles/panhandle*.rpm
-#cargo install cross
-git pull
-rustup update
-cargo update
-## x86 build
-rustup target add x86_64-unknown-linux-gnu
-cargo build --target=x86_64-unknown-linux-gnu --bin panhandle --release --all-features 
-strip -s target/release/panhandle
-cargo generate-rpm --arch x86_64 --package panhandle --output /root/skip/panhandle/rpmbuild/sles/
-rename -o '.x86_64.rpm' '.sle15.x86_64.rpm' /root/skip/panhandle/rpmbuild/sles/panhandle*.rpm
-# clean
-cargo clean
-## aarch64 build
-#rustup target add aarch64-unknown-linux-gnu
-#cargo build --target=aarch64-unknown-linux-gnu --bin panhandle --release --all-features 
-#strip -s target/release/panhandle
-#cargo generate-rpm --arch aarch64 --package panhandle --output /root/skip/panhandle/rpmbuild/sles/
-#rename -o '.aarch64.rpm' '.sle15.aarch64.rpm' /root/skip/panhandle/rpmbuild/sles/panhandle*.rpm
+# Build the SLES 15 x86_64 RPM on a SLES build host from a checkout of this repo.
+# Builds with the committed Cargo.lock; update dependencies with scripts/update.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
+OUT="$PROJECT_ROOT/rpmbuild/sles"
+TARGET=x86_64-unknown-linux-gnu
+RELEASE=$(grep '^release' "$PROJECT_ROOT/panhandle/panhandle/Cargo.toml" | sed 's/release = //; s/"//g')
+
+cd "$PROJECT_ROOT/panhandle"
+mkdir -p "$OUT"
+rm -f "$OUT"/panhandle*.rpm
+rustup target add "$TARGET"
+cargo build --locked --target="$TARGET" --bin panhandle --release --all-features
+strip -s "target/$TARGET/release/panhandle"
+cargo generate-rpm --arch x86_64 --package panhandle --target "$TARGET" \
+    -s "release = \"$RELEASE.sle15\"" --output "$OUT/"
+ls -l "$OUT"/panhandle*.rpm

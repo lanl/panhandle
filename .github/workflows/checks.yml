@@ -47,17 +47,16 @@ jobs:
             echo "bpf-linker binstall failed after 3 attempts" >&2
             exit 1
           fi
-          cargo update
           cargo install cargo-sbom
       - name: Build & generate SBOM
         run: |
           cd panhandle
-          cargo build --config ../.runner-config.toml --release
-          cargo sbom > panhandle-sbom.spdx
+          cargo build --locked --config ../.runner-config.toml --release
+          cargo sbom > ../panhandle-sbom.spdx
       - uses: actions/upload-artifact@v7
         with:
           name: panhandle-sbom
-          path: panhandle/panhandle-sbom.spdx
+          path: panhandle-sbom.spdx
 
   lint:
     runs-on: ubuntu-latest
@@ -91,15 +90,14 @@ jobs:
             echo "bpf-linker binstall failed after 3 attempts" >&2
             exit 1
           fi
-          cargo update
       - name: Clippy
         run: |
           cd panhandle
-          cargo clippy --all-targets --all-features -- -D warnings
+          cargo clippy --locked --all-targets --all-features -- -D warnings
       - name: Clippy (eBPF crate, BPF target)
         run: |
           cd panhandle
-          cargo +nightly clippy -p panhandle-ebpf --target bpfel-unknown-none -Z build-std=core --release -- -D warnings
+          cargo +nightly clippy --locked -p panhandle-ebpf --target bpfel-unknown-none -Z build-std=core --release -- -D warnings
 
   test:
     runs-on: ubuntu-latest
@@ -133,13 +131,12 @@ jobs:
             echo "bpf-linker binstall failed after 3 attempts" >&2
             exit 1
           fi
-          cargo update
           rm -rf .cargo
-          cargo build --config ../.runner-config.toml --release
+          cargo build --locked --config ../.runner-config.toml --release
       - name: Test
         run: |
           cd panhandle
-          cargo --config ../.runner-config.toml test
+          cargo --config ../.runner-config.toml test --locked
 
   audit:
     runs-on: ubuntu-latest
@@ -152,7 +149,6 @@ jobs:
         run: |
           cd panhandle
           rustup update
-          cargo update
           cargo install cargo-audit
           cargo audit --format terminal
 
@@ -188,8 +184,7 @@ jobs:
             exit 1
           fi
           cargo install cargo-deny
-          cargo update
-          cargo build --config ../.runner-config.toml
+          cargo build --locked --config ../.runner-config.toml
       - name: Deny
         run: |
           cd panhandle
@@ -217,7 +212,7 @@ jobs:
       - name: Build
         run: |
           cd panhandle
-          cargo build -p panhandle
+          cargo build --locked -p panhandle
       - name: Run scripts/verify-functionality
         # Not `sudo scripts/verify-functionality`: the script refuses to run as root
         # (it builds as the invoking user and only sudos the individual checks that

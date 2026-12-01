@@ -3,6 +3,8 @@
 # which can only be turned on: one enabled here stays enabled.
 shells: true
 syscall_execve: true
+# uids exclude_min_uid..exclude_max_uid (default 0-999) aren't monitored, so root
+# and sudo commands (uid 0) are skipped unless the range is changed
 exclude_min_uid: 0
 # exclude_max_uid: 999
 # include_uid: [1000, 1001]          # max 10

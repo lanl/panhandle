@@ -109,7 +109,7 @@ cd panhandle && cargo build --release
 cd panhandle && cargo test
 
 # Run tests with code coverage
-cd panhandle && cargo tarpaulin --all-features --workspace --out Html --output-dir coverage
+cd panhandle && cargo tarpaulin --all-features --workspace --exclude panhandle-ebpf --out Html --output-dir coverage
 
 # Security audit
 cd panhandle && cargo deny check

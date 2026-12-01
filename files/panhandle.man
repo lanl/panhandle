@@ -15,7 +15,7 @@ further reporting and/or analysis.
 Monitor events from the bash shell using the readline function.
 .TP
 \fB-c, --config\fP
-Pass arguments from a config file in YAML or JSON, the default config file is located at \fI/opt/panhandle/panhandle.yaml\fP. Options given a value on the command line replace those in the config file; on/off options are enabled if either the command line or the config file enables them. Empty lists (e.g. \fBsyscalls: []\fP) are treated as not set.
+Pass arguments from a config file in YAML or JSON. Nothing is read unless this option is given; the packaged service runs \fBpanhandle --config /opt/panhandle/panhandle.yaml\fP. Options given a value on the command line replace those in the config file; on/off options are enabled if either the command line or the config file enables them. Empty lists (e.g. \fBsyscalls: []\fP) are treated as not set.
 On/off options (such as \fB--json\fP, \fB--quiet\fP, \fB--cpu\fP or \fB--bash\fP) are combined instead: an option enabled in the config file stays enabled and cannot be turned off from the command line; edit the config file to disable it.
 In a config file, \fBsyslog:\fP with no value (or an empty string) means local syslog (\fI/dev/log\fP), the same as a bare \fB--syslog\fP.
 .TP
@@ -32,9 +32,9 @@ Specify a list of PIDs to track when using the following metric collection optio
 Exclude a range of uids from monitoring, specify the MINIMUM uid of the range. Defaults to 0. Checked before --include-uid, so a uid inside this range is still excluded even if it's also listed in --include-uid.
 .TP
 \fB--exclude-max-uid\fI <EXCLUDE_MAX_UID>\fR
-Exclude a range of uids from monitoring, specify the MAXIMUM uid of the range. Defaults to 999. Checked before --include-uid, so a uid inside this range is still excluded even if it's also listed in --include-uid.
+Exclude a range of uids from monitoring, specify the MAXIMUM uid of the range. Defaults to 999, so by default root and system accounts aren't monitored, including commands run with \fBsudo\fP (they run as uid 0). Checked before --include-uid, so a uid inside this range is still excluded even if it's also listed in --include-uid.
 .TP
-\fB-m, --memory-faults <MEMORY_FAULTS>\fP
+\fB-m, --memory-faults\fI <MEMORY_FAULTS>\fR
 Report the processes with more major faults than the specified threshold during a polling interval. Faults from before a process was first seen (e.g. before panhandle started) are only a baseline. Kernel threads are skipped unless listed in --pid-list. Specify information polling interval with --poll.
 .TP
 \fB-h, --help\fP
@@ -82,7 +82,7 @@ Print version
 \fB-z, --zsh\fP
 Monitor events from the zsh shell using the zlentry function.
 .TP
-\fB--poll <POLLING_FREQUENCY_SECONDS>\fP
+\fB--poll\fI <POLL>\fR
 Polling interval in seconds that specifies the frequency of information returned by the following options: metric collection options: CPU, GPU, memory, memory_faults, socket, io, bound. Leaving empty defaults to 30 seconds.
 .TP
 \fB--syscalls\fI <SYSCALLS>\fR
@@ -156,17 +156,17 @@ The panhandle configuration file
 The panhandle executable
 .TP
 \fC/usr/lib/systemd/system/panhandle.service\fR
-The panhandle systemd service file
+The panhandle systemd service file. It restarts panhandle 5 seconds after any exit (up to 10 times in 5 minutes), including a clean one, so a stray SIGTERM or SIGHUP doesn't leave the node unmonitored; use \fBsystemctl stop\fP to stop it. It makes \fI/usr\fP, \fI/boot\fP, \fI/etc\fP and \fI/home\fP read-only and gives panhandle a private \fI/tmp\fP, so a \fB--file\fP output can't be in those directories (one under \fI/tmp\fP would land in the private copy), and \fB--executables\fP or \fB--block-paths\fP entries under \fI/tmp\fP aren't seen at startup. Package upgrades restart a running service; removal stops and disables it.
 .TP
 \fC/var/log/panhandle/panhandle.log\fR
 The panhandle log file (the default config's \fBfile\fP output)
 .TP
 \fC/var/log/panhandle/panhandle_error.log\fR
-The systemd service's stderr
+The systemd service's stderr. systemd creates \fI/var/log/panhandle\fP (mode 0700) when the service starts.
 .TP
 \fC/etc/logrotate.d/panhandle\fR
-The panhandle logrotate configuration file
+The panhandle logrotate configuration file. Logs rotate daily, or sooner past 200 MB, with \fBcopytruncate\fP: panhandle keeps its log open, and rotating doesn't restart it (a restart would pause monitoring and any blocking). A few lines written during the copy can be lost.
 .SH "SEE ALSO"
-bash(1), zsh(1)
+bash(1), zsh(1), logrotate(8), systemd.exec(5)
 .SH BUGS
 Please contact Skip McGee (dmcgee@lanl.gov) with any bugs or concerns.

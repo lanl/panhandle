@@ -1,7 +1,12 @@
 #!/bin/bash
+# Only stop and disable on removal; an upgrade restarts the service from postinst.
 service_name="panhandle"
-if systemctl is-active --quiet "$service_name"; then
-    echo "panhandle removal requested, stopping the panhandle service"
-    systemctl stop "$service_name"
-fi
-systemctl disable "$service_name" 2>/dev/null || true
+case "$1" in
+    remove | deconfigure)
+        if systemctl is-active --quiet "$service_name"; then
+            echo "panhandle removal requested, stopping the panhandle service"
+            systemctl stop "$service_name"
+        fi
+        systemctl disable "$service_name" 2>/dev/null || true
+        ;;
+esac

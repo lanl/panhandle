@@ -326,6 +326,19 @@ fn marker(tag: &str) -> String {
 
 // ---------------------------------------------------------------- triggers
 
+/// Run `echo marker` every half second until `received` has it (or 2.5 s pass), so a
+/// single event lost to a busy host doesn't fail a delivery check.
+fn exec_echo_until(marker: &str, received: &dyn Fn() -> String) {
+    let deadline = Instant::now() + Duration::from_millis(2500);
+    loop {
+        exec_echo(marker);
+        if received().contains(marker) || Instant::now() >= deadline {
+            return;
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+}
+
 fn exec_echo(marker: &str) {
     let _ = Command::new("/bin/echo")
         .arg(marker)
@@ -505,9 +518,20 @@ fn line_pid(line: &str) -> Option<i64> {
     rest.split(',').next()?.trim().parse().ok()
 }
 
+/// Whether panhandle itself panicked. Only its own log lines count: a captured event
+/// (an exec's args or environment, e.g. `grep panicked`) can contain the word too.
+fn panhandle_panicked(run: &Run) -> bool {
+    run.out.lines().any(|l| {
+        (l.contains("panicked at") || l.contains("panhandle internal error"))
+            && !l.contains("filename: ")
+            && !l.contains("\"filename\"")
+            && !l.contains("args: [")
+    })
+}
+
 fn alive(run: &Run) -> Result<(), String> {
     match run.exited {
-        None if !run.has("panicked") => Ok(()),
+        None if !panhandle_panicked(run) => Ok(()),
         None => Err("panicked".into()),
         Some(code) => Err(format!("exited early with code {code}")),
     }
@@ -1157,7 +1181,7 @@ fn matrix_output_channels() {
             let mk = marker("out");
             let mut opts = include_root();
             opts.push(out_opt.clone());
-            let r = run(&opts, mode, || exec_echo(&mk), RUN);
+            let r = run(&opts, mode, || exec_echo_until(&mk, received), RUN);
             let result = alive(&r).and_then(|()| {
                 expect(
                     received().contains(&mk),

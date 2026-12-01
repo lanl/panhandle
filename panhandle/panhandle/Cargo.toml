@@ -13,20 +13,17 @@ workspace = true
 panhandle-common = { path = "../panhandle-common" }
 aya.workspace = true
 aya-log = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "net", "signal"] }
-simplelog = { version = "0.12.2", features = [ "paris", "local-offset"] }
-bytes = "1.12.2"
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "net", "signal", "sync", "time"] }
+simplelog = { version = "0.12.2", features = [ "paris"] }
 clap = { version = "4.6.10", features = ["derive"] }
 hostname = "0.4.2"
 reqwest = { version = "0.13.5", features = ["json"] }
 serde_json = "1.0.154"
 syslog = "7.0.0"
 url = "2.5.9"
-port_check = "0.3.0"
 serde = "1.0.229"
 uzers = "0.12.2"
 procfs = "0.18.0"
-anyhow = "1.0.105"
 network-interface = "2.0.5"
 machine-info = "1.0.9"
 linux-taskstats = "0.7.0"
@@ -41,6 +38,7 @@ aya-build = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3.27"
+tokio = { workspace = true, features = ["test-util"] }
 
 [[bin]]
 name = "panhandle"

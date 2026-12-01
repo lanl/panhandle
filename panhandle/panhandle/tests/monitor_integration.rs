@@ -1142,16 +1142,10 @@ async fn test_helpers_validate_syslog() {
     // UDP is connectionless
     assert!(common::validate_syslog("localhost:9/udp").await.is_ok());
 
-    // Invalid hostname
+    // A host that doesn't resolve, or a TCP server that's down, is only a startup
+    // warning (the syntax is fine)
     let addr_invalid_hostname = "nonexistent-host.invalid:514/tcp";
-    let result = common::validate_syslog(addr_invalid_hostname).await;
-    assert!(result.is_err());
-    assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains("Invalid remote address hostname provided")
-    );
+    assert!(common::validate_syslog(addr_invalid_hostname).await.is_ok());
 
     // Unreachable TCP port
     let closed_port = {
@@ -1159,14 +1153,11 @@ async fn test_helpers_validate_syslog() {
         listener.local_addr().unwrap().port()
     };
     let addr_invalid_port = format!("localhost:{closed_port}/tcp");
-    let result = common::validate_syslog(&addr_invalid_port).await;
-    assert!(result.is_err());
-    assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains("Provided TCP port number is not reachable")
-    );
+    assert!(common::validate_syslog(&addr_invalid_port).await.is_ok());
+
+    // A missing or non-numeric port is rejected
+    let result = common::validate_syslog("syslog.example.com/tcp").await;
+    assert!(result.unwrap_err().contains("Invalid remote address"));
 
     // General invalid
     let result = common::validate_syslog("something_invalid/tc").await;
@@ -1187,7 +1178,7 @@ async fn test_helpers_validate_url() {
             .is_ok()
     );
     assert!(common::validate_url("https://example.com").await.is_ok());
-    assert!(common::validate_url("ftp://example.com").await.is_ok());
+    assert!(common::validate_url("ftp://example.com").await.is_err());
     assert!(common::validate_url("").await.is_err());
     assert!(common::validate_url("example.com").await.is_err());
     assert!(common::validate_url("http://").await.is_err());

@@ -1,15 +1,18 @@
 use aya::maps::{MapData, RingBuf};
-use port_check::*;
 use procfs::process::Process;
 use reqwest::{Client, Error, header::CONTENT_TYPE};
 use simplelog::{debug, error, info, warn};
 use std::{
     borrow::Cow,
     collections::HashMap,
-    fs::canonicalize,
+    fs::{File, canonicalize},
+    future::Future,
+    io::BufWriter,
+    net::{TcpStream, ToSocketAddrs},
+    path::Path,
     sync::{
-        Arc, LazyLock, Mutex,
-        atomic::{AtomicU64, Ordering},
+        Arc, LazyLock, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Instant,
 };
@@ -108,6 +111,27 @@ pub fn format_event_timestamp(ts: OffsetDateTime) -> String {
     ts.format(&EVENT_TIMESTAMP_FORMAT).unwrap_or_default()
 }
 
+/// `value` with control characters (below 0x20, and 0x7f) escaped, so a field taken
+/// from user input (argv, a shell line) can't start a forged line in the plain-text log
+/// file or a TCP syslog stream. `\n`, `\r` and `\t` become `\\n`, `\\r`, `\\t`, the
+/// others `\\xNN`. Backslashes are left alone, so the escaping is for display only.
+pub fn escape_control_chars(value: &str) -> Cow<'_, str> {
+    if !value.chars().any(|c| c.is_ascii_control()) {
+        return Cow::Borrowed(value);
+    }
+    let mut out = String::with_capacity(value.len() + 8);
+    for c in value.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_ascii_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    Cow::Owned(out)
+}
+
 /// Plain-text rendering of a shell (bash/zsh) readline event.
 pub fn format_shell_event_plain(
     hostname: &str,
@@ -118,9 +142,9 @@ pub fn format_shell_event_plain(
     format!(
         "application: panhandle, hostname: {}, moniker: {}, entry: {}, command: {}, uid: {}, pid: {}, gid: {}, tgid: {}, ts_utc: '{}'",
         hostname,
-        moniker,
-        decode_c_string(&data.entry).trim(),
-        decode_c_string(&data.command).trim(),
+        escape_control_chars(moniker),
+        escape_control_chars(decode_c_string(&data.entry).trim()),
+        escape_control_chars(decode_c_string(&data.command).trim()),
         data.uid,
         data.pid,
         data.gid,
@@ -140,44 +164,32 @@ pub fn format_execve_event_plain(
     let mut out = format!(
         "application: panhandle, hostname: {}, moniker: {}, filename: {}, command: {}, uid: {}, pid: {}, gid: {}, tgid: {}, args: [",
         hostname,
-        moniker,
-        decode_c_string(&data.filename).trim(),
-        decode_c_string(&data.command).trim(),
+        escape_control_chars(moniker),
+        escape_control_chars(decode_c_string(&data.filename).trim()),
+        escape_control_chars(decode_c_string(&data.command).trim()),
         data.uid,
         data.pid,
         data.gid,
         data.tgid,
     );
     for arg in decode_c_string_slots(&data.argv) {
-        let _ = write!(out, "{arg},");
+        let _ = write!(out, "{},", escape_control_chars(&arg));
     }
     out.push_str("], envs: [");
     for env in decode_c_string_slots(&data.envp) {
-        let _ = write!(out, "{env},");
+        let _ = write!(out, "{},", escape_control_chars(&env));
     }
     let _ = write!(out, "], ts_utc: '{}'", ts_utc);
     out
 }
 
-/// Render one shell event (`None` when the `--executables` filter excludes it).
-pub fn render_shell_event(
-    data: &Readline,
-    executable_filter: &[String],
-    hostname: &str,
-    json: bool,
-    ts_utc: &str,
-) -> Option<String> {
+/// Render one shell event. The `--executables` filter (absolute program paths) doesn't
+/// apply to shell lines: they carry only the shell's 16-byte process name.
+pub fn render_shell_event(data: &Readline, hostname: &str, json: bool, ts_utc: &str) -> String {
     let command = decode_c_string(&data.command);
     let command = command.trim();
-    if !event_matches_executable_filter(executable_filter, command) {
-        debug!(
-            "skipping event with path: '{}' not in the list to monitor: '{:?}'",
-            command, executable_filter
-        );
-        return None;
-    }
     let user = resolve_username(data.uid);
-    Some(if json {
+    if json {
         format_shell_event_json(
             hostname,
             &user,
@@ -191,7 +203,7 @@ pub fn render_shell_event(
         )
     } else {
         format_shell_event_plain(hostname, &user, data, ts_utc)
-    })
+    }
 }
 
 /// Render one execve event (`None` when the `--executables` filter excludes it).
@@ -248,7 +260,6 @@ fn emit_event(message: String, queue: Option<&OutputQueue>) {
 /// this is a method to handle the display of the shell (bash, zsh) ebpf events
 pub async fn consume_shell_ebpf_map(
     mut async_fd: AsyncFd<RingBuf<MapData>>,
-    executable_vec: Vec<String>,
     hostname: Arc<String>,
     json: bool,
     queue: Option<OutputQueue>,
@@ -280,13 +291,10 @@ pub async fn consume_shell_ebpf_map(
 
         let ts_utc = format_event_timestamp(OffsetDateTime::now_utc());
         for data in &events {
-            // a non-matching event is skipped individually, the rest of the drained
-            // batch is unrelated to it
-            if let Some(message) =
-                render_shell_event(data, &executable_vec, &hostname, json, &ts_utc)
-            {
-                emit_event(message, queue.as_ref());
-            }
+            emit_event(
+                render_shell_event(data, &hostname, json, &ts_utc),
+                queue.as_ref(),
+            );
         }
     }
 }
@@ -337,13 +345,165 @@ pub async fn consume_execve_ebpf_map(
     }
 }
 
-/// Capacity of the remote output queue, in messages. An execve JSON message is at most
-/// roughly 12 KiB (20 args x 400 B + 20 envs x 120 B + fields), so a full queue holds
-/// about 12 MiB in the worst case.
+/// Capacity of the remote output queue, in messages. A typical execve message is a few
+/// KiB, but JSON escaping can make one up to about 64 KiB (20 args x 400 B + 20 envs x
+/// 120 B, each byte escaped to six), so the queue is also capped by
+/// `OUTPUT_QUEUE_MAX_BYTES`.
 pub const OUTPUT_QUEUE_CAPACITY: usize = 1024;
+
+/// Most message bytes held in the remote output queue at once; a message that would go
+/// over it is dropped (and counted) like one arriving at a full queue.
+pub const OUTPUT_QUEUE_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 /// How often the output worker reports (and resets) the dropped-message count.
 pub const DROPPED_REPORT_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Consecutive failed HTTP sends after which the endpoint is treated as down: further
+/// messages are dropped (and counted) without trying until the circuit's retry time.
+pub const HTTP_CIRCUIT_FAILURE_THRESHOLD: u32 = 3;
+/// First and maximum wait before trying a down HTTP endpoint again. The wait doubles
+/// after each failed retry and resets after a successful send.
+pub const HTTP_CIRCUIT_BACKOFF_MIN: Duration = Duration::from_secs(1);
+pub const HTTP_CIRCUIT_BACKOFF_MAX: Duration = Duration::from_secs(60);
+
+/// The output queue `output_message` sends remote (HTTP/syslog) messages through, set
+/// by main when it spawns the output worker. Unset (tests), messages are sent inline.
+static OUTPUT_QUEUE: OnceLock<OutputQueue> = OnceLock::new();
+
+/// Make `queue` the one `output_message` uses. Only the first call has an effect.
+pub fn set_global_output_queue(queue: OutputQueue) {
+    let _ = OUTPUT_QUEUE.set(queue);
+}
+
+/// Run `f`, which may block (an NSS lookup, a syslog write), without stalling other
+/// tasks: inside a multi-thread tokio runtime it runs under `block_in_place`, anywhere
+/// else (a current-thread runtime, no runtime) it is called directly.
+pub fn run_blocking<R>(f: impl FnOnce() -> R) -> R {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(f)
+        }
+        _ => f(),
+    }
+}
+
+/// Whether HTTP sends should be attempted, given recent failures: after
+/// `HTTP_CIRCUIT_FAILURE_THRESHOLD` failures in a row the circuit opens and sends are
+/// skipped until `retry_at`; one send is then tried, and a failure doubles the wait.
+#[derive(Debug, Clone)]
+pub struct HttpCircuit {
+    consecutive_failures: u32,
+    backoff: Duration,
+    retry_at: Option<tokio::time::Instant>,
+}
+
+impl Default for HttpCircuit {
+    fn default() -> Self {
+        Self {
+            consecutive_failures: 0,
+            backoff: HTTP_CIRCUIT_BACKOFF_MIN,
+            retry_at: None,
+        }
+    }
+}
+
+impl HttpCircuit {
+    /// Whether a send may be attempted at `now`.
+    pub fn allows(&self, now: tokio::time::Instant) -> bool {
+        self.retry_at.is_none_or(|retry_at| now >= retry_at)
+    }
+
+    /// Record the outcome of an attempted send.
+    pub fn record(&mut self, success: bool, now: tokio::time::Instant) {
+        if success {
+            *self = Self::default();
+            return;
+        }
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if self.consecutive_failures >= HTTP_CIRCUIT_FAILURE_THRESHOLD {
+            self.retry_at = Some(now + self.backoff);
+            self.backoff = (self.backoff * 2).min(HTTP_CIRCUIT_BACKOFF_MAX);
+        }
+    }
+
+    /// When the next send will be attempted, while the circuit is open.
+    pub fn retry_at(&self) -> Option<tokio::time::Instant> {
+        self.retry_at
+    }
+}
+
+/// Where the output worker delivers messages. Implemented by `RemoteDelivery` for the
+/// real HTTP/syslog destinations; tests can substitute their own.
+pub trait OutputDelivery: Send + 'static {
+    /// Send one message. Returns `false` when it was skipped (a destination is known
+    /// to be down) so the worker counts it as dropped.
+    fn deliver(&mut self, message: &str) -> impl Future<Output = bool> + Send;
+}
+
+/// `OutputSinks` plus the HTTP circuit breaker state the worker keeps between sends.
+pub struct RemoteDelivery {
+    sinks: OutputSinks,
+    http_circuit: HttpCircuit,
+}
+
+impl RemoteDelivery {
+    pub fn new(sinks: OutputSinks) -> Self {
+        Self {
+            sinks,
+            http_circuit: HttpCircuit::default(),
+        }
+    }
+}
+
+impl OutputDelivery for RemoteDelivery {
+    async fn deliver(&mut self, message: &str) -> bool {
+        let sinks = &self.sinks;
+        let mut delivered = true;
+        if sinks.http {
+            let now = tokio::time::Instant::now();
+            if self.http_circuit.allows(now) {
+                let result = send_http_post(
+                    &sinks.client,
+                    &sinks.url,
+                    message,
+                    &sinks.json,
+                    &sinks.debug,
+                )
+                .await;
+                let now = tokio::time::Instant::now();
+                match result {
+                    Ok(()) => self.http_circuit.record(true, now),
+                    Err(e) => {
+                        // a 4xx means the endpoint is up but refuses this message
+                        self.http_circuit.record(!http_error_is_retryable(&e), now);
+                        HTTP_ERROR_LOG.log(&e);
+                        if let Some(retry_at) = self.http_circuit.retry_at() {
+                            debug!(
+                                "HTTP endpoint down, not sending for {:?}",
+                                retry_at.saturating_duration_since(now)
+                            );
+                        }
+                    }
+                }
+            } else {
+                delivered = false;
+            }
+        }
+        if sinks.syslog
+            && let Err(e) = send_syslog(
+                &sinks.hostname,
+                message,
+                &sinks.syslog_address,
+                &sinks.json,
+                &sinks.debug,
+            )
+            .await
+        {
+            log_syslog_error(&e);
+        }
+        delivered
+    }
+}
 
 /// Remote output destinations (HTTP and/or syslog) for the output worker.
 #[derive(Clone)]
@@ -362,27 +522,6 @@ impl OutputSinks {
     /// Whether any remote destination is configured (otherwise no queue is needed).
     pub fn any_remote(&self) -> bool {
         self.http || self.syslog
-    }
-
-    async fn deliver(&self, message: &str) {
-        if self.http
-            && let Err(e) =
-                send_http_post(&self.client, &self.url, message, &self.json, &self.debug).await
-        {
-            error!("HTTP POST Failed: {}", e);
-        }
-        if self.syslog
-            && let Err(e) = send_syslog(
-                &self.hostname,
-                message,
-                &self.syslog_address,
-                &self.json,
-                &self.debug,
-            )
-            .await
-        {
-            log_syslog_error(&e);
-        }
     }
 }
 
@@ -405,6 +544,8 @@ pub fn saturating_increment(counter: &AtomicU64) {
 pub struct OutputQueue {
     tx: mpsc::Sender<String>,
     dropped: Arc<AtomicU64>,
+    queued_bytes: Arc<AtomicUsize>,
+    closed_reported: Arc<AtomicBool>,
 }
 
 impl OutputQueue {
@@ -412,10 +553,24 @@ impl OutputQueue {
     /// the message is dropped and counted instead of stalling the caller, which would
     /// let the eBPF ring buffer overflow. Returns whether the message was queued.
     pub fn push(&self, message: String) -> bool {
+        let len = message.len();
+        if self.queued_bytes.fetch_add(len, Ordering::Relaxed) + len > OUTPUT_QUEUE_MAX_BYTES {
+            self.queued_bytes.fetch_sub(len, Ordering::Relaxed);
+            saturating_increment(&self.dropped);
+            return false;
+        }
         match self.tx.try_send(message) {
             Ok(()) => true,
-            Err(_) => {
+            Err(e) => {
+                self.queued_bytes.fetch_sub(len, Ordering::Relaxed);
                 saturating_increment(&self.dropped);
+                if matches!(e, mpsc::error::TrySendError::Closed(_))
+                    && !self.closed_reported.swap(true, Ordering::Relaxed)
+                {
+                    error!(
+                        "the output worker has stopped, events are no longer sent to HTTP/syslog"
+                    );
+                }
                 false
             }
         }
@@ -425,18 +580,34 @@ impl OutputQueue {
     pub fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
     }
+
+    /// Messages currently waiting in the queue.
+    pub fn queued(&self) -> usize {
+        self.tx.max_capacity() - self.tx.capacity()
+    }
 }
 
 /// Handle to the output worker task spawned by `spawn_output_worker`.
 pub struct OutputWorker {
     pub join: JoinHandle<()>,
     shutdown: Arc<Notify>,
+    flush_deadline: Arc<Mutex<Option<tokio::time::Instant>>>,
 }
 
 impl OutputWorker {
     /// Ask the worker to stop accepting new messages, send what is already queued
     /// (bounded by the flush timeout given to `spawn_output_worker`), then exit.
     pub fn request_shutdown(&self) {
+        self.shutdown.notify_one();
+    }
+
+    /// Like `request_shutdown`, but also stop flushing at `deadline` if that comes
+    /// before the flush timeout runs out.
+    pub fn request_shutdown_by(&self, deadline: tokio::time::Instant) {
+        *self
+            .flush_deadline
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(deadline);
         self.shutdown.notify_one();
     }
 }
@@ -447,32 +618,39 @@ pub fn dropped_messages_report(hostname: &str, json: bool, count: u64, ts_utc: &
         serde_json::json!({
             "application": "panhandle",
             "hostname": hostname,
-            "warning": "output queue full, events dropped",
+            "warning": "output queue full or destination down, events dropped",
             "dropped": count,
             "ts_utc": ts_utc,
         })
         .to_string()
     } else {
         format!(
-            "application: panhandle, hostname: {}, warning: output queue full, {} events dropped, ts_utc: '{}'",
+            "application: panhandle, hostname: {}, warning: output queue full or destination down, {} events dropped, ts_utc: '{}'",
             hostname, count, ts_utc
         )
     }
 }
 
-async fn report_dropped(sinks: &OutputSinks, dropped: &AtomicU64) {
+async fn report_dropped<D: OutputDelivery>(
+    delivery: &mut D,
+    hostname: &str,
+    json: bool,
+    dropped: &AtomicU64,
+) {
     let count = dropped.swap(0, Ordering::Relaxed);
     if count == 0 {
         return;
     }
     let report = dropped_messages_report(
-        &sinks.hostname,
-        sinks.json,
+        hostname,
+        json,
         count,
         &format_event_timestamp(OffsetDateTime::now_utc()),
     );
     warn!("{}", report);
-    sinks.deliver(&report).await;
+    // a report that can't be sent isn't counted itself, or a down endpoint would get
+    // a fresh "1 dropped" report every interval
+    delivery.deliver(&report).await;
 }
 
 /// New kernel ring-buffer drops since the last call, by ring name. `totals` are the
@@ -571,50 +749,99 @@ pub async fn monitor_ring_drops(
 
 /// Spawn the task that sends queued messages to the remote destinations one at a time,
 /// in order. Every `DROPPED_REPORT_INTERVAL` it reports how many messages were dropped
-/// because the queue was full (if any) and resets the count. On shutdown it closes the
-/// queue and sends whatever was already queued, for at most `flush_timeout`.
+/// because the queue was full or a destination was down (if any) and resets the count.
+/// On shutdown it closes the queue and sends whatever was already queued, for at most
+/// `flush_timeout`.
 pub fn spawn_output_worker(
     sinks: OutputSinks,
     capacity: usize,
     flush_timeout: Duration,
 ) -> (OutputQueue, OutputWorker) {
+    let hostname = sinks.hostname.clone();
+    let json = sinks.json;
+    spawn_output_worker_with(
+        RemoteDelivery::new(sinks),
+        hostname,
+        json,
+        capacity,
+        flush_timeout,
+    )
+}
+
+/// `spawn_output_worker` with any `OutputDelivery`; `hostname` and `json` are used for
+/// the dropped-message reports.
+pub fn spawn_output_worker_with<D: OutputDelivery>(
+    mut delivery: D,
+    hostname: Arc<String>,
+    json: bool,
+    capacity: usize,
+    flush_timeout: Duration,
+) -> (OutputQueue, OutputWorker) {
     let (tx, mut rx) = mpsc::channel::<String>(capacity.max(1));
     let dropped = Arc::new(AtomicU64::new(0));
+    let queued_bytes = Arc::new(AtomicUsize::new(0));
     let shutdown = Arc::new(Notify::new());
+    let flush_deadline = Arc::new(Mutex::new(None));
     let queue = OutputQueue {
         tx,
         dropped: dropped.clone(),
+        queued_bytes: queued_bytes.clone(),
+        closed_reported: Arc::new(AtomicBool::new(false)),
     };
     let worker_shutdown = shutdown.clone();
+    let worker_flush_deadline = flush_deadline.clone();
     let join = tokio::spawn(async move {
         let mut report_tick = tokio::time::interval(DROPPED_REPORT_INTERVAL);
         report_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
+            // the report tick comes before the queue: it's only ready when due, so it
+            // can't starve the queue, but a queue that never empties can't starve it
             tokio::select! {
                 biased;
                 _ = worker_shutdown.notified() => break,
+                _ = report_tick.tick() => {
+                    report_dropped(&mut delivery, &hostname, json, &dropped).await;
+                }
                 message = rx.recv() => match message {
-                    Some(message) => sinks.deliver(&message).await,
+                    Some(message) => {
+                        queued_bytes.fetch_sub(message.len(), Ordering::Relaxed);
+                        if !delivery.deliver(&message).await {
+                            saturating_increment(&dropped);
+                        }
+                    }
                     None => break,
                 },
-                _ = report_tick.tick() => report_dropped(&sinks, &dropped).await,
             }
         }
         rx.close();
+        let mut deadline = tokio::time::Instant::now() + flush_timeout;
+        if let Some(requested) = *worker_flush_deadline
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        {
+            deadline = deadline.min(requested);
+        }
         let flush = async {
             while let Some(message) = rx.recv().await {
-                sinks.deliver(&message).await;
+                queued_bytes.fetch_sub(message.len(), Ordering::Relaxed);
+                if !delivery.deliver(&message).await {
+                    saturating_increment(&dropped);
+                }
             }
-            report_dropped(&sinks, &dropped).await;
+            report_dropped(&mut delivery, &hostname, json, &dropped).await;
         };
-        if tokio::time::timeout(flush_timeout, flush).await.is_err() {
-            warn!(
-                "output queue not fully flushed within {:?} at shutdown",
-                flush_timeout
-            );
+        if tokio::time::timeout_at(deadline, flush).await.is_err() {
+            warn!("output queue not fully flushed at shutdown");
         }
     });
-    (queue, OutputWorker { join, shutdown })
+    (
+        queue,
+        OutputWorker {
+            join,
+            shutdown,
+            flush_deadline,
+        },
+    )
 }
 
 /// Drain `SocketStatsEvent` deltas off the socket_events ring buffer and fold each one
@@ -626,10 +853,18 @@ pub async fn consume_socket_stats_ebpf_map(
     mut async_fd: AsyncFd<RingBuf<MapData>>,
     net_stats: SharedNetStats,
 ) {
+    let mut consecutive_errors = 0u32;
     loop {
-        let Ok(mut guard) = async_fd.readable_mut().await else {
-            continue;
+        let mut guard = match async_fd.readable_mut().await {
+            Ok(guard) => guard,
+            Err(e) => {
+                if readable_error_backoff("socket", &e, &mut consecutive_errors).await {
+                    continue;
+                }
+                return;
+            }
         };
+        consecutive_errors = 0;
 
         // drain the currently-readable items into owned copies before doing any other
         // work, since the ring buffer only hands out borrowed slices while the guard is held
@@ -797,6 +1032,31 @@ const SYSLOG_MAX_CONNECTIONS: usize = 4;
 
 static SYSLOG_CONNECTIONS: Mutex<Vec<SyslogConnection>> = Mutex::new(Vec::new());
 
+/// How long connecting to, or writing one message to, a TCP syslog server may take.
+pub const SYSLOG_TCP_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Connect to a TCP syslog server, trying each resolved address for at most
+/// `SYSLOG_TCP_TIMEOUT`, with writes also limited to `SYSLOG_TCP_TIMEOUT` so a server
+/// that stops reading can't block the sender forever.
+fn connect_syslog_tcp(host_and_port: &str) -> std::io::Result<TcpStream> {
+    let mut last_err = None;
+    for addr in host_and_port.to_socket_addrs()? {
+        match TcpStream::connect_timeout(&addr, SYSLOG_TCP_TIMEOUT) {
+            Ok(stream) => {
+                stream.set_write_timeout(Some(SYSLOG_TCP_TIMEOUT))?;
+                return Ok(stream);
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("{host_and_port} did not resolve to any address"),
+        )
+    }))
+}
+
 fn connect_syslog(hostname: &str, address: &str) -> Result<SyslogLogger, SyslogError> {
     let formatter = Formatter3164 {
         facility: Facility::LOG_USER,
@@ -805,43 +1065,97 @@ fn connect_syslog(hostname: &str, address: &str) -> Result<SyslogLogger, SyslogE
         pid: std::process::id(),
     };
     match syslog_transport(address) {
-        (SyslogTransport::Tcp, host_and_port) => syslog::tcp(formatter, host_and_port),
+        (SyslogTransport::Tcp, host_and_port) => connect_syslog_tcp(host_and_port)
+            .map(|stream| Logger {
+                formatter,
+                backend: LoggerBackend::Tcp(BufWriter::new(stream)),
+            })
+            .map_err(|e| SyslogError::Initialization(Box::new(e))),
         (SyslogTransport::Udp, host_and_port) => syslog::udp(formatter, "0.0.0.0:0", host_and_port),
         (SyslogTransport::Unix, _) => syslog::unix(formatter),
     }
 }
 
-/// Last time a syslog error was logged (ms since UNIX epoch) and how many were skipped
-/// since then, so an unreachable server can't flood the local log.
-static SYSLOG_ERROR_LAST_LOGGED_MS: AtomicU64 = AtomicU64::new(0);
-static SYSLOG_ERRORS_SUPPRESSED: AtomicU64 = AtomicU64::new(0);
-const SYSLOG_ERROR_LOG_INTERVAL_MS: u64 = 10_000;
+/// Rate limiter for a repeated error message: logs at most once every
+/// `ERROR_LOG_INTERVAL_MS`, with a count of the failures skipped in between, so an
+/// unreachable server can't flood the local log.
+pub struct ErrorLogLimiter {
+    label: &'static str,
+    last_logged_ms: AtomicU64,
+    suppressed: AtomicU64,
+}
+
+const ERROR_LOG_INTERVAL_MS: u64 = 10_000;
+
+impl ErrorLogLimiter {
+    pub const fn new(label: &'static str) -> Self {
+        Self {
+            label,
+            last_logged_ms: AtomicU64::new(0),
+            suppressed: AtomicU64::new(0),
+        }
+    }
+
+    /// Log `err` now, or count it if one was logged less than 10 seconds ago. Returns
+    /// whether it was logged.
+    pub fn log(&self, err: &dyn std::fmt::Display) -> bool {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let last = self.last_logged_ms.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(last) >= ERROR_LOG_INTERVAL_MS
+            && self
+                .last_logged_ms
+                .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            let suppressed = self.suppressed.swap(0, Ordering::Relaxed);
+            if suppressed > 0 {
+                error!(
+                    "{} Failed: {} ({} more failures not shown)",
+                    self.label, err, suppressed
+                );
+            } else {
+                error!("{} Failed: {}", self.label, err);
+            }
+            true
+        } else {
+            saturating_increment(&self.suppressed);
+            false
+        }
+    }
+}
+
+static SYSLOG_ERROR_LOG: ErrorLogLimiter = ErrorLogLimiter::new("SYSLOG SEND");
+
+/// HTTP send failures, rate limited like syslog ones; see `log_http_error`.
+pub static HTTP_ERROR_LOG: HttpErrorLog = HttpErrorLog(ErrorLogLimiter::new("HTTP POST"));
+
+pub struct HttpErrorLog(ErrorLogLimiter);
+
+impl HttpErrorLog {
+    /// Log an HTTP failure (rate limited) without the request URL, whose credentials
+    /// or query-string tokens would otherwise end up in the log.
+    pub fn log(&self, err: &Error) -> bool {
+        self.0.log(&http_error_for_display(err))
+    }
+}
+
+/// `err` as text with its URL removed (reqwest appends " for url (<full url>)").
+pub fn http_error_for_display(err: &Error) -> String {
+    let mut text = err.to_string();
+    if let Some(url) = err.url() {
+        text = text.replace(&format!(" for url ({})", url), "");
+        text = text.replace(url.as_str(), &redact_url_credentials(url.as_str()));
+    }
+    text
+}
 
 /// Log a syslog send failure, at most once every 10 seconds (with a count of the
 /// failures skipped in between).
 pub fn log_syslog_error(err: &SyslogError) {
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    let last = SYSLOG_ERROR_LAST_LOGGED_MS.load(Ordering::Relaxed);
-    if now_ms.saturating_sub(last) >= SYSLOG_ERROR_LOG_INTERVAL_MS
-        && SYSLOG_ERROR_LAST_LOGGED_MS
-            .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
-    {
-        let suppressed = SYSLOG_ERRORS_SUPPRESSED.swap(0, Ordering::Relaxed);
-        if suppressed > 0 {
-            error!(
-                "SYSLOG SEND Failed: {} ({} more failures not shown)",
-                err, suppressed
-            );
-        } else {
-            error!("SYSLOG SEND Failed: {}", err);
-        }
-    } else {
-        saturating_increment(&SYSLOG_ERRORS_SUPPRESSED);
-    }
+    SYSLOG_ERROR_LOG.log(err);
 }
 
 /// send to specified syslog address, over one long-lived connection.
@@ -852,12 +1166,9 @@ pub async fn send_syslog(
     json: &bool,
     debug: &bool,
 ) -> Result<(), SyslogError> {
-    // The syslog crate's connect+write calls are synchronous; block_in_place tells tokio
-    // this closure may block, so it moves other tasks off this worker thread instead of
-    // getting stuck behind a slow or firewalled remote server.
-    tokio::task::block_in_place(|| {
-        send_syslog_blocking(hostname, message, syslog_address, *json, *debug)
-    })
+    // The syslog writes are synchronous (bounded by SYSLOG_TCP_TIMEOUT on TCP);
+    // run_blocking moves other tasks off this worker thread meanwhile.
+    run_blocking(|| send_syslog_blocking(hostname, message, syslog_address, *json, *debug))
 }
 
 fn send_syslog_blocking(
@@ -870,36 +1181,50 @@ fn send_syslog_blocking(
     let (transport, _) = syslog_transport(syslog_address);
     let payload = prepare_syslog_message(message, transport, json);
 
-    let mut connections = SYSLOG_CONNECTIONS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let index = match connections
-        .iter()
-        .position(|c| c.address == syslog_address && c.hostname == hostname)
-    {
-        Some(index) => index,
-        None => {
-            if connections.len() >= SYSLOG_MAX_CONNECTIONS {
-                connections.remove(0);
+    let lock = || {
+        SYSLOG_CONNECTIONS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    };
+    let find = |connections: &mut Vec<SyslogConnection>| -> usize {
+        match connections
+            .iter()
+            .position(|c| c.address == syslog_address && c.hostname == hostname)
+        {
+            Some(index) => index,
+            None => {
+                if connections.len() >= SYSLOG_MAX_CONNECTIONS {
+                    connections.remove(0);
+                }
+                connections.push(SyslogConnection {
+                    address: syslog_address.to_string(),
+                    hostname: hostname.to_string(),
+                    logger: None,
+                    backoff: SYSLOG_RECONNECT_BACKOFF_MIN,
+                    retry_at: None,
+                });
+                connections.len() - 1
             }
-            connections.push(SyslogConnection {
-                address: syslog_address.to_string(),
-                hostname: hostname.to_string(),
-                logger: None,
-                backoff: SYSLOG_RECONNECT_BACKOFF_MIN,
-                retry_at: None,
-            });
-            connections.len() - 1
         }
     };
-    let conn = &mut connections[index];
-    let now = Instant::now();
+
+    // The logger is taken out of the shared list for the (blocking) write and connect,
+    // so the lock is never held across network I/O.
+    let (logger, retry_at) = {
+        let mut connections = lock();
+        let index = find(&mut connections);
+        let conn = &mut connections[index];
+        (conn.logger.take(), conn.retry_at)
+    };
 
     // An existing connection gets one write attempt; if that fails (e.g. the server
     // restarted) it's dropped and one fresh connection is tried right away.
-    if let Some(logger) = conn.logger.as_mut() {
+    if let Some(mut logger) = logger {
         match logger.info(payload.as_str()) {
             Ok(()) => {
+                let mut connections = lock();
+                let index = find(&mut connections);
+                connections[index].logger = Some(logger);
                 if debug {
                     info!("[DEBUG] message sent to syslog");
                 }
@@ -907,26 +1232,26 @@ fn send_syslog_blocking(
             }
             Err(e) => {
                 debug!("syslog write failed, reconnecting: {}", e);
-                conn.logger = None;
-                conn.retry_at = None;
             }
         }
-    }
-
-    // Reconnecting is rate limited by an exponential backoff, so a down server costs
-    // one connect attempt per backoff period instead of one per message.
-    if let Some(retry_at) = conn.retry_at
-        && now < retry_at
-    {
-        return Err(SyslogError::Io(std::io::Error::other(format!(
-            "syslog server {} unavailable, next reconnect attempt in {:?}",
-            syslog_address,
-            retry_at - now
-        ))));
+    } else if let Some(retry_at) = retry_at {
+        // Reconnecting is rate limited by an exponential backoff, so a down server
+        // costs one connect attempt per backoff period instead of one per message.
+        let now = Instant::now();
+        if now < retry_at {
+            return Err(SyslogError::Io(std::io::Error::other(format!(
+                "syslog server {} unavailable, next reconnect attempt in {:?}",
+                syslog_address,
+                retry_at - now
+            ))));
+        }
     }
 
     let result = connect_syslog(hostname, syslog_address)
         .and_then(|mut logger| logger.info(payload.as_str()).map(|()| logger));
+    let mut connections = lock();
+    let index = find(&mut connections);
+    let conn = &mut connections[index];
     match result {
         Ok(logger) => {
             conn.logger = Some(logger);
@@ -938,7 +1263,7 @@ fn send_syslog_blocking(
             Ok(())
         }
         Err(e) => {
-            conn.retry_at = Some(now + conn.backoff);
+            conn.retry_at = Some(Instant::now() + conn.backoff);
             conn.backoff = (conn.backoff * 2).min(SYSLOG_RECONNECT_BACKOFF_MAX);
             Err(e)
         }
@@ -1030,38 +1355,75 @@ pub fn get_canonical_executable_list(arg_vec: &Vec<String>) -> Vec<String> {
     return_vec
 }
 
-/// validates the host name and port number given to the syslog argument
+/// Check the syntax of a `--syslog` value: `unix`, `/dev/log`, empty (local), or
+/// `<host>:<port>/tcp` or `/udp`. Whether a remote host resolves or accepts connections
+/// isn't checked here (see `syslog_startup_warning`): a server that is down at startup
+/// is retried in the background.
 pub async fn validate_syslog(addr: &str) -> Result<&str, String> {
     if addr == "unix" || addr == "/dev/log" || addr.is_empty() {
-        Ok(addr) // valid
-    } else if addr.ends_with("/tcp") || addr.ends_with("/udp") {
-        // validate the remote server address provided
-        let host_and_port = addr.trim_end_matches("/tcp").trim_end_matches("/udp");
-
-        // DNS resolution of the provided hostname
-        if lookup_host(host_and_port).await.is_err() {
-            Err("\nSYSLOG: Invalid remote address hostname provided. \
-                        \nBe sure to enter in the format: --syslog <hostname>:<port>/tcp or /udp"
-                .to_string())
+        return Ok(addr);
+    }
+    let host_and_port = match syslog_transport(addr) {
+        (SyslogTransport::Tcp | SyslogTransport::Udp, host_and_port) => host_and_port,
+        (SyslogTransport::Unix, _) => {
+            return Err(format!(
+                "\nSYSLOG: Invalid syslog argument '{}' provided. \
+                \nUSAGE:\n  Local syslog message output: --syslog /dev/log or --syslog unix or --syslog \
+                \n  Remote syslog message output: --syslog <hostname>:<port>/tcp or /udp",
+                addr
+            ));
         }
-        // check if the TCP port is reachable and return error after 3 seconds if not
-        else if !(is_port_reachable_with_timeout(host_and_port, Duration::from_secs(3)))
-            && addr.ends_with("/tcp")
-        {
-            Err("\nSYSLOG: Provided TCP port number is not reachable. \
-                        \nBe sure to enter in the format: --syslog <hostname>:<port>/tcp or /udp"
-                .to_string())
-        } else {
-            Ok(addr) // valid host and tcp/udp extension given
-        }
+    };
+    let valid = host_and_port.rsplit_once(':').is_some_and(|(host, port)| {
+        !host.is_empty() && !host.contains(char::is_whitespace) && port.parse::<u16>().is_ok()
+    });
+    if valid {
+        Ok(addr)
     } else {
         Err(format!(
-            "\nSYSLOG: Invalid syslog argument '{}' provided. \
-            \nUSAGE:\n  Local syslog message output: --syslog /dev/log or --syslog unix or --syslog \
-            \n  Remote syslog message output: --syslog <hostname>:<port>/tcp or /udp",
-            addr
+            "\nSYSLOG: Invalid remote address '{}' provided. \
+            \nBe sure to enter in the format: --syslog <hostname>:<port>/tcp or /udp",
+            host_and_port
         ))
     }
+}
+
+/// A warning for a remote syslog server that doesn't resolve, or (TCP) doesn't accept a
+/// connection within 3 seconds, at startup. panhandle still starts; sends are retried
+/// with backoff.
+pub async fn syslog_startup_warning(addr: &str) -> Option<String> {
+    let (transport, host_and_port) = syslog_transport(addr);
+    if transport == SyslogTransport::Unix {
+        return None;
+    }
+    let addrs: Vec<std::net::SocketAddr> = match lookup_host(host_and_port).await {
+        Ok(addrs) => addrs.collect(),
+        Err(e) => {
+            return Some(format!(
+                "SYSLOG: remote host {host_and_port} does not resolve ({e}); \
+                 events are sent once it does"
+            ));
+        }
+    };
+    if transport == SyslogTransport::Tcp {
+        let mut reachable = false;
+        for addr in addrs {
+            if tokio::time::timeout(SYSLOG_TCP_TIMEOUT, tokio::net::TcpStream::connect(addr))
+                .await
+                .is_ok_and(|result| result.is_ok())
+            {
+                reachable = true;
+                break;
+            }
+        }
+        if !reachable {
+            return Some(format!(
+                "SYSLOG: TCP server {host_and_port} is not reachable; \
+                 events are sent once it is"
+            ));
+        }
+    }
+    None
 }
 
 /// Determine which comm allow/deny list mode is active from the CLI args, and which comm
@@ -1099,12 +1461,24 @@ pub fn validate_count(len: usize, max: usize, label: &str) -> Result<(), String>
     }
 }
 
-/// `url` with any `user:password@` credentials replaced by `***@`, for printing. Strings
-/// that don't parse as a URL are still masked up to the last `@` of their authority.
+/// `url` with any `user:password@` credentials replaced by `***@`, and every query
+/// value replaced by `***` (query strings often carry tokens or API keys), for
+/// printing. Strings that don't parse as a URL are still masked up to the last `@` of
+/// their authority, and after each `=` of their query.
 pub fn redact_url_credentials(url: &str) -> String {
     if let Ok(mut parsed) = Url::parse(url) {
-        if parsed.username().is_empty() && parsed.password().is_none() {
-            return url.to_string();
+        let has_credentials = !parsed.username().is_empty() || parsed.password().is_some();
+        if parsed.query().is_some() {
+            let keys: Vec<String> = parsed.query_pairs().map(|(k, _)| k.into_owned()).collect();
+            let mut pairs = parsed.query_pairs_mut();
+            pairs.clear();
+            for key in keys {
+                pairs.append_pair(&key, "***");
+            }
+            drop(pairs);
+        }
+        if !has_credentials {
+            return parsed.to_string();
         }
         if parsed.set_username("").is_ok() && parsed.set_password(None).is_ok() {
             let clean = parsed.to_string();
@@ -1122,10 +1496,32 @@ pub fn redact_url_credentials(url: &str) -> String {
         None => ("", url),
     };
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    match rest[..authority_end].rfind('@') {
+    let masked = match rest[..authority_end].rfind('@') {
         Some(at) => format!("{}***{}", scheme, &rest[at..]),
         None => url.to_string(),
-    }
+    };
+    redact_query_values(&masked)
+}
+
+/// `text` with the value of every `key=value` pair after its first `?` (up to `&` or
+/// `#`) replaced by `***`.
+fn redact_query_values(text: &str) -> String {
+    let Some(query_start) = text.find('?') else {
+        return text.to_string();
+    };
+    let (head, query) = text.split_at(query_start + 1);
+    let (query, fragment) = match query.find('#') {
+        Some(i) => query.split_at(i),
+        None => (query, ""),
+    };
+    let pairs: Vec<String> = query
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some((key, _)) => format!("{key}=***"),
+            None => pair.to_string(),
+        })
+        .collect();
+    format!("{}{}{}", head, pairs.join("&"), fragment)
 }
 
 /// The `--include-uid` list to apply: an empty list counts as not given (with a warning),
@@ -1140,12 +1536,23 @@ pub fn effective_include_uid(include_uid: Option<Vec<String>>) -> Option<Vec<Str
     }
 }
 
+/// Check an `--http` URL: it must be an absolute `http://` or `https://` URL with a
+/// host. Error messages show it with credentials and query values masked.
 pub async fn validate_url(url: &str) -> Result<&str, String> {
-    // validate given URL
-    if Url::parse(url).is_err() {
-        Err(format!("\nInvalid URL '{}' provided", url))
-    } else {
-        Ok(url) // URL found valid
+    match Url::parse(url) {
+        Ok(parsed)
+            if matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some() =>
+        {
+            Ok(url)
+        }
+        Ok(parsed) if !matches!(parsed.scheme(), "http" | "https") => Err(format!(
+            "\nInvalid URL '{}' provided: only http:// and https:// are supported",
+            redact_url_credentials(url)
+        )),
+        _ => Err(format!(
+            "\nInvalid URL '{}' provided",
+            redact_url_credentials(url)
+        )),
     }
 }
 
@@ -1219,7 +1626,31 @@ pub fn calc_delta(current: u64, last: Option<u64>) -> u64 {
     }
 }
 
-/// wrapper method to handle output formatting to syslog or http
+/// Open (or create, mode 0600) the `--file` log for appending, refusing to follow a
+/// symlink. An existing file readable or writable by group or others is restricted to
+/// 0600, since it holds every user's commands; the returned flag says whether that
+/// happened (with the old mode), so it can be logged once logging is up.
+pub fn open_log_file(path: &Path) -> std::io::Result<(File, Option<u32>)> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let file = File::options()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let mode = file.metadata()?.permissions().mode() & 0o7777;
+    if mode & 0o077 != 0 {
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        return Ok((file, Some(mode)));
+    }
+    Ok((file, None))
+}
+
+/// Log a monitor report locally and send it to HTTP/syslog. With the output worker
+/// running (`set_global_output_queue`), remote delivery goes through its queue, so a
+/// slow or unreachable destination never delays the monitor; otherwise (tests) it is
+/// sent inline.
+#[allow(clippy::ptr_arg)] // signature kept for the monitor call sites
 pub async fn output_message(
     http: &bool,
     syslog: &bool,
@@ -1232,16 +1663,31 @@ pub async fn output_message(
     client: &Client,
     debug: &bool,
 ) {
-    let remote_message: &str = if *use_json { json_string } else { plain_string };
-    if *http
-        && let Err(e) = send_http_post(client, global_url, remote_message, use_json, debug).await
-    {
-        error!("HTTP POST Failed: {}", e);
-    }
-    if *syslog
-        && let Err(e) = send_syslog(hostname, remote_message, syslog_address, use_json, debug).await
-    {
-        log_syslog_error(&e);
+    let remote_message: Cow<'_, str> = if *use_json {
+        Cow::Borrowed(json_string.as_str())
+    } else {
+        // process names and similar fields can contain control characters; keep each
+        // report on one line in the log file and the syslog stream
+        escape_control_chars(plain_string)
+    };
+    let remote_message: &str = &remote_message;
+    if *http || *syslog {
+        if let Some(queue) = OUTPUT_QUEUE.get() {
+            queue.push(remote_message.to_string());
+        } else {
+            if *http
+                && let Err(e) =
+                    send_http_post(client, global_url, remote_message, use_json, debug).await
+            {
+                HTTP_ERROR_LOG.log(&e);
+            }
+            if *syslog
+                && let Err(e) =
+                    send_syslog(hostname, remote_message, syslog_address, use_json, debug).await
+            {
+                log_syslog_error(&e);
+            }
+        }
     }
     if *debug || *use_json {
         // json_string is always populated here when either flag is set (see
@@ -1251,7 +1697,7 @@ pub async fn output_message(
         // Debug-formatted re-escape of the already-valid JSON.
         info!("{}", json_string);
     } else {
-        info!("{}", plain_string);
+        info!("{}", remote_message);
     }
 }
 
@@ -1464,8 +1910,9 @@ pub fn resolve_username(uid: u32) -> String {
         return name.unwrap_or_else(|| "unknown".to_string());
     }
     // look up without holding the lock, so one slow NSS query doesn't stall every
-    // other consumer's (cached) lookups
-    let looked_up = lookup_username(uid);
+    // other consumer's (cached) lookups, and off the async worker thread, since NSS
+    // may block on LDAP/sssd
+    let looked_up = run_blocking(|| lookup_username(uid));
     USERNAME_CACHE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())

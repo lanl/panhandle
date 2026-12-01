@@ -84,22 +84,17 @@ pub fn setup_syscall_blocking(
     // Populate BLOCKED_PATHS map
     let mut path_map: HashMap<_, [u8; 256], u8> = get_hash_map_mut(ebpf, "BLOCKED_PATHS")?;
 
-    if config.block_paths.is_empty() {
-        let placeholder = [0u8; 256];
-        path_map
-            .insert(&placeholder, &0u8, 0)
-            .map_err(PanhandleError::EbpfMap)?;
-    } else {
-        for path_str in &config.block_paths {
-            let resolved = resolved_block_path(path_str)?;
-            for candidate in std::iter::once(path_str.as_str()).chain(resolved.as_deref()) {
-                let mut path = [0u8; 256];
-                let bytes = candidate.as_bytes();
-                path[..bytes.len()].copy_from_slice(bytes);
-                path_map
-                    .insert(&path, &1u8, 0)
-                    .map_err(PanhandleError::EbpfMap)?;
-            }
+    // with no --block-paths the map stays empty: HAS_BLOCK_PATHS (injected at load time)
+    // tells the open program to deny every open instead of looking paths up
+    for path_str in &config.block_paths {
+        let resolved = resolved_block_path(path_str)?;
+        for candidate in std::iter::once(path_str.as_str()).chain(resolved.as_deref()) {
+            let mut path = [0u8; 256];
+            let bytes = candidate.as_bytes();
+            path[..bytes.len()].copy_from_slice(bytes);
+            path_map
+                .insert(&path, &1u8, 0)
+                .map_err(PanhandleError::EbpfMap)?;
         }
     }
 
@@ -133,7 +128,7 @@ fn hooks_for_syscalls(syscalls: &[String]) -> Vec<(&'static str, &'static str, &
     for syscall in syscalls {
         let hook = match syscall.as_str() {
             "open" | "openat" | "creat" => ("file_open", "block_open", "block_open_cgroup"),
-            "execve" => ("bprm_check_security", "block_execve", "block_execve_cgroup"),
+            "execve" | "execveat" => ("bprm_check_security", "block_execve", "block_execve_cgroup"),
             _ => {
                 eprintln!("Warning: Unknown syscall for blocking: {}", syscall);
                 continue;

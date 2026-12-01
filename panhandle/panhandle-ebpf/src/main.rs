@@ -122,83 +122,86 @@ fn try_panhandle(
         return Ok(0);
     }
 
-    // iterate over the argv info and copy to struct in the map
-    if !argv_ptr.is_null() {
-        // SAFETY: reserve space directly in the ring buffer and populate it in place; this
-        // avoids the extra copy through a scratch map that a perf array output required
-        let mut entry = match PANHANDLE_EVENTS.reserve::<ExecveEvent>(0) {
-            Some(entry) => entry,
-            None => {
-                count_drop(DROP_EXECVE);
-                warn!(
-                    ctx,
-                    "execve: ring buffer full, dropping event for uid {}", initial_uid
-                );
-                return Ok(0);
-            }
-        };
-        let event_data: &mut ExecveEvent = unsafe {
-            let ptr: *mut ExecveEvent = entry.as_mut_ptr();
-            // zero out this memory in case of artifacts
-            *ptr = core::mem::zeroed();
-            &mut *ptr
-        };
-
-        // SAFETY: this is a core BPF method implemented in Aya
-        unsafe {
-            let _ = bpf_probe_read_user_str_bytes(filename_ptr, &mut event_data.filename);
-        };
-        // SAFETY: this is a core BPF method implemented in Aya
-        let timestamp: u64 = unsafe { bpf_ktime_get_boot_ns() };
-
-        // Read envp with explicit bound-reassurance for the verifier
-        #[allow(clippy::needless_range_loop)]
-        for env in 0..ENV_COUNT {
-            let env_ptr = match unsafe { bpf_probe_read_user(envp_ptr.add(env)) } {
-                Ok(ptr) => ptr,
-                Err(_) => break,
-            };
-            if env_ptr.is_null() {
-                break;
-            }
-
-            // Reassure the verifier that env is safely within bounds
-            if env < ENV_COUNT {
-                unsafe {
-                    bpf_probe_read_user_str_bytes(env_ptr, &mut event_data.envp[env])
-                        .unwrap_or(b"");
-                };
-            }
-        }
-
-        // Read argv with explicit bound-reassurance for the verifier
-        #[allow(clippy::needless_range_loop)]
-        for i in 0..ARG_COUNT {
-            let arg_ptr = match unsafe { bpf_probe_read_user(argv_ptr.add(i)) } {
-                Ok(ptr) => ptr,
-                Err(_) => break,
-            };
-            if arg_ptr.is_null() {
-                break;
-            }
-
-            // Reassure the verifier that i is safely within bounds
-            if i < ARG_COUNT {
-                unsafe {
-                    bpf_probe_read_user_str_bytes(arg_ptr, &mut event_data.argv[i]).unwrap_or(b"");
-                };
-            }
-        }
-
-        event_data.timestamp = timestamp;
-        event_data.uid = initial_uid;
-        event_data.gid = (bpf_get_current_uid_gid() >> 32) as u32;
-        event_data.pid = bpf_get_current_pid_tgid() as u32;
-        event_data.tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
-        event_data.command = command;
-
-        entry.submit(0);
+    // always emit the event: argv (and envp) may be NULL, which Linux accepts as empty
+    // an empty argv (NULL) is legal, and later kernels replace it with {""}; the exec is
+    // still reported, just with no arguments
+// avoids the extra copy through a scratch map that a perf array output required
+let mut entry = match PANHANDLE_EVENTS.reserve::<ExecveEvent>(0) {
+    Some(entry) => entry,
+    None => {
+        count_drop(DROP_EXECVE);
+        warn!(
+            ctx,
+            "execve: ring buffer full, dropping event for uid {}", initial_uid
+        );
+        return Ok(0);
     }
+};
+let event_data: &mut ExecveEvent = unsafe {
+    let ptr: *mut ExecveEvent = entry.as_mut_ptr();
+    // zero out this memory in case of artifacts
+    *ptr = core::mem::zeroed();
+    &mut *ptr
+};
+
+// SAFETY: this is a core BPF method implemented in Aya
+unsafe {
+    let _ = bpf_probe_read_user_str_bytes(filename_ptr, &mut event_data.filename);
+};
+// SAFETY: this is a core BPF method implemented in Aya
+let timestamp: u64 = unsafe { bpf_ktime_get_boot_ns() };
+
+// Read envp with explicit bound-reassurance for the verifier
+#[allow(clippy::needless_range_loop)]
+for env in 0..ENV_COUNT {
+    if envp_ptr.is_null() {
+        break;
+    }
+    let env_ptr = match unsafe { bpf_probe_read_user(envp_ptr.add(env)) } {
+        Ok(ptr) => ptr,
+        Err(_) => break,
+    };
+    if env_ptr.is_null() {
+        break;
+    }
+
+    // Reassure the verifier that env is safely within bounds
+    if env < ENV_COUNT {
+        unsafe {
+            bpf_probe_read_user_str_bytes(env_ptr, &mut event_data.envp[env]).unwrap_or(b"");
+        };
+    }
+}
+
+// Read argv with explicit bound-reassurance for the verifier
+#[allow(clippy::needless_range_loop)]
+for i in 0..ARG_COUNT {
+    if argv_ptr.is_null() {
+        break;
+    }
+    let arg_ptr = match unsafe { bpf_probe_read_user(argv_ptr.add(i)) } {
+        Ok(ptr) => ptr,
+        Err(_) => break,
+    };
+    if arg_ptr.is_null() {
+        break;
+    }
+
+    // Reassure the verifier that i is safely within bounds
+    if i < ARG_COUNT {
+        unsafe {
+            bpf_probe_read_user_str_bytes(arg_ptr, &mut event_data.argv[i]).unwrap_or(b"");
+        };
+    }
+}
+
+event_data.timestamp = timestamp;
+event_data.uid = initial_uid;
+event_data.gid = (bpf_get_current_uid_gid() >> 32) as u32;
+event_data.pid = bpf_get_current_pid_tgid() as u32;
+    event_data.command = command;
+
+    entry.submit(0);
     Ok(0)
 }
 

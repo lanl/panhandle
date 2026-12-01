@@ -321,13 +321,6 @@ fn test_comms_map_mode_insertion() {
 }
 
 #[test]
-fn test_blocked_paths_placeholder() {
-    // Test placeholder insertion when block_paths is empty
-    let placeholder = [0u8; 256];
-    assert_eq!(placeholder, [0u8; 256]);
-}
-
-#[test]
 fn test_syscall_to_lsm_hook_mapping() {
     // Test the mapping from syscalls to LSM hooks
     let test_cases = vec![
@@ -387,15 +380,6 @@ fn test_blocked_paths_map_insertion() {
         // In real code: path_map.insert(&path, &1u8, 0)
         assert_eq!(path.len(), 256);
     }
-}
-
-#[test]
-fn test_blocked_paths_empty_placeholder() {
-    let _path_map: HashMap<[u8; 256], u8> = HashMap::new();
-
-    let placeholder = [0u8; 256];
-    // In real code: path_map.insert(&placeholder, &0u8, 0)
-    assert_eq!(placeholder, [0u8; 256]);
 }
 
 #[test]

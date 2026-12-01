@@ -1,9 +1,10 @@
 #![allow(unexpected_cfgs)]
 use aya_ebpf::{
+    bindings::bpf_pidns_info,
     cty::c_long,
     helpers::{
         bpf_d_path, bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_get_current_task,
-        bpf_probe_read_kernel, bpf_probe_read_kernel_str_bytes,
+        bpf_get_ns_current_pid_tgid, bpf_probe_read_kernel, bpf_probe_read_kernel_str_bytes,
     },
     macros::{lsm, lsm_cgroup, map},
     maps::{HashMap, PerCpuArray},
@@ -40,37 +41,58 @@ static PATH_DENTRY_OFFSET: u32 = 0;
 static DENTRY_D_NAME_OFFSET: u32 = 0;
 #[unsafe(no_mangle)]
 static QSTR_NAME_OFFSET: u32 = 0;
-/// `struct file`'s `f_mode`, to tell the kernel's own open of a program being exec'd
-/// (FMODE_EXEC) apart from an ordinary open.
+/// `struct file`'s `f_flags`, to tell the kernel's own open of a program being exec'd
+/// apart from an ordinary open: do_open_execat sets `__FMODE_EXEC` there (not in
+/// `f_mode`), and open(2) can't, since its flags are masked to the O_* bits.
 #[unsafe(no_mangle)]
-static FILE_F_MODE_OFFSET: u32 = 0;
-/// `struct task_struct`'s `flags`, `group_leader` and `comm`.
+static FILE_F_FLAGS_OFFSET: u32 = 0;
+/// `struct task_struct`'s `flags`, `group_leader`, `comm` and `mm`, and `struct
+/// mm_struct`'s `exe_file`.
 #[unsafe(no_mangle)]
 static TASK_FLAGS_OFFSET: u32 = 0;
 #[unsafe(no_mangle)]
 static TASK_GROUP_LEADER_OFFSET: u32 = 0;
 #[unsafe(no_mangle)]
 static TASK_COMM_OFFSET: u32 = 0;
+#[unsafe(no_mangle)]
+static TASK_MM_OFFSET: u32 = 0;
+#[unsafe(no_mangle)]
+static MM_EXE_FILE_OFFSET: u32 = 0;
 
-/// panhandle's own process id, never blocked: an allow list that doesn't name panhandle
-/// would otherwise stop it from opening its own log files.
+/// panhandle's own process id in its own PID namespace (the device and inode of
+/// /proc/self/ns/pid), never blocked: an allow list that doesn't name panhandle would
+/// otherwise stop it from opening its own log files. Compared in that namespace, so it
+/// also holds when panhandle runs in a container.
 #[unsafe(no_mangle)]
 static PANHANDLE_TGID: u32 = 0;
+#[unsafe(no_mangle)]
+static PANHANDLE_PIDNS_DEV: u64 = 0;
+#[unsafe(no_mangle)]
+static PANHANDLE_PIDNS_INO: u64 = 0;
 
 /// NO_LIST, DENY_LIST or ALLOW_LIST, fixed at load time rather than looked up in COMMS
 /// on every event.
 #[unsafe(no_mangle)]
 static LIST_MODE: u8 = NO_LIST;
 
+/// 1 if --block-paths narrows open blocking to the paths in BLOCKED_PATHS, 0 if a
+/// blocked process is denied every open.
+#[unsafe(no_mangle)]
+static HAS_BLOCK_PATHS: u8 = 0;
+
 // include/linux/sched.h and include/linux/fs.h; both have been stable for many years
 const PF_KTHREAD: u32 = 0x0020_0000;
 const FMODE_EXEC: u32 = 0x20;
 
 const EXEC_PATH_SIZE: usize = 512;
+// a path is read EXEC_PATH_SIZE - 1 bytes at a time; enough chunks for PATH_MAX (4096)
+const EXEC_PATH_CHUNKS: usize = 9;
 const COMM_SIZE: usize = 16;
 
 // -EPERM: what we return to actually block the operation
 const EPERM: i32 = -1;
+// what bpf_d_path returns for a path that doesn't fit the buffer
+const ENAMETOOLONG: c_long = 36;
 
 /// -EPERM, kept in .rodata and read at runtime by `mac_verdict` (never overridden).
 #[unsafe(no_mangle)]
@@ -107,6 +129,7 @@ pub struct ExecPathBuf {
     pub buf: [u8; EXEC_PATH_SIZE],
     pub start: u32,
     pub len: u32,
+    pub base: u32,
 }
 
 // Scratch buffer for reading the path of the program being exec'd
@@ -146,31 +169,36 @@ pub fn block_open_cgroup(ctx: LsmContext) -> i32 {
     if should_block_open(ctx) { 0 } else { 1 }
 }
 
-// Blocking a comm here can be narrowed to specific paths via BLOCKED_PATHS: if that
-// list has real entries, a blocked comm is only denied for opens matching one of
-// those paths (see the is_path_map_empty/path_is_blocked check below) - e.g. "block
-// vim from opening /etc/shadow" rather than "block vim from opening anything". With
-// no path list configured (just the placeholder), a blocked comm is denied for every
-// open. This is deliberately different from block_execve below, which has no such
-// narrowing: a blocked comm can never execute at all, full stop - blocking specific
-// paths doesn't apply to "should this binary be allowed to run".
+// Blocking a comm here can be narrowed to specific paths via BLOCKED_PATHS: with
+// --block-paths (HAS_BLOCK_PATHS), a blocked process is only denied opens of those
+// paths - e.g. "block vim from opening /etc/shadow" rather than "block vim from opening
+// anything". Without it, a blocked process is denied every open. This is deliberately
+// different from block_execve below, which has no such narrowing: a blocked comm can
+// never execute at all - blocking specific paths doesn't apply to "should this binary be
+// allowed to run".
+//
+// Checked cheapest-first, since this runs for every open on the machine: the list mode
+// is a load-time constant (with no list the verifier drops the rest of the program), and
+// in deny mode almost no process is listed.
 fn should_block_open(ctx: LsmContext) -> bool {
-    if task_is_exempt() {
+    let mode = list_mode();
+    if mode == NO_LIST {
+        return false;
+    }
+    if !open_process_is_blocked(mode) || task_is_exempt() {
         return false;
     }
     let f: *const u8 = ctx.arg(0);
     // the kernel's own open of a program being exec'd (and a script's interpreter); that
     // is execve's decision, so blocking open doesn't also stop a process starting anything
-    let f_mode_offset = unsafe { core::ptr::read_volatile(&FILE_F_MODE_OFFSET) } as usize;
-    if let Ok(mode) = unsafe { bpf_probe_read_kernel(f.add(f_mode_offset) as *const u32) }
-        && mode & FMODE_EXEC != 0
+    let f_flags_offset = unsafe { core::ptr::read_volatile(&FILE_F_FLAGS_OFFSET) } as usize;
+    if let Ok(flags) = unsafe { bpf_probe_read_kernel(f.add(f_flags_offset) as *const u32) }
+        && flags & FMODE_EXEC != 0
     {
         return false;
     }
-
-    // Check if this comm should be blocked based on allow/deny lists
-    if !comm_is_blocked() {
-        return false;
+    if unsafe { core::ptr::read_volatile(&HAS_BLOCK_PATHS) } == 0 {
+        return true;
     }
 
     let Some(ptr) = PATH_SCRATCH.get_ptr_mut(0) else {
@@ -180,7 +208,6 @@ fn should_block_open(ctx: LsmContext) -> bool {
     // Copying a variable-length path into a separate stack key is rejected by the
     // verifier as an unbounded variable-offset stack write, so the scratch buffer itself
     // is made into the zero-padded key format userspace uses for BLOCKED_PATHS.
-    scratch.buf = [0u8; PATH_SIZE];
 
     // read_volatile so the compiler can't fold in the placeholder 0 at build time
     let f_path_offset = unsafe { core::ptr::read_volatile(&FILE_F_PATH_OFFSET) } as usize;
@@ -197,7 +224,8 @@ fn should_block_open(ctx: LsmContext) -> bool {
     if ret > 0 {
         // bpf_d_path builds the path at the *end* of the buffer and then memmoves it to
         // the front, so the bytes after the NUL still hold a stale copy of the path's
-        // tail. Clear them, or the 256-byte key never matches the zero-padded entries.
+        // tail (and earlier opens' paths). Clear them, or the 256-byte key never matches
+        // the zero-padded entries.
         let len = ret as usize;
         // an indexed loop with a constant bound, which the verifier can follow; an
         // iterator skipping `len` elements gives it a variable starting offset
@@ -207,14 +235,28 @@ fn should_block_open(ctx: LsmContext) -> bool {
                 scratch.buf[i] = 0;
             }
         }
-        // If path map has real entries (not just placeholder) and this path isn't blocked, allow it
-        if !is_path_map_empty() && !path_is_blocked(&scratch.buf) {
-            return false; // comm is blocked but the path isn't, allow it
-        }
+        return path_is_blocked(&scratch.buf);
     }
 
-    // if we couldn't get the path, or path checking indicates block, deny by default
-    true
+    // longer than PATH_SIZE, so not any --block-paths entry (each is at most 255 bytes);
+    // any other failure to get the path denies
+    ret != -ENAMETOOLONG
+}
+
+// Whether open blocking applies to the current process. Deny mode matches its comm or
+// the name of the binary it's running (mm->exe_file), so a symlink with another name
+// (`ln -s /usr/bin/vim v`) doesn't get around `--comm-deny vim`.
+fn open_process_is_blocked(mode: u8) -> bool {
+    if comm_is_blocked() {
+        return true;
+    }
+    if mode != DENY_LIST {
+        return false;
+    }
+    match current_exe_name() {
+        Some(name) => comm_list_value(&name) == DENY_LIST,
+        None => false,
+    }
 }
 
 // Hook for strictly blocking execve: unlike should_block_open above, a blocked comm is
@@ -241,10 +283,25 @@ pub fn block_execve_cgroup(ctx: LsmContext) -> i32 {
 }
 
 fn should_block_execve(ctx: LsmContext) -> bool {
-    if task_is_exempt() {
+    let mode = list_mode();
+    if mode == NO_LIST || task_is_exempt() {
         return false;
     }
     let bprm: *const u8 = ctx.arg(0);
+    if mode == DENY_LIST {
+        // the caller and the real file's own name first: they need no path parsing, so a
+        // listed program is denied even when its path can't be read. Exec'ing through a
+        // descriptor (/dev/fd/3, fexecve, a memfd) or a symlink with another name
+        // doesn't change which binary runs.
+        if comm_is_blocked() {
+            return true;
+        }
+        if let Some(name) = exec_file_name(bprm)
+            && comm_list_value(&name) == DENY_LIST
+        {
+            return true;
+        }
+    }
     let filename_offset = unsafe { core::ptr::read_volatile(&BPRM_FILENAME_OFFSET) } as usize;
     let interp_offset = unsafe { core::ptr::read_volatile(&BPRM_INTERP_OFFSET) } as usize;
     let Some(filename) = read_kernel_ptr(bprm, filename_offset) else {
@@ -253,9 +310,9 @@ fn should_block_execve(ctx: LsmContext) -> bool {
     let Some(interp) = read_kernel_ptr(bprm, interp_offset) else {
         return true;
     };
-    // a name that couldn't be read, or a path too long to find its basename, fails
-    // closed in both modes rather than letting an unchecked program run
-    let Some(new_comm) = exec_comm(filename) else {
+    // a name that couldn't be read fails closed in both modes rather than letting an
+    // unchecked program run
+    let Some(mut new_comm) = exec_comm(filename) else {
         return true;
     };
     // interp is the program itself unless this is a script's interpreter
@@ -268,25 +325,25 @@ fn should_block_execve(ctx: LsmContext) -> bool {
         }
     };
 
-    if list_mode() == ALLOW_LIST {
+    if mode == ALLOW_LIST {
+        // a program run through a descriptor is named "N" by /dev/fd/N; judge it by the
+        // file it actually is
+        if interp == filename && is_dev_fd_path(filename) {
+            match exec_file_name(bprm) {
+                Some(name) => new_comm = name,
+                None => return true,
+            }
+        }
         // a script is only allowed if its interpreter is too, so allowing job.py
         // doesn't let it run under an interpreter that isn't itself allowed
-        return comm_list_value(&new_comm) != ALLOW_LIST
-            || comm_list_value(&interp_comm) != ALLOW_LIST;
+        if comm_list_value(&new_comm) != ALLOW_LIST {
+            return true;
+        }
+        return interp != filename && comm_list_value(&interp_comm) != ALLOW_LIST;
     }
 
-    if comm_is_blocked()
-        || comm_list_value(&new_comm) == DENY_LIST
-        || comm_list_value(&interp_comm) == DENY_LIST
-    {
-        return true;
-    }
-    // the real file's own name too: exec'ing through a descriptor (/dev/fd/3, fexecve,
-    // a memfd) or a symlink with another name doesn't change which binary runs
-    match exec_file_name(bprm) {
-        Some(name) => comm_list_value(&name) == DENY_LIST,
-        None => true,
-    }
+    comm_list_value(&new_comm) == DENY_LIST
+        || (interp != filename && comm_list_value(&interp_comm) == DENY_LIST)
 }
 
 #[inline(always)]
@@ -294,10 +351,33 @@ fn read_kernel_ptr(base: *const u8, offset: usize) -> Option<*const u8> {
     unsafe { bpf_probe_read_kernel(base.add(offset) as *const *const u8) }.ok()
 }
 
+fn is_dev_fd_path(name_ptr: *const u8) -> bool {
+    matches!(
+        unsafe { bpf_probe_read_kernel(name_ptr as *const [u8; 8]) },
+        Ok(prefix) if &prefix == b"/dev/fd/"
+    )
+}
+
 // Kernel threads (never started by a user) and panhandle itself are never blocked.
 fn task_is_exempt() -> bool {
-    let tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
-    if tgid == unsafe { core::ptr::read_volatile(&PANHANDLE_TGID) } {
+    let tgid = unsafe { core::ptr::read_volatile(&PANHANDLE_TGID) };
+    let ns_dev = unsafe { core::ptr::read_volatile(&PANHANDLE_PIDNS_DEV) };
+    let ns_ino = unsafe { core::ptr::read_volatile(&PANHANDLE_PIDNS_INO) };
+    let current_tgid = if ns_ino == 0 {
+        // panhandle's namespace couldn't be identified: the global pid, correct outside
+        // containers
+        (bpf_get_current_pid_tgid() >> 32) as u32
+    } else {
+        let mut ns_ids = bpf_pidns_info { pid: 0, tgid: 0 };
+        let size = core::mem::size_of::<bpf_pidns_info>() as u32;
+        // fails unless the current task is in panhandle's PID namespace, so isn't it
+        if unsafe { bpf_get_ns_current_pid_tgid(ns_dev, ns_ino, &mut ns_ids, size) } == 0 {
+            ns_ids.tgid
+        } else {
+            0
+        }
+    };
+    if current_tgid == tgid {
         return true;
     }
     let task = unsafe { bpf_get_current_task() } as *const u8;
@@ -319,10 +399,31 @@ fn current_comm() -> Option<[u8; COMM_SIZE]> {
     unsafe { bpf_probe_read_kernel(leader.add(comm_offset) as *const [u8; COMM_SIZE]) }.ok()
 }
 
+// The file name of the binary the current process is running (current->mm->exe_file).
+fn current_exe_name() -> Option<[u8; COMM_SIZE]> {
+    let task = unsafe { bpf_get_current_task() } as *const u8;
+    let mm = read_kernel_ptr(task, unsafe { core::ptr::read_volatile(&TASK_MM_OFFSET) }
+        as usize)?;
+    if mm.is_null() {
+        return None;
+    }
+    let file = read_kernel_ptr(mm, unsafe { core::ptr::read_volatile(&MM_EXE_FILE_OFFSET) }
+        as usize)?;
+    file_name(file)
+}
+
 // The last path component of bprm->file, in the same truncated comm key format.
 fn exec_file_name(bprm: *const u8) -> Option<[u8; COMM_SIZE]> {
     let file = read_kernel_ptr(bprm, unsafe { core::ptr::read_volatile(&BPRM_FILE_OFFSET) }
         as usize)?;
+    file_name(file)
+}
+
+// The last path component of a `struct file *`, in the truncated comm key format.
+fn file_name(file: *const u8) -> Option<[u8; COMM_SIZE]> {
+    if file.is_null() {
+        return None;
+    }
     let f_path_offset = unsafe { core::ptr::read_volatile(&FILE_F_PATH_OFFSET) } as usize;
     let dentry_offset = unsafe { core::ptr::read_volatile(&PATH_DENTRY_OFFSET) } as usize;
     let d_name_offset = unsafe { core::ptr::read_volatile(&DENTRY_D_NAME_OFFSET) } as usize;
@@ -337,46 +438,50 @@ fn exec_file_name(bprm: *const u8) -> Option<[u8; COMM_SIZE]> {
 
 // The comm a task gets from exec'ing the path `name_ptr` (one of struct linux_binprm's
 // `const char *` fields): the kernel sets it to the path's basename, truncated to 15
-// bytes and NUL-padded - the same key format userspace uses for COMMS. None if it
-// couldn't be read, or filled the buffer (its basename may be past the end).
+// bytes and NUL-padded - the same key format userspace uses for COMMS. The path is read
+// EXEC_PATH_SIZE - 1 bytes at a time to find its last '/', up to PATH_MAX; None if it
+// couldn't be read.
 fn exec_comm(name_ptr: *const u8) -> Option<[u8; COMM_SIZE]> {
     let scratch = unsafe { &mut *EXEC_PATH_SCRATCH.get_ptr_mut(0)? };
-    let read_len = unsafe { bpf_probe_read_kernel_str_bytes(name_ptr, &mut scratch.buf) }
-        .ok()?
-        .len();
-    // `start` and `len` live in the map value rather than in registers, so the verifier
-    // sees them as unknown scalars. Otherwise it tracks every possible '/' position, and
-    // every point where the loop can stop, as a separate state - and checks the rest of
-    // the program once for each, far past its 1M-instruction limit.
+    // `base`, `start` and `len` live in the map value rather than in registers, so the
+    // verifier sees them as unknown scalars. Otherwise it tracks every possible '/'
+    // position, and every point where the loop can stop, as a separate state - and
+    // checks the rest of the program once for each, far past its 1M-instruction limit.
     unsafe {
-        core::ptr::write_volatile(&mut scratch.len, read_len as u32);
+        core::ptr::write_volatile(&mut scratch.base, 0);
         core::ptr::write_volatile(&mut scratch.start, 0);
     }
-    for i in 0..EXEC_PATH_SIZE {
-        if i >= unsafe { core::ptr::read_volatile(&scratch.len) } as usize {
+    let mut complete = false;
+    for _ in 0..EXEC_PATH_CHUNKS {
+        let base = unsafe { core::ptr::read_volatile(&scratch.base) } as usize;
+        let read_len =
+            unsafe { bpf_probe_read_kernel_str_bytes(name_ptr.add(base), &mut scratch.buf) }
+                .ok()?
+                .len();
+        unsafe { core::ptr::write_volatile(&mut scratch.len, read_len as u32) };
+        for i in 0..EXEC_PATH_SIZE {
+            if i >= unsafe { core::ptr::read_volatile(&scratch.len) } as usize {
+                break;
+            }
+            if scratch.buf[i] == b'/' {
+                let at = unsafe { core::ptr::read_volatile(&scratch.base) } as usize + i + 1;
+                unsafe { core::ptr::write_volatile(&mut scratch.start, at as u32) };
+            }
+        }
+        // fewer bytes than the buffer holds: the NUL was in this chunk
+        if (unsafe { core::ptr::read_volatile(&scratch.len) } as usize) < EXEC_PATH_SIZE - 1 {
+            complete = true;
             break;
         }
-        if scratch.buf[i] == b'/' {
-            unsafe { core::ptr::write_volatile(&mut scratch.start, (i + 1) as u32) };
-        }
+        unsafe { core::ptr::write_volatile(&mut scratch.base, (base + EXEC_PATH_SIZE - 1) as u32) };
     }
-    let len = unsafe { core::ptr::read_volatile(&scratch.len) } as usize;
-    // a path that filled the buffer may have been cut short, so its basename may not be
-    // what was read
-    if len >= EXEC_PATH_SIZE - 1 {
+    if !complete {
         return None;
     }
     let start = unsafe { core::ptr::read_volatile(&scratch.start) } as usize;
-
+    // a 16-byte destination truncates to 15 bytes plus the NUL, like the kernel's comm
     let mut comm = [0u8; COMM_SIZE];
-    for (i, byte) in comm.iter_mut().take(COMM_SIZE - 1).enumerate() {
-        let idx = start + i;
-        if idx >= len {
-            break;
-        }
-        // the mask keeps the index provably in bounds for the verifier
-        *byte = scratch.buf[idx & (EXEC_PATH_SIZE - 1)];
-    }
+    unsafe { bpf_probe_read_kernel_str_bytes(name_ptr.add(start), &mut comm) }.ok()?;
     Some(comm)
 }
 
@@ -421,14 +526,4 @@ fn list_mode() -> u8 {
 // for BLOCKED_PATHS keys. Linux paths are arbitrary bytes, so this compares raw bytes.
 fn path_is_blocked(path: &[u8; PATH_SIZE]) -> bool {
     unsafe { BLOCKED_PATHS.get(path).is_some() }
-}
-
-// Returns true if the path map only contains the placeholder (meaning it's effectively empty)
-// The placeholder is an all-zeros key with value 0
-fn is_path_map_empty() -> bool {
-    let placeholder: [u8; 256] = [0u8; 256];
-    match unsafe { BLOCKED_PATHS.get(&placeholder) } {
-        Some(val) => *val == 0, // If placeholder exists with value 0, map is "empty"
-        None => false,          // Placeholder doesn't exist, so map has real entries
-    }
 }

@@ -87,7 +87,7 @@ Polling interval in seconds that specifies the frequency of information returned
 .TP
 \fB--syscalls\fI <SYSCALLS>\fR
 Specify a comma separated list of syscalls to be blocked. Provide comm_allow or comm_deny to control which processes are blocked when executing these syscalls.
-Supported values: open, openat, creat, execve (open, openat and creat share one hook, so any of them blocks all opens). Requires kernel BTF; open blocking needs 5.10+ (bpf_d_path).
+Supported values: open, openat, creat, execve, execveat (open, openat and creat share one hook, so any of them blocks all opens; execve and execveat likewise share one, so either blocks both). Requires kernel BTF; open blocking needs 5.10+ (bpf_d_path).
 Requires "bpf" in the kernel's active LSM list (/sys/kernel/security/lsm); without it the kernel
 would never invoke the blocking programs, so panhandle refuses to start (and says so separately
 if that list can't be read). panhandle itself and kernel threads are never blocked; root processes are not exempt.

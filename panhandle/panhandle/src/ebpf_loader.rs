@@ -1,4 +1,4 @@
-use crate::btf_offsets::{KERNEL_BTF_PATH, func_param_count, struct_member_offset};
+use crate::btf_offsets::{KERNEL_BTF_PATH, ParsedBtf};
 use crate::config::PanhandleConfig;
 use crate::error::{PanhandleError, Result};
 use aya::{
@@ -22,18 +22,60 @@ pub struct BtfNeeds {
     pub programs: bool,
     /// --bound reads tcp_recvmsg's/udp_recvmsg's return value at their parameter count
     pub recvmsg_nargs: bool,
-    /// open/openat/creat blocking needs struct file's f_path offset
+    /// open/openat/creat blocking (the file_open LSM program) will be attached
     pub file_f_path_offset: bool,
-    /// execve blocking needs struct linux_binprm's filename/interp/file offsets and the
-    /// path -> dentry -> name chain to a file's name
+    /// execve blocking (the bprm_check_security LSM program) will be attached
     pub bprm_offsets: bool,
 }
 
 impl BtfNeeds {
-    /// Any LSM blocking program will be loaded; these all read task_struct fields
+    /// Any LSM blocking program will be loaded
     fn blocking(&self) -> bool {
         self.file_f_path_offset || self.bprm_offsets
     }
+}
+
+/// Every (struct, member) whose offset the blocking programs read, with the load-time
+/// global it's injected as. Both LSM programs share these helpers (the file name chain,
+/// the task's comm and exe_file), so all are looked up for either.
+pub const BLOCKING_OFFSETS: [(&str, &str); 13] = [
+    ("file", "f_path"),
+    ("file", "f_flags"),
+    ("linux_binprm", "filename"),
+    ("linux_binprm", "interp"),
+    ("linux_binprm", "file"),
+    ("path", "dentry"),
+    ("dentry", "d_name"),
+    ("qstr", "name"),
+    ("task_struct", "flags"),
+    ("task_struct", "group_leader"),
+    ("task_struct", "comm"),
+    ("task_struct", "mm"),
+    ("mm_struct", "exe_file"),
+];
+const BLOCKING_OFFSET_GLOBALS: [&str; 13] = [
+    "FILE_F_PATH_OFFSET",
+    "FILE_F_FLAGS_OFFSET",
+    "BPRM_FILENAME_OFFSET",
+    "BPRM_INTERP_OFFSET",
+    "BPRM_FILE_OFFSET",
+    "PATH_DENTRY_OFFSET",
+    "DENTRY_D_NAME_OFFSET",
+    "QSTR_NAME_OFFSET",
+    "TASK_FLAGS_OFFSET",
+    "TASK_GROUP_LEADER_OFFSET",
+    "TASK_COMM_OFFSET",
+    "TASK_MM_OFFSET",
+    "MM_EXE_FILE_OFFSET",
+];
+
+/// Load-time settings for the blocking programs, frozen into their .rodata.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BlockingGlobals {
+    /// NO_LIST, DENY_LIST or ALLOW_LIST
+    pub list_mode: u8,
+    /// --block-paths was given, narrowing open blocking to those paths
+    pub has_block_paths: bool,
 }
 
 /// Loaded eBPF programs and maps
@@ -68,134 +110,101 @@ pub fn recvmsg_exit_variant(func: &str, nargs: std::result::Result<u32, String>)
     }
 }
 
+/// panhandle's own PID namespace as the (device, inode) of /proc/self/ns/pid, or (0, 0)
+/// if it can't be read, which makes the eBPF side compare global pids instead.
+fn own_pid_namespace() -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::metadata("/proc/self/ns/pid") {
+        Ok(meta) => (meta.dev(), meta.ino()),
+        Err(_) => (0, 0),
+    }
+}
+
 /// Load the eBPF program and populate the UID-filtering maps of the execve,
 /// readline, and zlentry programs from `uid_config`. These are runtime-configurable
 /// maps rather than load-time GlobalData so they can still be adjusted after load.
 ///
-/// Kernel BTF is only read if `btf_needs` asks for it, and then only once: the same
-/// bytes give the parsed `Btf` returned for attaching BTF-based programs and, for
-/// open/openat/creat blocking, `struct file`'s `f_path` offset - injected as the
-/// `FILE_F_PATH_OFFSET` load-time global (left at 0 otherwise; the open-blocking
-/// programs are then never loaded, so it's never used). The other blocking offsets are
-/// injected the same way, along with `list_mode` (NO_LIST/DENY_LIST/ALLOW_LIST) and
-/// panhandle's own process id, which blocking always exempts.
+/// Kernel BTF is only read if `btf_needs` asks for it, and then read and parsed once:
+/// the same bytes give the parsed `Btf` returned for attaching BTF-based programs, the
+/// recvmsg parameter counts for --bound, and, for blocking, the struct member offsets in
+/// BLOCKING_OFFSETS - injected as load-time globals (left at 0 otherwise; the blocking
+/// programs are then never loaded, so they're never used). `blocking` and panhandle's
+/// own process id (always exempt from blocking) are injected the same way.
 pub fn load_ebpf(
     debug: bool,
     uid_config: &PanhandleConfig,
     btf_needs: BtfNeeds,
-    list_mode: u8,
+    blocking: BlockingGlobals,
 ) -> Result<LoadedEbpf> {
     let ebpf_bytes = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/panhandle"));
 
-    let btf_bytes = if btf_needs.programs || btf_needs.file_f_path_offset || btf_needs.bprm_offsets
-    {
-        std::fs::read(KERNEL_BTF_PATH).ok()
+    let btf_bytes = if btf_needs.programs || btf_needs.blocking() || btf_needs.recvmsg_nargs {
+        Some(
+            std::fs::read(KERNEL_BTF_PATH)
+                .map_err(|e| format!("could not read kernel BTF at {KERNEL_BTF_PATH}: {e}")),
+        )
     } else {
         None
     };
-    let kernel_offset = |needed: bool, strukt: &str, member: &str, feature: &str| {
-        if !needed {
-            return Ok(0);
-        }
-        btf_bytes
-            .as_deref()
-            .ok_or_else(|| format!("could not read kernel BTF at {KERNEL_BTF_PATH}"))
-            .and_then(|bytes| struct_member_offset(bytes, strukt, member))
-            .map_err(|e| {
-                log::error!("{feature} needs kernel BTF to locate struct {strukt}'s {member}: {e}");
-                PanhandleError::BtfUnavailable(e)
-            })
-    };
-    let open_blocking = "--syscalls open/openat/creat";
-    let file_f_path_offset = kernel_offset(
-        btf_needs.file_f_path_offset,
-        "file",
-        "f_path",
-        open_blocking,
-    )?;
-    let bprm_filename_offset = kernel_offset(
-        btf_needs.bprm_offsets,
-        "linux_binprm",
-        "filename",
-        "--syscalls execve",
-    )?;
-    let bprm_interp_offset = kernel_offset(
-        btf_needs.bprm_offsets,
-        "linux_binprm",
-        "interp",
-        "--syscalls execve",
-    )?;
-    let bprm_file_offset = kernel_offset(
-        btf_needs.bprm_offsets,
-        "linux_binprm",
-        "file",
-        "--syscalls execve",
-    )?;
-    // execve blocking reads the exec'd file's name through its f_path too
-    let file_f_path_offset = if btf_needs.bprm_offsets && !btf_needs.file_f_path_offset {
-        kernel_offset(true, "file", "f_path", "--syscalls execve")?
-    } else {
-        file_f_path_offset
-    };
-    let mut name_offsets = [0u32; 3];
-    for (slot, (strukt, member)) in
-        name_offsets
-            .iter_mut()
-            .zip([("path", "dentry"), ("dentry", "d_name"), ("qstr", "name")])
-    {
-        *slot = kernel_offset(btf_needs.bprm_offsets, strukt, member, "--syscalls execve")?;
-    }
-    let file_f_mode_offset = kernel_offset(
-        btf_needs.file_f_path_offset,
-        "file",
-        "f_mode",
-        open_blocking,
-    )?;
-    let blocking = "--syscalls";
-    let mut task_offsets = [0u32; 3];
-    for (slot, member) in task_offsets
-        .iter_mut()
-        .zip(["flags", "group_leader", "comm"])
-    {
-        *slot = kernel_offset(btf_needs.blocking(), "task_struct", member, blocking)?;
-    }
-    let recvmsg_exits = if btf_needs.recvmsg_nargs {
-        let exit = |func: &str| {
-            let n = btf_bytes
-                .as_deref()
-                .ok_or_else(|| format!("could not read kernel BTF at {KERNEL_BTF_PATH}"))
-                .and_then(|bytes| func_param_count(bytes, func));
-            recvmsg_exit_variant(func, n)
+    // ParsedBtf borrows the bytes, so the lookups happen in this scope
+    let (blocking_offsets, recvmsg_exits) = {
+        let parsed_btf = match &btf_bytes {
+            Some(Ok(bytes)) => ParsedBtf::parse(bytes),
+            Some(Err(e)) => Err(e.clone()),
+            None => Err("kernel BTF not read".to_string()),
         };
-        Some((exit("tcp_recvmsg"), exit("udp_recvmsg")))
-    } else {
-        None
+        let mut offsets = [0u32; BLOCKING_OFFSETS.len()];
+        if btf_needs.blocking() {
+            for (slot, (strukt, member)) in offsets.iter_mut().zip(BLOCKING_OFFSETS) {
+                *slot = parsed_btf
+                    .as_ref()
+                    .map_err(Clone::clone)
+                    .and_then(|btf| btf.member_offset(strukt, member))
+                    .map_err(|e| {
+                        log::error!(
+                            "--syscalls needs kernel BTF to locate struct {strukt}'s {member}: {e}"
+                        );
+                        PanhandleError::BtfUnavailable(e)
+                    })?;
+            }
+        }
+        let recvmsg_exits = if btf_needs.recvmsg_nargs {
+            let exit = |func: &str| {
+                let n = match &parsed_btf {
+                    Ok(btf) => btf.param_count(func),
+                    Err(e) => Err(e.clone()),
+                };
+                recvmsg_exit_variant(func, n)
+            };
+            Some((exit("tcp_recvmsg"), exit("udp_recvmsg")))
+        } else {
+            None
+        };
+        (offsets, recvmsg_exits)
     };
-    let btf = if btf_needs.programs {
-        btf_bytes
-            .as_deref()
-            .and_then(|bytes| Btf::parse(bytes, Endianness::default()).ok())
-    } else {
-        None
+    let btf = match (&btf_bytes, btf_needs.programs) {
+        (Some(Ok(bytes)), true) => Btf::parse(bytes, Endianness::default()).ok(),
+        _ => None,
     };
     drop(btf_bytes);
 
     let panhandle_tgid = std::process::id();
+    let (pidns_dev, pidns_ino) = own_pid_namespace();
+    let list_mode = blocking.list_mode;
+    let has_block_paths = blocking.has_block_paths as u8;
+    // aya-log's level filter: without --debug nothing reads the log ring, so don't fill it
+    let log_level: u8 = if debug { 0xff } else { 0 };
     let mut ebpf = {
         let mut loader = EbpfLoader::new();
-        loader.override_global("FILE_F_PATH_OFFSET", &file_f_path_offset, true);
-        loader.override_global("BPRM_FILENAME_OFFSET", &bprm_filename_offset, true);
-        loader.override_global("BPRM_INTERP_OFFSET", &bprm_interp_offset, true);
-        loader.override_global("BPRM_FILE_OFFSET", &bprm_file_offset, true);
-        loader.override_global("PATH_DENTRY_OFFSET", &name_offsets[0], true);
-        loader.override_global("DENTRY_D_NAME_OFFSET", &name_offsets[1], true);
-        loader.override_global("QSTR_NAME_OFFSET", &name_offsets[2], true);
-        loader.override_global("FILE_F_MODE_OFFSET", &file_f_mode_offset, true);
-        loader.override_global("TASK_FLAGS_OFFSET", &task_offsets[0], true);
-        loader.override_global("TASK_GROUP_LEADER_OFFSET", &task_offsets[1], true);
-        loader.override_global("TASK_COMM_OFFSET", &task_offsets[2], true);
+        for (global, offset) in BLOCKING_OFFSET_GLOBALS.iter().zip(&blocking_offsets) {
+            loader.override_global(global, offset, true);
+        }
         loader.override_global("PANHANDLE_TGID", &panhandle_tgid, true);
+        loader.override_global("PANHANDLE_PIDNS_DEV", &pidns_dev, true);
+        loader.override_global("PANHANDLE_PIDNS_INO", &pidns_ino, true);
         loader.override_global("LIST_MODE", &list_mode, true);
+        loader.override_global("HAS_BLOCK_PATHS", &has_block_paths, true);
+        loader.override_global(aya_log::LEVEL, &log_level, false);
         // aya only parses target BTF itself for objects with CO-RE relocations; hand it
         // ours so that never means a second parse
         if let Some(btf) = &btf {
@@ -494,12 +503,17 @@ pub fn attach_lsm_cgroup_hook(
         .try_into()
         .map_err(|e| attach_failed(program_name, e))?;
 
-    program
-        .load(hook_name, btf)
-        .map_err(|e| attach_failed(program_name, e))?;
-    program
-        .attach(cgroup_file)
-        .map_err(|e| attach_failed(program_name, e))?;
+    // BPF_LSM_CGROUP is Linux 6.0+ (some distributions backport it); a kernel without it
+    // fails here, so say what --cgroup needs rather than only the raw error
+    let cgroup_hint = |e| {
+        log::error!(
+            "--cgroup scopes blocking with BPF_LSM_CGROUP programs, which need Linux 6.0+ \
+             (or a kernel with them backported); drop --cgroup to block system-wide"
+        );
+        attach_failed(program_name, e)
+    };
+    program.load(hook_name, btf).map_err(cgroup_hint)?;
+    program.attach(cgroup_file).map_err(cgroup_hint)?;
 
     Ok(())
 }

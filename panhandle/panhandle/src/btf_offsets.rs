@@ -143,46 +143,66 @@ impl<'a> Btf<'a> {
     }
 }
 
+/// Raw kernel BTF parsed once, for looking up any number of offsets and signatures
+/// without re-parsing several MB each time.
+pub struct ParsedBtf<'a>(Btf<'a>);
+
+impl<'a> ParsedBtf<'a> {
+    pub fn parse(btf: &'a [u8]) -> Result<Self, String> {
+        Btf::parse(btf).map(Self)
+    }
+
+    /// Byte offset of `member_name` within `struct struct_name`.
+    pub fn member_offset(&self, struct_name: &str, member_name: &str) -> Result<u32, String> {
+        let btf = &self.0;
+        for id in 1..=btf.headers.len() as u32 {
+            let (name_off, info, _, _) = btf.header(id)?;
+            if (info >> 24) & 0x1f != KIND_STRUCT || btf.name(name_off) != struct_name.as_bytes() {
+                continue;
+            }
+            let bits = btf
+                .member_bits(id, member_name.as_bytes(), 0)?
+                .ok_or_else(|| format!("struct {struct_name} has no member {member_name}"))?;
+            if !bits.is_multiple_of(8) {
+                return Err(format!("{struct_name}.{member_name} is not byte-aligned"));
+            }
+            return Ok(bits / 8);
+        }
+        Err(format!("struct {struct_name} not found in BTF"))
+    }
+
+    /// Number of parameters of kernel function `func_name`. An fexit program finds the
+    /// function's return value in the context slot right after its arguments, so this
+    /// locates it without bpf_get_func_ret (5.17+).
+    pub fn param_count(&self, func_name: &str) -> Result<u32, String> {
+        let btf = &self.0;
+        for id in 1..=btf.headers.len() as u32 {
+            let (name_off, info, proto, _) = btf.header(id)?;
+            if (info >> 24) & 0x1f != KIND_FUNC || btf.name(name_off) != func_name.as_bytes() {
+                continue;
+            }
+            let (_, proto_info, _, _) = btf.header(proto)?;
+            if (proto_info >> 24) & 0x1f != KIND_FUNC_PROTO {
+                return Err(format!("function {func_name} has no prototype in BTF"));
+            }
+            return Ok(proto_info & 0xffff);
+        }
+        Err(format!("function {func_name} not found in BTF"))
+    }
+}
+
 /// Byte offset of `member_name` within `struct struct_name`, read from a raw BTF blob.
 pub fn struct_member_offset(
     btf: &[u8],
     struct_name: &str,
     member_name: &str,
 ) -> Result<u32, String> {
-    let btf = Btf::parse(btf)?;
-    for id in 1..=btf.headers.len() as u32 {
-        let (name_off, info, _, _) = btf.header(id)?;
-        if (info >> 24) & 0x1f != KIND_STRUCT || btf.name(name_off) != struct_name.as_bytes() {
-            continue;
-        }
-        let bits = btf
-            .member_bits(id, member_name.as_bytes(), 0)?
-            .ok_or_else(|| format!("struct {struct_name} has no member {member_name}"))?;
-        if !bits.is_multiple_of(8) {
-            return Err(format!("{struct_name}.{member_name} is not byte-aligned"));
-        }
-        return Ok(bits / 8);
-    }
-    Err(format!("struct {struct_name} not found in BTF"))
+    ParsedBtf::parse(btf)?.member_offset(struct_name, member_name)
 }
 
-/// Number of parameters of kernel function `func_name`, read from a raw BTF blob. An
-/// fexit program finds the function's return value in the context slot right after its
-/// arguments, so this locates it without bpf_get_func_ret (5.17+).
+/// Number of parameters of kernel function `func_name`, read from a raw BTF blob.
 pub fn func_param_count(btf: &[u8], func_name: &str) -> Result<u32, String> {
-    let btf = Btf::parse(btf)?;
-    for id in 1..=btf.headers.len() as u32 {
-        let (name_off, info, proto, _) = btf.header(id)?;
-        if (info >> 24) & 0x1f != KIND_FUNC || btf.name(name_off) != func_name.as_bytes() {
-            continue;
-        }
-        let (_, proto_info, _, _) = btf.header(proto)?;
-        if (proto_info >> 24) & 0x1f != KIND_FUNC_PROTO {
-            return Err(format!("function {func_name} has no prototype in BTF"));
-        }
-        return Ok(proto_info & 0xffff);
-    }
-    Err(format!("function {func_name} not found in BTF"))
+    ParsedBtf::parse(btf)?.param_count(func_name)
 }
 
 /// Byte offset of `member_name` within `struct struct_name` on the running kernel.
@@ -363,5 +383,20 @@ mod tests {
             );
         }
         assert_ne!(filename, interp);
+    }
+
+    // every struct member the blocking programs read must exist on the running kernel
+    #[test]
+    fn kernel_blocking_offsets_exist() {
+        let Ok(raw) = std::fs::read(KERNEL_BTF_PATH) else {
+            return;
+        };
+        let btf = ParsedBtf::parse(&raw).expect("kernel BTF parses");
+        for (strukt, member) in crate::ebpf_loader::BLOCKING_OFFSETS {
+            let off = btf
+                .member_offset(strukt, member)
+                .unwrap_or_else(|e| panic!("{strukt}.{member}: {e}"));
+            assert!(off < 8192, "implausible {strukt}.{member} offset {off}");
+        }
     }
 }

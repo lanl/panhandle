@@ -117,8 +117,8 @@ fn validate_args_or_exit(args: &RawArgs) {
     }
 
     // list entries can't be empty: `--executables a,,b` or `comm_deny: [""]` is almost
-    // certainly a typo, and an empty --block-paths/--comm-* entry would collide with the
-    // all-zero placeholder key in the eBPF maps
+    // certainly a typo, and an empty --block-paths/--comm-* entry would be an all-zero
+    // key in the eBPF maps, matching nothing
     let list_options: [(&str, &Option<Vec<String>>); 6] = [
         ("--executables", &args.executables),
         ("--include-uid", &args.include_uid),
@@ -436,21 +436,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // load the built ebpf program and populate the uid_options/uid_include_list maps
     // for the execve, readline, and zlentry programs
     // this looks like a failure until the ebpf build runs
-    // open/openat/creat blocking needs struct file's f_path offset for this kernel, and
-    // execve blocking linux_binprm's filename/interp offsets; only look them up (and
-    // only fail on a missing BTF) when that blocking is requested
-    let blocks = |names: &[&str]| {
-        args.syscalls
-            .as_ref()
-            .is_some_and(|syscalls| syscalls.iter().any(|s| names.contains(&s.as_str())))
-    };
-    let btf_needs = ebpf_loader::BtfNeeds {
-        programs: args.socket || args.bound || args.syscalls.is_some(),
-        recvmsg_nargs: args.bound,
-        file_f_path_offset: blocks(&["open", "openat", "creat"]),
-        bprm_offsets: blocks(&["execve"]),
-    };
-
+    // blocking reads kernel struct members at offsets found in BTF; only look them up
+    // (and only fail on a missing BTF) when blocking will actually be attached - with
+    // no comm list there's nothing to block, so the LSM programs aren't attached at all
     // already validated by validate_args_or_exit
     let list_mode = match &args.syscalls {
         Some(_) => resolve_comm_list_mode(&args.comm_deny, &args.comm_allow)
@@ -458,8 +446,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .unwrap_or(NO_LIST),
         None => NO_LIST,
     };
-    let loaded_ebpf =
-        ebpf_loader::load_ebpf(args.debug, &panhandle_uid_config, btf_needs, list_mode)?;
+    let blocks = |names: &[&str]| {
+        list_mode != NO_LIST
+            && args
+                .syscalls
+                .as_ref()
+                .is_some_and(|syscalls| syscalls.iter().any(|s| names.contains(&s.as_str())))
+    };
+    let btf_needs = ebpf_loader::BtfNeeds {
+        programs: args.socket || args.bound || list_mode != NO_LIST,
+        recvmsg_nargs: args.bound,
+        file_f_path_offset: blocks(&["open", "openat", "creat"]),
+        bprm_offsets: blocks(&["execve", "execveat"]),
+    };
+    let blocking_globals = ebpf_loader::BlockingGlobals {
+        list_mode,
+        has_block_paths: args.block_paths.as_ref().is_some_and(|p| !p.is_empty()),
+    };
+    let loaded_ebpf = ebpf_loader::load_ebpf(
+        args.debug,
+        &panhandle_uid_config,
+        btf_needs,
+        blocking_globals,
+    )?;
     let mut ebpf = loaded_ebpf.ebpf;
     let shared_btf = loaded_ebpf.btf;
     let recvmsg_exits = loaded_ebpf.recvmsg_exits;
@@ -907,26 +916,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             warn!(
                 "Syscall blocking enabled but no deny/allow comm list specified. No processes will be blocked."
             );
+        } else {
+            let blocking_config = BlockingConfig {
+                syscalls: syscalls.clone(),
+                list_type,
+                comms,
+                block_paths: args.block_paths.clone().unwrap_or_default(),
+                cgroup_path: args.cgroup.clone(),
+            };
+
+            if blocking_config.block_paths.is_empty() && args.verbose {
+                println!(
+                    "Process blocking was turned on but no filepath list was provided. Defaulting to blocking all paths."
+                );
+            }
+
+            let btf = shared_btf
+                .as_ref()
+                .ok_or("BTF not available on this system - syscall blocking requires it")?;
+            blocking::setup_syscall_blocking(&mut ebpf, &blocking_config, btf)?;
         }
-
-        let blocking_config = BlockingConfig {
-            syscalls: syscalls.clone(),
-            list_type,
-            comms,
-            block_paths: args.block_paths.clone().unwrap_or_default(),
-            cgroup_path: args.cgroup.clone(),
-        };
-
-        if blocking_config.block_paths.is_empty() && args.verbose {
-            println!(
-                "Process blocking was turned on but no filepath list was provided. Defaulting to blocking all paths."
-            );
-        }
-
-        let btf = shared_btf
-            .as_ref()
-            .ok_or("BTF not available on this system - syscall blocking requires it")?;
-        blocking::setup_syscall_blocking(&mut ebpf, &blocking_config, btf)?;
     }
 
     if args.bash {

@@ -149,7 +149,7 @@ pub struct RawArgs {
     pub poll: Option<u32>,
 
     /// Specify a comma separated list of syscalls to be blocked. Provide comm_allow or comm_deny to control which processes are blocked when executing these syscalls.
-    /// Supported values: open, openat, creat, execve (open, openat and creat share one hook, so any of them blocks all opens). Requires kernel BTF; open blocking needs 5.10+ (bpf_d_path).
+    /// Supported values: open, openat, creat, execve, execveat (open, openat and creat share one hook, so any of them blocks all opens; execve and execveat likewise share one, so either blocks both). Requires kernel BTF; open blocking needs 5.10+ (bpf_d_path).
     /// Requires "bpf" in the kernel's active LSM list (/sys/kernel/security/lsm); without it
     /// panhandle refuses to start, since the kernel would never invoke the blocking programs.
     /// panhandle itself and kernel threads are never blocked. Matching is by process name, so it
@@ -719,7 +719,7 @@ pub fn validate_comm_length(s: &str) -> Result<String, String> {
 
 /// Syscalls `--syscalls` can block. Anything else is rejected at startup: silently
 /// ignoring a typo (e.g. `exec`) would leave the operator believing it's blocked.
-pub const SUPPORTED_BLOCK_SYSCALLS: [&str; 4] = ["open", "openat", "creat", "execve"];
+pub const SUPPORTED_BLOCK_SYSCALLS: [&str; 5] = ["open", "openat", "creat", "execve", "execveat"];
 
 pub fn validate_syscalls(syscalls: &[String]) -> Result<(), String> {
     match syscalls
@@ -736,8 +736,8 @@ pub fn validate_syscalls(syscalls: &[String]) -> Result<(), String> {
 }
 
 /// Error if any entry of a list-valued option is empty (e.g. `--executables a,,b` or
-/// `executables: [""]`). An empty --block-paths/--comm-* entry would also collide with the
-/// all-zero placeholder key in the eBPF maps.
+/// `executables: [""]`). An empty --block-paths/--comm-* entry would also be an all-zero
+/// key in the eBPF maps, matching nothing.
 pub fn validate_no_empty_entries(option: &str, entries: &[String]) -> Result<(), String> {
     if entries.iter().any(|entry| entry.trim().is_empty()) {
         Err(format!("{} must not contain empty entries", option))
@@ -748,22 +748,38 @@ pub fn validate_no_empty_entries(option: &str, entries: &[String]) -> Result<(),
 
 /// Refuse a system-wide allow list unless confirmed with --allow-system-wide: every
 /// program not on it, system services included, could no longer be started (execve) or
-/// open files (open/openat/creat).
+/// open files (open/openat/creat). A --cgroup naming the cgroup hierarchy's root (e.g.
+/// /sys/fs/cgroup) is system-wide too.
 pub fn validate_system_wide_allow(args: &RawArgs) -> Result<(), String> {
     let allow_list = args
         .comm_allow
         .as_ref()
         .is_some_and(|list| !list.is_empty());
-    if args.syscalls.is_some() && allow_list && args.cgroup.is_none() && !args.allow_system_wide {
+    let system_wide = args.cgroup.as_deref().is_none_or(is_cgroup_hierarchy_root);
+    if args.syscalls.is_some() && allow_list && system_wide && !args.allow_system_wide {
         Err(
-            "--comm-allow without --cgroup blocks every program not on the list across the \
-             whole machine, including system services and login shells. Scope it with \
-             --cgroup <PATH>, or pass --allow-system-wide to confirm."
+            "--comm-allow without --cgroup (or with the root cgroup) blocks every program \
+             not on the list across the whole machine, including system services and login \
+             shells. Scope it with --cgroup <PATH> below the root, or pass \
+             --allow-system-wide to confirm."
                 .to_string(),
         )
     } else {
         Ok(())
     }
+}
+
+/// Whether `path` is the root of a mounted cgroup hierarchy: a mount point, so on a
+/// different filesystem from its parent directory.
+pub fn is_cgroup_hierarchy_root(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(path) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    let (Some(parent), Ok(meta)) = (path.parent(), std::fs::metadata(&path)) else {
+        return path.parent().is_none();
+    };
+    std::fs::metadata(parent).is_ok_and(|parent_meta| parent_meta.dev() != meta.dev())
 }
 
 /// Options that only take effect together with --syscalls and were given without it.

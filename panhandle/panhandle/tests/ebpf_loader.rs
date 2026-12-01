@@ -4,9 +4,9 @@ mod common {
     pub use aya::{Btf, EbpfLoader, VerifierLogLevel};
     pub use panhandle::config::{PanhandleConfig, PanhandleConfig as ConfigPanhandleConfig};
     pub use panhandle::ebpf_loader::{
-        BtfNeeds, LoadedEbpf, attach_btf_tracepoint, attach_kprobe, attach_lsm_hook,
-        attach_raw_tracepoint, attach_tracepoint, attach_uprobe, create_ring_buffer_async_fd,
-        get_hash_map, get_hash_map_mut, load_ebpf,
+        BlockingGlobals, BtfNeeds, LoadedEbpf, attach_btf_tracepoint, attach_kprobe,
+        attach_lsm_hook, attach_raw_tracepoint, attach_tracepoint, attach_uprobe,
+        create_ring_buffer_async_fd, get_hash_map, get_hash_map_mut, load_ebpf,
     };
     pub use panhandle::error::PanhandleError;
 }
@@ -252,7 +252,11 @@ fn test_loaded_ebpf_struct() {
             return;
         }
     };
-    let loaded = common::LoadedEbpf { ebpf, btf: None };
+    let loaded = common::LoadedEbpf {
+        ebpf,
+        btf: None,
+        recvmsg_exits: None,
+    };
 
     // Verify struct can be created
     assert!(loaded.btf.is_none());
@@ -345,7 +349,7 @@ fn test_load_ebpf_integration() {
 
     // Note: In a real test environment with the eBPF bytecode available,
     // we would test:
-    // let result = common::load_ebpf(false, &common::PanhandleConfig::default(), common::BtfNeeds::default(), common::NO_LIST);
+    // let result = common::load_ebpf(false, &common::PanhandleConfig::default(), common::BtfNeeds::default(), common::BlockingGlobals::default());
     // assert!(result.is_ok());
 
     // For unit tests without the bytecode, we just verify the function exists
@@ -354,7 +358,7 @@ fn test_load_ebpf_integration() {
         bool,
         &common::PanhandleConfig,
         common::BtfNeeds,
-        u8,
+        common::BlockingGlobals,
     ) -> Result<common::LoadedEbpf, common::PanhandleError> = common::load_ebpf;
 }
 

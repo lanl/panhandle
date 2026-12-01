@@ -15,7 +15,7 @@ rustup update
 echo "=== Updating bpf-linker ==="
 # Install bpf-linker using pre-built binary (recommended method)
 # See https://github.com/aya-rs/bpf-linker#installation
-BPF_LINKER_VERSION="0.12.0"
+BPF_LINKER_VERSION="0.13.0"
 # Use musl binary for maximum compatibility
 BPF_LINKER_URL="https://github.com/aya-rs/bpf-linker/releases/download/v${BPF_LINKER_VERSION}/bpf-linker-x86_64-unknown-linux-musl.tar.zst"
 echo "Downloading bpf-linker v${BPF_LINKER_VERSION}..."

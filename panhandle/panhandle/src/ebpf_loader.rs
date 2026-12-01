@@ -22,6 +22,8 @@ pub struct BtfNeeds {
     pub programs: bool,
     /// open/openat/creat blocking needs struct file's f_path offset
     pub file_f_path_offset: bool,
+    /// execve blocking needs struct linux_binprm's filename/interp offsets
+    pub bprm_offsets: bool,
 }
 
 /// Loaded eBPF programs and maps
@@ -46,25 +48,44 @@ pub fn load_ebpf(
 ) -> Result<LoadedEbpf> {
     let ebpf_bytes = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/panhandle"));
 
-    let btf_bytes = if btf_needs.programs || btf_needs.file_f_path_offset {
+    let btf_bytes = if btf_needs.programs || btf_needs.file_f_path_offset || btf_needs.bprm_offsets
+    {
         std::fs::read(KERNEL_BTF_PATH).ok()
     } else {
         None
     };
-    let file_f_path_offset = if btf_needs.file_f_path_offset {
+    let kernel_offset = |needed: bool, strukt: &str, member: &str, feature: &str| {
+        if !needed {
+            return Ok(0);
+        }
         btf_bytes
             .as_deref()
             .ok_or_else(|| format!("could not read kernel BTF at {KERNEL_BTF_PATH}"))
-            .and_then(|bytes| struct_member_offset(bytes, "file", "f_path"))
+            .and_then(|bytes| struct_member_offset(bytes, strukt, member))
             .map_err(|e| {
-                log::error!(
-                    "--syscalls open/openat/creat needs kernel BTF to locate struct file's f_path: {e}"
-                );
+                log::error!("{feature} needs kernel BTF to locate struct {strukt}'s {member}: {e}");
                 PanhandleError::BtfUnavailable(e)
-            })?
-    } else {
-        0
+            })
     };
+    let open_blocking = "--syscalls open/openat/creat";
+    let file_f_path_offset = kernel_offset(
+        btf_needs.file_f_path_offset,
+        "file",
+        "f_path",
+        open_blocking,
+    )?;
+    let bprm_filename_offset = kernel_offset(
+        btf_needs.bprm_offsets,
+        "linux_binprm",
+        "filename",
+        "--syscalls execve",
+    )?;
+    let bprm_interp_offset = kernel_offset(
+        btf_needs.bprm_offsets,
+        "linux_binprm",
+        "interp",
+        "--syscalls execve",
+    )?;
     let btf = if btf_needs.programs {
         btf_bytes
             .as_deref()
@@ -77,6 +98,8 @@ pub fn load_ebpf(
     let mut ebpf = {
         let mut loader = EbpfLoader::new();
         loader.override_global("FILE_F_PATH_OFFSET", &file_f_path_offset, true);
+        loader.override_global("BPRM_FILENAME_OFFSET", &bprm_filename_offset, true);
+        loader.override_global("BPRM_INTERP_OFFSET", &bprm_interp_offset, true);
         // aya only parses target BTF itself for objects with CO-RE relocations; hand it
         // ours so that never means a second parse
         if let Some(btf) = &btf {

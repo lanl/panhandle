@@ -52,7 +52,7 @@ cargo install cargo-binstall
 cargo binstall bpf-linker
 
 # Option 2: Manual download from GitHub releases (if cargo-binstall unavailable)
-# curl -sSL https://github.com/aya-rs/bpf-linker/releases/download/v0.12.0/bpf-linker-x86_64-unknown-linux-musl.tar.zst | zstd -d | tar x
+# curl -sSL https://github.com/aya-rs/bpf-linker/releases/download/v0.13.0/bpf-linker-x86_64-unknown-linux-musl.tar.zst | zstd -d | tar x
 # mv bpf-linker ~/.cargo/bin/
 
 # Install cargo-tarpaulin for code coverage

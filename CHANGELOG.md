@@ -1,5 +1,27 @@
 # CHANGELOG
 
+## v1.0.26
+
+- Changed: `--syscalls execve` now also matches the program being started.
+  `--comm-deny cat` stops `cat` from running at all (and scripts whose
+  interpreter is listed), not just `cat` launching other programs.
+  `--comm-allow` only lets listed programs be started, whoever starts them.
+- Fixed: `--block-paths` never blocked anything. `bpf_d_path` leaves a stale
+  copy of the path's tail after the NUL terminator, so the 256-byte lookup
+  key never matched the zero-padded `BLOCKED_PATHS` entries. The bytes past
+  the path are now cleared before the lookup.
+- `--block-paths` resolves symlinks at startup (e.g. `/bin/su` also blocks
+  `/usr/bin/su`), since the kernel reports the resolved path of the file opened.
+- Docs: `--help` and the man page explain how process names (comm) are
+  matched, including symlinked interpreters and directly-run scripts.
+- Clippy is clean with `-D warnings`: `too_many_arguments` is allowed in the
+  workspace `Cargo.toml` rather than on each command line.
+- `scripts/verify-functionality` checks every side of execve blocking (the
+  caller, the program started, and a script's interpreter) and waits for
+  panhandle to be ready instead of sleeping a fixed time.
+- Dependencies updated to the latest releases (tokio 1.54, clap 4.6.10,
+  reqwest 0.13.5, ...), and bpf-linker to 0.13.0.
+
 ## v1.0.25
 
 - Fixed: `--syscalls open/openat/creat` was rejected by the verifier on RHEL 9

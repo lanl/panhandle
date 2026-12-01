@@ -1,42 +1,45 @@
 [package]
 name = "panhandle"
-version = "1.0.25"
+version = "1.0.26"
 edition = "2024"
 homepage = "https://github.com/lanl/panhandle"
 license = "MIT"
 description = "Panhandle provides the ability to monitor execve syscalls to identify specific interesting user behavior, as well as the ability to monitor specific shells (bash and zsh) on a linux host. Several optional filters enable an administrator to selectively apply criterion to examine desired user behavior. These include UID filtering as well as filtering for the use of specific executables. Specified events are logged for further reporting and/or analysis. Logging options include file or terminal output for selected events."
 
+[lints]
+workspace = true
+
 [dependencies]
-panhandle-common = { path = "../panhandle-common", features = ["user"] }
+panhandle-common = { path = "../panhandle-common" }
 aya.workspace = true
 aya-log = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "net", "signal"] }
 simplelog = { version = "0.12.2", features = [ "paris", "local-offset"] }
-bytes = "1.10.1"
-clap = { version = "4.6.0", features = ["derive"] }
-hostname = "0.4.1"
-reqwest = { version = "0.13.1", features = ["json"] }
-chrono = "0.4.41"
-serde_json = "1.0.150"
+bytes = "1.12.2"
+clap = { version = "4.6.10", features = ["derive"] }
+hostname = "0.4.2"
+reqwest = { version = "0.13.5", features = ["json"] }
+serde_json = "1.0.154"
 syslog = "7.0.0"
-url = "2.5.7"
+url = "2.5.9"
 port_check = "0.3.0"
-serde = "1.0.228"
+serde = "1.0.229"
 uzers = "0.12.2"
 procfs = "0.18.0"
-anyhow = "1.0.102"
+anyhow = "1.0.105"
 network-interface = "2.0.5"
 machine-info = "1.0.9"
 linux-taskstats = "0.7.0"
 yaml_serde = "0.10.7"
 thiserror = "2.0"
 log = "0.4"
+time = { workspace = true }
 
 [build-dependencies]
 aya-build = { workspace = true }
 
 [dev-dependencies]
-tempfile = "3.17"
+tempfile = "3.27"
 
 [[bin]]
 name = "panhandle"

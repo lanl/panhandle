@@ -1,12 +1,14 @@
 #![allow(unexpected_cfgs)]
 use aya_ebpf::{
     cty::c_long,
-    helpers::{bpf_d_path, bpf_get_current_comm},
+    helpers::{
+        bpf_d_path, bpf_get_current_comm, bpf_probe_read_kernel, bpf_probe_read_kernel_str_bytes,
+    },
     macros::{lsm, lsm_cgroup, map},
     maps::{HashMap, PerCpuArray},
     programs::LsmContext,
 };
-use panhandle_common::{ALLOW_LIST, DENY_LIST, LIST_MODE};
+use panhandle_common::{ALLOW_LIST, DENY_LIST, LIST_MODE, NO_LIST};
 
 const PATH_SIZE: usize = 256;
 
@@ -18,6 +20,16 @@ const PATH_SIZE: usize = 256;
 /// accepts the resulting pointer as a `struct path *` for bpf_d_path.
 #[unsafe(no_mangle)]
 static FILE_F_PATH_OFFSET: u32 = 0;
+
+/// Byte offsets of `filename` and `interp` within `struct linux_binprm`, injected from
+/// kernel BTF the same way as FILE_F_PATH_OFFSET.
+#[unsafe(no_mangle)]
+static BPRM_FILENAME_OFFSET: u32 = 0;
+#[unsafe(no_mangle)]
+static BPRM_INTERP_OFFSET: u32 = 0;
+
+const EXEC_PATH_SIZE: usize = 512;
+const COMM_SIZE: usize = 16;
 
 // -EPERM: what we return to actually block the operation
 const EPERM: i32 = -1;
@@ -52,6 +64,16 @@ pub struct PathBuf {
 #[map(name = "path_scratch")]
 static PATH_SCRATCH: PerCpuArray<PathBuf> = PerCpuArray::with_max_entries(1, 0);
 
+#[repr(C)]
+pub struct ExecPathBuf {
+    pub buf: [u8; EXEC_PATH_SIZE],
+    pub start: u32,
+}
+
+// Scratch buffer for reading the path of the program being exec'd
+#[map(name = "exec_path_scratch")]
+static EXEC_PATH_SCRATCH: PerCpuArray<ExecPathBuf> = PerCpuArray::with_max_entries(1, 0);
+
 // Process names ("comm") with list type indicator
 // Key = 16-byte comm, Values = 1 (deny list), 2 (allow list), 255 (mode indicator)
 #[map(name = "COMMS")]
@@ -59,8 +81,10 @@ static COMMS: HashMap<[u8; 16], u8> = HashMap::with_max_entries(64, 0);
 
 // List of filepaths to block the execution of syscalls on
 // Key = 256 byte filepath, Value = 1 (or 0 for placeholder stating it was not provided)
+// Up to two entries per --block-paths value: as given, and its resolved path
 #[map(name = "BLOCKED_PATHS")]
-static BLOCKED_PATHS: HashMap<[u8; 256], u8> = HashMap::with_max_entries(64, 0);
+static BLOCKED_PATHS: HashMap<[u8; 256], u8> =
+    HashMap::with_max_entries(2 * panhandle_common::MAX_BLOCKED_PATHS as u32, 0);
 
 // System-wide (BPF_LSM_MAC) LSM programs return 0 to allow or a negative errno (-EPERM
 // here) to deny. Cgroup-scoped (BPF_LSM_CGROUP) programs use the cgroup-BPF convention
@@ -103,11 +127,9 @@ fn should_block_open(ctx: LsmContext) -> bool {
         return true; // couldn't get scratch space, deny by default
     };
     let scratch = unsafe { &mut *ptr };
-    // Zero first: bpf_d_path writes the path plus a NUL and leaves the rest of the
-    // buffer untouched, so after this the buffer is exactly the zero-padded key format
-    // userspace uses for BLOCKED_PATHS and can be looked up directly. (Copying a
-    // variable-length path into a separate stack key is rejected by the verifier as an
-    // unbounded variable-offset stack write.)
+    // Copying a variable-length path into a separate stack key is rejected by the
+    // verifier as an unbounded variable-offset stack write, so the scratch buffer itself
+    // is made into the zero-padded key format userspace uses for BLOCKED_PATHS.
     scratch.buf = [0u8; PATH_SIZE];
 
     // read_volatile so the compiler can't fold in the placeholder 0 at build time
@@ -123,6 +145,18 @@ fn should_block_open(ctx: LsmContext) -> bool {
     let ret: c_long = unsafe { bpf_d_path(path_ptr as *mut _, buf_ptr, PATH_SIZE as u32) };
 
     if ret > 0 {
+        // bpf_d_path builds the path at the *end* of the buffer and then memmoves it to
+        // the front, so the bytes after the NUL still hold a stale copy of the path's
+        // tail. Clear them, or the 256-byte key never matches the zero-padded entries.
+        let len = ret as usize;
+        // an indexed loop with a constant bound, which the verifier can follow; an
+        // iterator skipping `len` elements gives it a variable starting offset
+        #[allow(clippy::needless_range_loop)]
+        for i in 0..PATH_SIZE {
+            if i >= len {
+                scratch.buf[i] = 0;
+            }
+        }
         // If path map has real entries (not just placeholder) and this path isn't blocked, allow it
         if !is_path_map_empty() && !path_is_blocked(&scratch.buf) {
             return false; // comm is blocked but the path isn't, allow it
@@ -135,6 +169,15 @@ fn should_block_open(ctx: LsmContext) -> bool {
 
 // Hook for strictly blocking execve: unlike should_block_open above, a blocked comm is
 // always denied here with no path-based narrowing.
+//
+// bprm_check_security runs before the kernel renames the task, so the current comm is
+// still the caller's. The name the new program will run under (its comm) is the
+// basename of bprm->filename, and for scripts the hook runs again with bprm->interp set
+// to the interpreter - so all of these are checked:
+// - deny list: blocked if the caller, the new program, or its interpreter is listed
+//   (`--comm-deny cat` stops cat from running and from starting anything else)
+// - allow list: blocked unless the new program itself is listed; who starts it doesn't
+//   matter, otherwise every child of an allowed shell would also need listing
 #[lsm(hook = "bprm_check_security")]
 pub fn block_execve(ctx: LsmContext) -> i32 {
     mac_verdict(should_block_execve(ctx))
@@ -146,8 +189,83 @@ pub fn block_execve_cgroup(ctx: LsmContext) -> i32 {
     if should_block_execve(ctx) { 0 } else { 1 }
 }
 
-fn should_block_execve(_ctx: LsmContext) -> bool {
-    comm_is_blocked()
+fn should_block_execve(ctx: LsmContext) -> bool {
+    let bprm: *const u8 = ctx.arg(0);
+    let filename_offset = unsafe { core::ptr::read_volatile(&BPRM_FILENAME_OFFSET) } as usize;
+    let interp_offset = unsafe { core::ptr::read_volatile(&BPRM_INTERP_OFFSET) } as usize;
+
+    let new_comm = exec_comm(bprm, filename_offset);
+
+    if get_list_mode() == ALLOW_LIST {
+        // couldn't read the new program's name: fail closed, like a missing allow entry
+        return match new_comm {
+            Some(comm) => comm_list_value(&comm) != ALLOW_LIST,
+            None => true,
+        };
+    }
+
+    if comm_is_blocked() {
+        return true;
+    }
+    if let Some(comm) = new_comm
+        && comm_list_value(&comm) == DENY_LIST
+    {
+        return true;
+    }
+    if let Some(comm) = exec_comm(bprm, interp_offset)
+        && comm_list_value(&comm) == DENY_LIST
+    {
+        return true;
+    }
+    false
+}
+
+// The comm a task gets from exec'ing the path at `bprm + offset` (a `const char *`
+// field of struct linux_binprm): the kernel sets it to the path's basename, truncated
+// to 15 bytes and NUL-padded - the same key format userspace uses for COMMS.
+fn exec_comm(bprm: *const u8, offset: usize) -> Option<[u8; COMM_SIZE]> {
+    let name_ptr: *const u8 =
+        unsafe { bpf_probe_read_kernel(bprm.add(offset) as *const *const u8) }.ok()?;
+    let scratch = unsafe { &mut *EXEC_PATH_SCRATCH.get_ptr_mut(0)? };
+    let len = unsafe { bpf_probe_read_kernel_str_bytes(name_ptr, &mut scratch.buf) }
+        .ok()?
+        .len();
+
+    // `start` lives in the map value rather than a register: the verifier then sees it
+    // as an unknown scalar instead of tracking every possible '/' position as a separate
+    // state, which exceeds its 1M-instruction limit.
+    unsafe { core::ptr::write_volatile(&mut scratch.start, 0) };
+    for i in 0..EXEC_PATH_SIZE {
+        if i >= len {
+            break;
+        }
+        if scratch.buf[i] == b'/' {
+            unsafe { core::ptr::write_volatile(&mut scratch.start, (i + 1) as u32) };
+        }
+    }
+    let start = unsafe { core::ptr::read_volatile(&scratch.start) } as usize;
+
+    let mut comm = [0u8; COMM_SIZE];
+    for (i, byte) in comm.iter_mut().take(COMM_SIZE - 1).enumerate() {
+        let idx = start + i;
+        if idx >= len {
+            break;
+        }
+        // the mask keeps the index provably in bounds for the verifier
+        *byte = scratch.buf[idx & (EXEC_PATH_SIZE - 1)];
+    }
+    Some(comm)
+}
+
+// The list a comm is on (DENY_LIST/ALLOW_LIST), or NO_LIST if it isn't in COMMS. A
+// plain u8 rather than Option<u8>: the verifier rejects the Option form, whose None
+// path leaves the payload register unset.
+#[inline(always)]
+fn comm_list_value(comm: &[u8; COMM_SIZE]) -> u8 {
+    match unsafe { COMMS.get(comm) } {
+        Some(&value) => value,
+        None => NO_LIST,
+    }
 }
 
 // Returns true if the current task's comm should be blocked.

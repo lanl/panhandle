@@ -1,11 +1,11 @@
 use aya::maps::{MapData, RingBuf};
-use chrono::prelude::*;
 use port_check::*;
 use procfs::process::Process;
 use reqwest::{Client, Error, Response, header::CONTENT_TYPE};
 use simplelog::{debug, error, info};
 use std::{fs::canonicalize, sync::Arc};
 use syslog::{Error as SyslogError, Facility, Formatter3164};
+use time::OffsetDateTime;
 use tokio::{io::unix::AsyncFd, net::lookup_host, time::Duration};
 use url::Url;
 use uzers::get_user_by_uid;
@@ -93,8 +93,12 @@ pub async fn consume_shell_ebpf_map(
             let user = resolve_username(data.uid);
 
             // timestamp
-            let utc: DateTime<Utc> = Utc::now();
-            let formatted_utc = utc.format("%Y-%m-%d_%H:%M:%S").to_string();
+            let utc = OffsetDateTime::now_utc();
+            let format = time::format_description::parse_borrowed::<1>(
+                "[year]-[month]-[day]_[hour]:[minute]:[second]",
+            )
+            .unwrap();
+            let formatted_utc = utc.format(&format).unwrap_or_default();
 
             // if json string is desired
             if json {
@@ -241,8 +245,12 @@ pub async fn consume_execve_ebpf_map(
             let user = resolve_username(data.uid);
 
             // timestamp
-            let utc: DateTime<Utc> = Utc::now();
-            let formatted_utc = utc.format("%Y-%m-%d_%H:%M:%S").to_string();
+            let utc = OffsetDateTime::now_utc();
+            let format = time::format_description::parse_borrowed::<1>(
+                "[year]-[month]-[day]_[hour]:[minute]:[second]",
+            )
+            .unwrap();
+            let formatted_utc = utc.format(&format).unwrap_or_default();
 
             // log this event, the main thing!
             if json {

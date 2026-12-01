@@ -6,10 +6,11 @@ license = "MIT"
 
 [features]
 default = []
-user = ["aya"]
+
+[lints]
+workspace = true
 
 [dependencies]
-aya = { workspace = true, optional = true }
 
 [lib]
 path = "src/lib.rs"

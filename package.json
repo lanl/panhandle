@@ -12,5 +12,9 @@
   "devDependencies": {
     "jsonlint": "^1.6.3",
     "markdownlint-cli": "^0.50.1"
+  },
+  "overrides": {
+    "katex": ">=0.18.2",
+    "underscore": ">=1.13.8"
   }
 }

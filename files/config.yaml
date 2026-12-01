@@ -23,12 +23,12 @@ json: true
 # pid_list: [1234]
 # poll: 30                           # seconds, minimum 1
 # syscalls: [open, openat, creat, execve]
-# comm_deny: [python3]               # or comm_allow, not both; max 64, 15 bytes each
+# comm_deny: [python3]               # or comm_allow: [...], not both; max 64, 15 bytes each
 # block_paths: [/usr/bin/su]         # max 64, 255 bytes each
 # cgroup: /sys/fs/cgroup/myjob.slice
 # allow_system_wide: false           # required for comm_allow without cgroup
 output:
   - file: /var/log/panhandle/panhandle.log
-  # - syslog: syslog.example.com:514/tcp   # a TCP server must be reachable at startup
+  # - syslog: syslog.example.com:514/tcp   # a warning is logged if unreachable at startup
   # - syslog:                              # empty: local syslog (/dev/log)
   # - http: https://collector.example.com/ingest

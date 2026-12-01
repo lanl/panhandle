@@ -84,12 +84,41 @@
   - SIGTERM (`systemctl stop`) shuts down cleanly. panhandle exits with an
     error if any monitor or consumer task stops unexpectedly.
   - New log files are created with mode 0600 and never through a symlink.
+    An existing log file readable by group or others is changed to 0600,
+    and the service sets `UMask=0077`. The log file is written a line at a
+    time.
   - `--verbose` masks credentials in HTTP URLs.
+  - Periodic monitor reports also go through the background queue, so a
+    slow destination no longer delays them.
+  - The dropped-event report can no longer be held back by a busy queue.
+  - After 3 failed HTTP events in a row the endpoint is skipped for 1 second
+    (doubling up to 1 minute), and skipped events count as dropped. HTTP
+    errors are rate limited and never include the URL.
+  - Credentials and query-string values are masked in every displayed URL.
+    Only `http://` and `https://` URLs are accepted.
+  - TCP syslog connects and writes time out after 3 seconds, and connecting
+    no longer blocks other senders.
+  - Text output escapes control characters in event fields, so a field
+    can't start a forged log line.
+  - `--executables` no longer applies to `--bash`/`--zsh` shell lines, which
+    were always filtered out.
+  - Socket-stats receive errors back off like the other consumers.
+  - Username lookups no longer panic on a single-threaded runtime.
+  - The panic message is printed to stderr when no logger is set up.
+  - panhandle exits with an error if the output worker stops, and a send to
+    a stopped worker is logged once.
+  - Terminal and file log timestamps both use UTC.
+  - Shutdown (stopping the monitors, then flushing the queue) takes at most
+    8 seconds. SIGHUP shuts down cleanly like SIGTERM.
 - Config:
   - Fixed: an unreadable config file was parsed as if its error message
     were its contents.
   - `syslog:` with no value means the local syslog.
-  - An empty `include_uid` counts as unset.
+  - An unresolvable or unreachable remote syslog server is a startup
+    warning instead of an error.
+  - An empty `include_uid` counts as unset, and so do empty `syscalls`,
+    `pid_list`, `executables`, `comm_allow`, `comm_deny` and `block_paths`
+    lists (with a warning).
   - Empty list entries are rejected.
   - Blocking options given without `--syscalls` produce a warning.
   - The 20-path `--executables` limit no longer counts the paths panhandle

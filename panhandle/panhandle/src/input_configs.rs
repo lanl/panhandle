@@ -34,7 +34,7 @@ pub struct RawArgs {
     #[serde(default)]
     pub debug: bool,
 
-    /// Pass arguments from a config file in YAML or JSON, the default config file is located at /opt/panhandle/panhandle.yaml. Arguments provided in the command line will overwrite those given in the config file.
+    /// Pass arguments from a config file in YAML or JSON, the default config file is located at /opt/panhandle/panhandle.yaml. Options with a value given on the command line replace those in the config file; on/off options are enabled if either one enables them.
     #[arg(short, long, global = true)]
     pub config: Option<String>,
 
@@ -51,6 +51,7 @@ pub struct RawArgs {
     pub exclude_max_uid: Option<u32>,
 
     /// Specify a comma separated list of absolute executable paths to exclusively monitor. Maximum limit is 20.
+    /// Applies to execve events only; --bash/--zsh shell lines are always reported.
     #[arg(
         short,
         long,
@@ -98,7 +99,7 @@ pub struct RawArgs {
     #[serde(default)]
     pub syscall_execve: bool,
 
-    /// Output execve syscall events only from the shells: bash, tcsh, & zsh. This does not affect the output of the bash or zsh options.
+    /// Output execve syscall events only from the shells: sh, bash, csh, tcsh, & zsh. This does not affect the output of the bash or zsh options.
     #[arg(long, global = true)]
     #[serde(default)]
     pub shells: bool,
@@ -780,6 +781,29 @@ pub fn is_cgroup_hierarchy_root(path: &std::path::Path) -> bool {
         return path.parent().is_none();
     };
     std::fs::metadata(parent).is_ok_and(|parent_meta| parent_meta.dev() != meta.dev())
+}
+
+/// Treat empty lists (e.g. `syscalls: []` in a config file) as not set, so they don't
+/// switch features on (`syscalls: []` would need BTF and disable the default execve
+/// monitor) or filter everything out (`pid_list: []` would report nothing). An empty
+/// *list* differs from a list with an empty *entry*, which is still rejected. Returns the
+/// names of the options that were cleared. (`include_uid` is handled, with its own
+/// warning, by `helpers::effective_include_uid`.)
+pub fn normalize_empty_lists(args: &mut RawArgs) -> Vec<&'static str> {
+    fn clear<T>(name: &'static str, list: &mut Option<Vec<T>>, cleared: &mut Vec<&'static str>) {
+        if list.as_ref().is_some_and(|l| l.is_empty()) {
+            *list = None;
+            cleared.push(name);
+        }
+    }
+    let mut cleared = Vec::new();
+    clear("syscalls", &mut args.syscalls, &mut cleared);
+    clear("pid_list", &mut args.pid_list, &mut cleared);
+    clear("executables", &mut args.executables, &mut cleared);
+    clear("comm_allow", &mut args.comm_allow, &mut cleared);
+    clear("comm_deny", &mut args.comm_deny, &mut cleared);
+    clear("block_paths", &mut args.block_paths, &mut cleared);
+    cleared
 }
 
 /// Options that only take effect together with --syscalls and were given without it.

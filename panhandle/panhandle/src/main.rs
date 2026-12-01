@@ -1,5 +1,6 @@
 use std::{
-    fs::{File, canonicalize},
+    fs::canonicalize,
+    io::LineWriter,
     panic,
     path::PathBuf,
     process,
@@ -16,7 +17,6 @@ use panhandle::{
 };
 use reqwest::Client;
 use simplelog::*;
-use std::os::unix::fs::OpenOptionsExt;
 use tokio::{
     signal::{
         self,
@@ -38,8 +38,9 @@ mod unit_tests;
 use helpers::{
     OUTPUT_QUEUE_CAPACITY, OutputSinks, consume_execve_ebpf_map, consume_shell_ebpf_map,
     consume_socket_stats_ebpf_map, effective_include_uid, get_canonical_executable_list,
-    monitor_ring_drops, redact_url_credentials, resolve_comm_list_mode, spawn_output_worker,
-    validate_count, validate_syslog, validate_url,
+    monitor_ring_drops, open_log_file, redact_url_credentials, resolve_comm_list_mode,
+    set_global_output_queue, spawn_output_worker, syslog_startup_warning, validate_count,
+    validate_syslog, validate_url,
 };
 use input_configs::*;
 use monitor_cpu_usage::*;
@@ -49,12 +50,16 @@ use monitor_network_usage::*;
 use monitor_process_bounds::*;
 use panhandle_common::*;
 
-/// How long shutdown waits for the output queue to drain to HTTP/syslog.
+/// Longest the output queue is flushed to HTTP/syslog at shutdown.
 const OUTPUT_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Total time shutdown may take (monitors stopping, then the output flush), below the
+/// service's TimeoutStopSec=15.
+const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(8);
 
 /// Resolves when the first of `tasks` finishes, with its index and result. Pending
 /// forever when `tasks` is empty.
-async fn first_finished(
+pub(crate) async fn first_finished(
     tasks: &mut [(&'static str, JoinHandle<()>)],
 ) -> (usize, Result<(), tokio::task::JoinError>) {
     std::future::poll_fn(|cx| {
@@ -69,7 +74,7 @@ async fn first_finished(
 }
 
 /// A copy of `args` safe to print: credentials in the --http URL are masked.
-fn redact_args_for_display(args: &RawArgs) -> RawArgs {
+pub(crate) fn redact_args_for_display(args: &RawArgs) -> RawArgs {
     let mut shown = args.clone();
     if let Some(OutputCommand::Output {
         http: Some(ref mut url),
@@ -223,7 +228,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // load_args function in input_config.rs
     let mut cli_args = RawArgs::parse();
 
-    let args = if let Some(config) = cli_args.config.take() {
+    let mut args = if let Some(config) = cli_args.config.take() {
         let config_args = match load_config_args(config).await {
             Ok(returned_args) => returned_args,
             Err(e) => {
@@ -236,6 +241,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cli_args // if no config provided, just move forward using given cli args
     };
 
+    let emptied = normalize_empty_lists(&mut args);
+    if !emptied.is_empty() {
+        eprintln!(
+            "warning: empty lists are ignored (treated as not set): {}",
+            emptied.join(", ")
+        );
+    }
+
     if args.verbose {
         println!(
             "Starting Panhandle, using the arguments: \n{:#?}",
@@ -246,10 +259,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     validate_args_or_exit(&args);
 
     // replace the standard backtrace message with a one-line logged error if not debug,
-    // so a panicking monitor task still shows up in the configured log outputs
+    // so a panicking monitor task still shows up in the configured log outputs; printed
+    // to stderr instead while no logger is set up yet (or ever, with --quiet)
     if !args.debug {
         panic::set_hook(Box::new(|info| {
-            error!("internal error, a monitor stopped: {}", info);
+            if log::max_level() == LevelFilter::Off {
+                eprintln!("panhandle internal error: {}", info);
+            } else {
+                error!("internal error, a monitor stopped: {}", info);
+            }
         }));
     }
 
@@ -273,17 +291,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let http_bool: bool;
     let syslog_bool: bool;
 
+    // one config for the terminal and the file, in UTC like the events' ts_utc: a local
+    // offset would be fixed at startup and go stale at the next DST change
+    let log_config = ConfigBuilder::new()
+        .set_target_level(LevelFilter::Error)
+        .set_location_level(LevelFilter::Error)
+        .set_time_offset(::time::UtcOffset::UTC)
+        .build();
     let term_logger = TermLogger::new(
         log_filter_level,
-        ConfigBuilder::new()
-            .set_target_level(LevelFilter::Error)
-            .set_location_level(LevelFilter::Error)
-            .set_time_offset_to_local()
-            .unwrap()
-            .build(),
+        log_config.clone(),
         TerminalMode::Mixed,
         ColorChoice::Auto,
     );
+    let mut startup_warnings: Vec<String> = Vec::new();
 
     // check output args: --syslog, --http, and --file
     match args.output {
@@ -314,7 +335,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Arc::new("".to_string()) // syslog flag not provided
             };
 
-            // validate syslog address
+            // validate syslog address (syntax only; an unreachable server is a warning)
             if syslog_bool {
                 match validate_syslog(syslog_address.as_str()).await {
                     Ok(_) => (),
@@ -323,24 +344,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         process::exit(1);
                     }
                 }
+                if let Some(warning) = syslog_startup_warning(syslog_address.as_str()).await {
+                    startup_warnings.push(warning);
+                }
             }
 
             // Set up logging, either to a file or terminal based on args:
             if let Some(path) = file {
-                // a new log file is created owner-only; the permissions of an existing
-                // file are left alone. O_NOFOLLOW refuses to log through a symlink.
-                let file: File = File::options()
-                    .append(true)
-                    .create(true)
-                    .mode(0o600)
-                    .custom_flags(libc::O_NOFOLLOW)
-                    .open(&path)
+                let (file, old_mode) = open_log_file(&path)
                     .map_err(|e| format!("Failed to open log file {}: {}", path.display(), e))?;
+                if let Some(old_mode) = old_mode {
+                    startup_warnings.push(format!(
+                        "log file {} was mode {:04o}, restricted to 0600",
+                        path.display(),
+                        old_mode
+                    ));
+                }
                 if args.debug {
                     println!("log file: {}", path.display());
                 }
 
-                let logger = WriteLogger::new(log_filter_level, simplelog::Config::default(), file);
+                // one write per log line instead of one per formatted fragment
+                let logger = WriteLogger::new(log_filter_level, log_config, LineWriter::new(file));
                 // combined logger has to include the write logger in this case as well as a possible terminal logger
                 if !args.quiet {
                     CombinedLogger::init(vec![logger, term_logger]).unwrap();
@@ -365,6 +390,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 CombinedLogger::init(vec![term_logger]).unwrap();
             }
         }
+    }
+    for warning in &startup_warnings {
+        warn!("{}", warning);
     }
 
     // grab hostname and convert to Arc string
@@ -556,9 +584,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         json: args.json,
         debug: args.debug,
     };
-    let (output_queue, output_worker) = if output_sinks.any_remote() {
+    let (output_queue, mut output_worker) = if output_sinks.any_remote() {
         let (queue, worker) =
             spawn_output_worker(output_sinks, OUTPUT_QUEUE_CAPACITY, OUTPUT_FLUSH_TIMEOUT);
+        // the periodic monitors' output_message goes through the same queue
+        set_global_output_queue(queue.clone());
         (Some(queue), Some(worker))
     } else {
         (None, None)
@@ -968,7 +998,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Process events from the ring buffer
         let async_fd = ebpf_loader::create_ring_buffer_async_fd(&mut ebpf, "readline_events")?;
 
-        let ref_executable_vec: Vec<String> = canonical_executable_vec.clone();
         let ref_hostname = hostname.clone();
 
         // now spawn the async stuff
@@ -976,7 +1005,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "bash consumer",
             tokio::task::spawn(consume_shell_ebpf_map(
                 async_fd,
-                ref_executable_vec,
                 ref_hostname,
                 args.json,
                 output_queue.clone(),
@@ -1008,7 +1036,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Process events from the ring buffer
         let async_fd = ebpf_loader::create_ring_buffer_async_fd(&mut ebpf, "zlentry_events")?;
 
-        let ref_executable_vec: Vec<String> = canonical_executable_vec.clone();
         let ref_hostname = hostname.clone();
 
         // now spawn the async stuff
@@ -1016,7 +1043,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "zsh consumer",
             tokio::task::spawn(consume_shell_ebpf_map(
                 async_fd,
-                ref_executable_vec,
                 ref_hostname,
                 args.json,
                 output_queue.clone(),
@@ -1087,9 +1113,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     drop(shared_btf);
 
     debug!("monitoring for events in ebpf-land...");
-    // Wait for ctrl-c or SIGTERM (systemctl stop), or for any monitor/consumer task to
-    // stop on its own, which only happens on a panic or an unrecoverable error.
+    // Wait for ctrl-c, SIGTERM (systemctl stop) or SIGHUP (treated the same: there is
+    // nothing to reload), or for any monitor/consumer task or the output worker to stop
+    // on its own, which only happens on a panic or an unrecoverable error.
     let mut sigterm = signal(SignalKind::terminate())?;
+    let mut sighup = signal(SignalKind::hangup())?;
     let mut monitors: Vec<(&'static str, JoinHandle<()>)> = [
         ("memory fault monitor", memory_fault_handle),
         ("memory usage monitor", memory_usage_handle),
@@ -1105,6 +1133,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .collect();
 
     let mut finished: Option<usize> = None;
+    let mut worker_failed = false;
+    let output_worker_stopped = async {
+        match output_worker.as_mut() {
+            Some(worker) => (&mut worker.join).await,
+            None => std::future::pending().await,
+        }
+    };
     tokio::select! {
         result = signal::ctrl_c() => {
             result?;
@@ -1112,6 +1147,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         _ = sigterm.recv() => {
             debug!("received SIGTERM, cleanly exiting program as requested");
+        }
+        _ = sighup.recv() => {
+            debug!("received SIGHUP, cleanly exiting program");
         }
         (index, result) = first_finished(&mut monitors) => {
             let name = monitors[index].0;
@@ -1125,32 +1163,47 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             finished = Some(index);
         }
+        result = output_worker_stopped => {
+            match result {
+                Ok(()) => {
+                    error!("the output worker stopped unexpectedly, exiting");
+                }
+                Err(e) => {
+                    error!("the output worker failed ({}), exiting", e);
+                }
+            }
+            worker_failed = true;
+        }
     }
     // a finished JoinHandle must not be awaited again below
     if let Some(index) = finished {
         drop(monitors.remove(index));
     }
+    if worker_failed {
+        output_worker = None;
+    }
 
     // Abort the monitors, then wait for each to actually stop before returning: one
     // that's mid-scan inside block_in_place can't be interrupted, and if main returned
     // first it would reach its next sleep() on a runtime that's shutting down, which
-    // panics. Bounded so a stuck scan can't hang shutdown.
+    // panics. Monitors and the output flush share one SHUTDOWN_DEADLINE so a stuck scan
+    // or a slow destination can't hang shutdown past systemd's stop timeout.
+    let shutdown_deadline = tokio::time::Instant::now() + SHUTDOWN_DEADLINE;
     for (_, monitor) in &monitors {
         monitor.abort();
     }
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let monitors_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     for (_, monitor) in monitors {
-        let _ = tokio::time::timeout_at(deadline, monitor).await;
+        let _ = tokio::time::timeout_at(monitors_deadline, monitor).await;
     }
     // with every producer stopped, send what's left in the output queue (bounded by
-    // OUTPUT_FLUSH_TIMEOUT inside the worker)
+    // OUTPUT_FLUSH_TIMEOUT and what's left of the shutdown deadline)
     drop(output_queue);
     if let Some(worker) = output_worker {
-        worker.request_shutdown();
-        let _ =
-            tokio::time::timeout(OUTPUT_FLUSH_TIMEOUT + Duration::from_secs(1), worker.join).await;
+        worker.request_shutdown_by(shutdown_deadline - Duration::from_millis(250));
+        let _ = tokio::time::timeout_at(shutdown_deadline, worker.join).await;
     }
-    if finished.is_some() {
+    if finished.is_some() || worker_failed {
         process::exit(1);
     }
     Ok(())

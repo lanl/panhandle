@@ -310,34 +310,36 @@ mod tests {
     // test_syslog_valid, this avoids depending on any real remote host.
     #[tokio::test]
     async fn test_syslog_invalid() {
-        // test that an invalid hostname returns the correct error. ".invalid" is a
-        // reserved TLD (RFC 2606) guaranteed to never resolve, so this doesn't depend
-        // on any specific DNS zone's current (and potentially changing) behavior.
+        // a hostname that doesn't resolve is accepted (only a startup warning): ".invalid"
+        // is a reserved TLD (RFC 2606) guaranteed to never resolve
         let addr_invalid_hostname = "nonexistent-host.invalid:514/tcp";
-        let expected_invalid_hostname = Err("\nSYSLOG: Invalid remote address hostname provided. \
-                        \nBe sure to enter in the format: --syslog <hostname>:<port>/tcp or /udp"
-            .to_string());
         assert_eq!(
-            expected_invalid_hostname,
+            Ok(addr_invalid_hostname),
             validate_syslog(addr_invalid_hostname).await
         );
+        assert!(
+            syslog_startup_warning(addr_invalid_hostname)
+                .await
+                .is_some_and(|w| w.contains("does not resolve"))
+        );
 
-        // test that an unreachable TCP port returns the correct error. Bind then
-        // immediately release a local ephemeral port so it's guaranteed nothing is
-        // listening there, rather than depending on a specific remote host/port
-        // happening to reject connections.
+        // a TCP server that isn't listening is accepted too, with a warning
         let closed_port = {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             listener.local_addr().unwrap().port()
         }; // listener dropped here, so the port is no longer bound
         let addr_invalid_port = format!("localhost:{closed_port}/tcp");
-        let expected_invalid_port = Err("\nSYSLOG: Provided TCP port number is not reachable. \
-                        \nBe sure to enter in the format: --syslog <hostname>:<port>/tcp or /udp"
-            .to_string());
-        assert_eq!(
-            expected_invalid_port,
-            validate_syslog(&addr_invalid_port).await
+        assert!(validate_syslog(&addr_invalid_port).await.is_ok());
+        assert!(
+            syslog_startup_warning(&addr_invalid_port)
+                .await
+                .is_some_and(|w| w.contains("not reachable"))
         );
+
+        // a malformed host:port is still rejected
+        for bad in ["syslog.example.com/tcp", ":514/udp", "host:notaport/tcp"] {
+            assert!(validate_syslog(bad).await.is_err(), "{bad}");
+        }
 
         // test general syslog error
         let addr_invalid_general = "something_invalid/tc";
@@ -373,8 +375,8 @@ mod tests {
     async fn test_url_edge_cases() {
         // https is accepted alongside http
         assert!(validate_url("https://example.com").await.is_ok());
-        // any syntactically valid scheme passes; validation is syntax-only
-        assert!(validate_url("ftp://example.com").await.is_ok());
+        // only http and https are accepted
+        assert!(validate_url("ftp://example.com").await.is_err());
         // empty input is rejected
         assert!(validate_url("").await.is_err());
         // a scheme-less hostname is not a valid absolute URL
@@ -3064,11 +3066,11 @@ mod output_pipeline_tests {
         event.command[5] = 0xFF;
         event.entry[..5].copy_from_slice(b"ls -l");
         event.entry[6] = 0xC3;
-        let json = render_shell_event(&event, &[], "node1", true, "ts").unwrap();
+        let json = render_shell_event(&event, "node1", true, "ts");
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(value["command"], "bash");
         assert_eq!(value["entry"], "ls -l");
-        let plain = render_shell_event(&event, &[], "node1", false, "ts").unwrap();
+        let plain = render_shell_event(&event, "node1", false, "ts");
         assert!(plain.contains("entry: ls -l, command: bash,"), "{plain}");
     }
 
@@ -3306,7 +3308,7 @@ mod output_pipeline_tests {
     fn test_redact_url_credentials() {
         assert_eq!(
             redact_url_credentials("https://user:secret@example.com:8443/path?q=1"),
-            "https://***@example.com:8443/path?q=1"
+            "https://***@example.com:8443/path?q=***"
         );
         assert_eq!(
             redact_url_credentials("http://token@example.com/"),
@@ -4123,5 +4125,912 @@ mod monitor_fix_tests {
         e.bytes_sent_delta = 10;
         apply_socket_stats_event(&net_stats, &e);
         assert_eq!(net_stats.lock().unwrap()[&1].bytes_sent, u64::MAX);
+    }
+}
+
+// =====================================================================================
+// Output/config review fixes: queued remote output for monitors, HTTP circuit breaker,
+// TCP syslog timeouts, log file permissions, report starvation, control-character
+// escaping, URL redaction, syslog startup warnings, empty lists, and the
+// config/blocking/drop-report/cache boundaries.
+// =====================================================================================
+#[cfg(test)]
+mod output_review_tests {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        path::PathBuf,
+        sync::{Arc, Mutex},
+        time::{Duration, Instant},
+    };
+
+    use panhandle_common::*;
+
+    use crate::{helpers::*, input_configs::*};
+
+    // ---- control characters in plain-text output ----
+
+    #[test]
+    fn test_escape_control_chars() {
+        assert!(matches!(
+            escape_control_chars("plain text"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert_eq!(escape_control_chars("a\nb\rc\td"), "a\\nb\\rc\\td");
+        assert_eq!(escape_control_chars("x\x1b[31my\x7f"), "x\\x1b[31my\\x7f");
+        assert_eq!(escape_control_chars("ü\u{0}"), "ü\\x00");
+    }
+
+    #[test]
+    fn test_plain_events_cannot_forge_lines() {
+        let mut event = ExecveEvent::new_for_test();
+        event.uid = u32::MAX;
+        event.filename[..7].copy_from_slice(b"/bin/sh");
+        event.command[..2].copy_from_slice(b"sh");
+        let forged = b"x\napplication: panhandle, hostname: fake";
+        event.argv[0][..forged.len()].copy_from_slice(forged);
+        event.envp[0][..5].copy_from_slice(b"A=\r\nB");
+        let plain = render_execve_event(&event, &[], "node1", false, "ts").unwrap();
+        assert!(!plain.contains('\n') && !plain.contains('\r'), "{plain}");
+        assert!(plain.contains("x\\napplication: panhandle"), "{plain}");
+        assert!(plain.contains("A=\\r\\nB"), "{plain}");
+        // JSON is escaped by serde and keeps the raw value
+        let json = render_execve_event(&event, &[], "node1", true, "ts").unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            value["args"][0],
+            "x\napplication: panhandle, hostname: fake"
+        );
+
+        let mut shell = Readline::new_for_test();
+        shell.uid = u32::MAX;
+        shell.command[..4].copy_from_slice(b"bash");
+        shell.entry[..9].copy_from_slice(b"ls\nfake:1");
+        let plain = render_shell_event(&shell, "node1", false, "ts");
+        assert!(plain.contains("entry: ls\\nfake:1,"), "{plain}");
+        assert!(!plain.contains('\n'));
+    }
+
+    // ---- --executables doesn't apply to shell events ----
+
+    #[test]
+    fn test_shell_events_are_not_filtered_by_executables() {
+        // render_shell_event has no filter parameter any more: a bash/zsh line (whose
+        // command is the 16-byte comm, never an absolute path) is always rendered
+        let mut shell = Readline::new_for_test();
+        shell.uid = u32::MAX;
+        shell.command[..4].copy_from_slice(b"bash");
+        shell.entry[..2].copy_from_slice(b"id");
+        let json = render_shell_event(&shell, "node1", true, "ts");
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["entry"], "id");
+        // execve events still are filtered
+        let mut event = ExecveEvent::new_for_test();
+        event.filename[..7].copy_from_slice(b"/bin/ls");
+        let filter = vec!["/usr/bin/ssh".to_string()];
+        assert!(render_execve_event(&event, &filter, "node1", true, "ts").is_none());
+    }
+
+    // ---- log file permissions ----
+
+    #[test]
+    fn test_open_log_file_restricts_existing_group_readable_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("panhandle.log");
+        std::fs::write(&path, "old line\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let (_file, old_mode) = open_log_file(&path).unwrap();
+        assert_eq!(old_mode, Some(0o644));
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o600);
+        // existing content is kept (append)
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old line\n");
+
+        // already 0600: left alone, nothing to report
+        let (_file, old_mode) = open_log_file(&path).unwrap();
+        assert_eq!(old_mode, None);
+    }
+
+    #[test]
+    fn test_open_log_file_new_file_and_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new.log");
+        let (_file, old_mode) = open_log_file(&path).unwrap();
+        assert_eq!(old_mode, None);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode & 0o077, 0, "new log file is owner-only, got {mode:o}");
+
+        let link = dir.path().join("link.log");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(
+            open_log_file(&link).is_err(),
+            "O_NOFOLLOW refuses a symlink"
+        );
+    }
+
+    // ---- output worker ----
+
+    /// Records every delivered message; each delivery takes `delay` and returns `ok`.
+    #[derive(Clone)]
+    struct RecordingDelivery {
+        seen: Arc<Mutex<Vec<String>>>,
+        delay: Duration,
+        ok: bool,
+    }
+
+    impl RecordingDelivery {
+        fn new(delay: Duration, ok: bool) -> Self {
+            Self {
+                seen: Arc::new(Mutex::new(Vec::new())),
+                delay,
+                ok,
+            }
+        }
+    }
+
+    impl OutputDelivery for RecordingDelivery {
+        async fn deliver(&mut self, message: &str) -> bool {
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
+            self.seen.lock().unwrap().push(message.to_string());
+            self.ok
+        }
+    }
+
+    /// Never finishes a delivery.
+    struct StalledDelivery;
+
+    impl OutputDelivery for StalledDelivery {
+        async fn deliver(&mut self, _message: &str) -> bool {
+            std::future::pending::<()>().await;
+            true
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_dropped_report_is_not_starved_by_a_busy_queue() {
+        // a destination slower than the producers: the queue never empties
+        let delivery = RecordingDelivery::new(Duration::from_secs(1), true);
+        let seen = delivery.seen.clone();
+        let (queue, worker) = spawn_output_worker_with(
+            delivery,
+            Arc::new("node1".to_string()),
+            false,
+            4,
+            Duration::from_secs(1),
+        );
+        let producer = tokio::spawn(async move {
+            loop {
+                queue.push("event".to_string());
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        });
+        tokio::time::sleep(DROPPED_REPORT_INTERVAL * 3).await;
+        producer.abort();
+        let reports = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| m.contains("events dropped"))
+            .count();
+        assert!(reports >= 2, "dropped-message reports were starved");
+        worker.request_shutdown();
+        let _ = worker.join.await;
+    }
+
+    #[tokio::test]
+    async fn test_output_queue_capacity_boundary_with_stalled_sink() {
+        let (queue, worker) = spawn_output_worker_with(
+            StalledDelivery,
+            Arc::new("node1".to_string()),
+            false,
+            OUTPUT_QUEUE_CAPACITY,
+            Duration::from_secs(1),
+        );
+        // the current-thread test runtime doesn't run the worker until this test yields
+        for i in 0..OUTPUT_QUEUE_CAPACITY {
+            assert!(queue.push(format!("m{i}")), "message {i} should fit");
+        }
+        assert_eq!(queue.dropped(), 0);
+        assert_eq!(queue.queued(), OUTPUT_QUEUE_CAPACITY);
+        assert!(!queue.push("one too many".to_string()));
+        assert_eq!(queue.dropped(), 1);
+        worker.join.abort();
+    }
+
+    #[tokio::test]
+    async fn test_output_queue_byte_cap() {
+        let (queue, worker) = spawn_output_worker_with(
+            StalledDelivery,
+            Arc::new("node1".to_string()),
+            false,
+            OUTPUT_QUEUE_CAPACITY,
+            Duration::from_secs(1),
+        );
+        let big = "x".repeat(OUTPUT_QUEUE_MAX_BYTES / 2);
+        assert!(queue.push(big.clone()));
+        assert!(queue.push(big.clone()));
+        assert!(!queue.push("y".to_string()), "byte cap reached");
+        assert_eq!(queue.dropped(), 1);
+        worker.join.abort();
+    }
+
+    #[tokio::test]
+    async fn test_skipped_deliveries_count_as_dropped() {
+        let delivery = RecordingDelivery::new(Duration::ZERO, false);
+        let seen = delivery.seen.clone();
+        let (queue, worker) = spawn_output_worker_with(
+            delivery,
+            Arc::new("node1".to_string()),
+            false,
+            16,
+            Duration::from_secs(5),
+        );
+        for i in 0..3 {
+            assert!(queue.push(format!("m{i}")));
+        }
+        worker.request_shutdown();
+        worker.join.await.unwrap();
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(&seen[..3], ["m0", "m1", "m2"]);
+        assert!(seen[3].contains("3 events dropped"), "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn test_push_after_worker_stopped_is_counted() {
+        let (queue, worker) = spawn_output_worker_with(
+            RecordingDelivery::new(Duration::ZERO, true),
+            Arc::new("node1".to_string()),
+            false,
+            4,
+            Duration::from_secs(1),
+        );
+        worker.request_shutdown();
+        worker.join.await.unwrap();
+        assert!(!queue.push("late".to_string()));
+        assert!(!queue.push("later".to_string()));
+        assert_eq!(queue.dropped(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_deadline_bounds_the_flush() {
+        let (queue, worker) = spawn_output_worker_with(
+            StalledDelivery,
+            Arc::new("node1".to_string()),
+            false,
+            4,
+            Duration::from_secs(60),
+        );
+        queue.push("stuck".to_string());
+        let start = tokio::time::Instant::now();
+        worker.request_shutdown_by(start + Duration::from_millis(200));
+        tokio::time::timeout(Duration::from_secs(5), worker.join)
+            .await
+            .expect("flush stops at the requested deadline")
+            .unwrap();
+    }
+
+    // ---- HTTP circuit breaker ----
+
+    #[test]
+    fn test_http_circuit_opens_after_threshold_and_backs_off() {
+        let mut circuit = HttpCircuit::default();
+        let t0 = tokio::time::Instant::now();
+        for _ in 0..HTTP_CIRCUIT_FAILURE_THRESHOLD - 1 {
+            circuit.record(false, t0);
+            assert!(circuit.allows(t0), "still closed below the threshold");
+        }
+        circuit.record(false, t0);
+        assert!(!circuit.allows(t0));
+        assert_eq!(circuit.retry_at(), Some(t0 + HTTP_CIRCUIT_BACKOFF_MIN));
+        assert!(circuit.allows(t0 + HTTP_CIRCUIT_BACKOFF_MIN));
+
+        // each failed probe doubles the wait, up to the maximum
+        let mut expected = HTTP_CIRCUIT_BACKOFF_MIN;
+        let mut now = t0;
+        for _ in 0..10 {
+            now = circuit.retry_at().unwrap();
+            circuit.record(false, now);
+            expected = (expected * 2).min(HTTP_CIRCUIT_BACKOFF_MAX);
+            assert_eq!(circuit.retry_at(), Some(now + expected));
+        }
+        assert_eq!(expected, HTTP_CIRCUIT_BACKOFF_MAX);
+
+        // one success closes it again
+        circuit.record(true, now);
+        assert!(circuit.allows(now));
+        assert_eq!(circuit.retry_at(), None);
+    }
+
+    fn closed_port() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    fn sinks(url: String) -> OutputSinks {
+        OutputSinks {
+            client: reqwest::Client::new(),
+            http: true,
+            url: Arc::new(url),
+            syslog: false,
+            syslog_address: Arc::new(String::new()),
+            hostname: Arc::new("node1".to_string()),
+            json: false,
+            debug: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_remote_delivery_skips_down_endpoint() {
+        let mut delivery =
+            RemoteDelivery::new(sinks(format!("http://127.0.0.1:{}/", closed_port())));
+        for _ in 0..HTTP_CIRCUIT_FAILURE_THRESHOLD {
+            assert!(delivery.deliver("m").await, "attempted, so not a drop");
+        }
+        let start = Instant::now();
+        assert!(
+            !delivery.deliver("m").await,
+            "skipped while the endpoint is down"
+        );
+        assert!(start.elapsed() < Duration::from_millis(100));
+    }
+
+    #[tokio::test]
+    async fn test_http_connect_refused_is_retried_then_reported() {
+        let client = reqwest::Client::new();
+        let url = format!("http://127.0.0.1:{}/", closed_port());
+        let start = Instant::now();
+        let err = send_http_post(&client, &url, "m", &false, &false)
+            .await
+            .unwrap_err();
+        assert!(err.is_connect());
+        assert!(http_error_is_retryable(&err));
+        // HTTP_MAX_RETRIES + 1 attempts means HTTP_MAX_RETRIES doubling backoffs
+        let mut waited = Duration::ZERO;
+        let mut backoff = HTTP_RETRY_BACKOFF;
+        for _ in 0..HTTP_MAX_RETRIES {
+            waited += backoff;
+            backoff *= 2;
+        }
+        assert!(
+            start.elapsed() >= waited,
+            "{:?} < {:?}",
+            start.elapsed(),
+            waited
+        );
+        assert!(start.elapsed() < waited + backoff, "no extra attempt");
+    }
+
+    #[tokio::test]
+    async fn test_http_error_display_hides_url_credentials() {
+        let client = reqwest::Client::new();
+        let url = format!(
+            "http://user:s3cret@127.0.0.1:{}/ingest?token=abc123",
+            closed_port()
+        );
+        let err = send_http_post(&client, &url, "m", &false, &false)
+            .await
+            .unwrap_err();
+        let shown = http_error_for_display(&err);
+        assert!(!shown.contains("s3cret"), "{shown}");
+        assert!(!shown.contains("abc123"), "{shown}");
+    }
+
+    #[test]
+    fn test_error_log_limiter_rate_limits() {
+        let limiter = ErrorLogLimiter::new("TEST");
+        assert!(limiter.log(&"first"));
+        assert!(!limiter.log(&"second"));
+        assert!(!limiter.log(&"third"));
+    }
+
+    // ---- URL redaction and validation ----
+
+    #[test]
+    fn test_redact_url_masks_query_values() {
+        assert_eq!(
+            redact_url_credentials("https://example.com/in?token=abc&key=k1"),
+            "https://example.com/in?token=***&key=***"
+        );
+        assert_eq!(
+            redact_url_credentials("https://u:p@example.com/in?apikey=z#frag"),
+            "https://***@example.com/in?apikey=***#frag"
+        );
+        assert_eq!(
+            redact_url_credentials("https://example.com/plain"),
+            "https://example.com/plain"
+        );
+        let unparsable = redact_url_credentials("weird://us er:p@ss@host/x?password=hunter2");
+        assert!(!unparsable.contains("hunter2"), "{unparsable}");
+        assert!(!unparsable.contains("p@ss"), "{unparsable}");
+    }
+
+    #[tokio::test]
+    async fn test_validate_url_schemes_and_redaction() {
+        assert!(validate_url("http://example.com/x").await.is_ok());
+        assert!(validate_url("https://example.com").await.is_ok());
+        for bad in ["ftp://example.com", "file:///etc/passwd", "unix:/run/x"] {
+            let err = validate_url(bad).await.unwrap_err();
+            assert!(err.contains("only http:// and https://"), "{bad}: {err}");
+        }
+        let err = validate_url("ftp://user:hunter2@example.com/?secret=s")
+            .await
+            .unwrap_err();
+        assert!(
+            !err.contains("hunter2") && !err.contains("secret=s"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_redact_args_for_display_hides_url_credentials() {
+        let args = RawArgs {
+            output: Some(OutputCommand::Output {
+                file: None,
+                http: Some("https://user:hunter2@example.com/x?token=t0k".to_string()),
+                syslog: None,
+            }),
+            ..Default::default()
+        };
+        let shown = format!("{:?}", crate::redact_args_for_display(&args));
+        assert!(!shown.contains("hunter2"), "{shown}");
+        assert!(!shown.contains("t0k"), "{shown}");
+        // the original is untouched
+        assert!(format!("{args:?}").contains("hunter2"));
+    }
+
+    // ---- syslog ----
+
+    #[tokio::test]
+    async fn test_syslog_startup_warning() {
+        assert_eq!(syslog_startup_warning("unix").await, None);
+        assert_eq!(syslog_startup_warning("/dev/log").await, None);
+        // UDP only needs to resolve
+        assert_eq!(syslog_startup_warning("localhost:9/udp").await, None);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert_eq!(
+            syslog_startup_warning(&format!("127.0.0.1:{port}/tcp")).await,
+            None
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_syslog_tcp_write_to_stalled_server_times_out() {
+        // a server that accepts but never reads: writes must eventually fail (bounded
+        // by SYSLOG_TCP_TIMEOUT) instead of blocking forever
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("127.0.0.1:{}/tcp", listener.local_addr().unwrap().port());
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let held_accept = held.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                held_accept.lock().unwrap().push(stream);
+            }
+        });
+        // once the socket buffers fill, a send hits the write timeout (and then retries
+        // once on a fresh connection); every send must still return in bounded time
+        let message = "x".repeat(64 * 1024);
+        let mut hit_timeout = false;
+        for _ in 0..4000 {
+            let start = Instant::now();
+            let _ = send_syslog("host", &message, &address, &false, &false).await;
+            let took = start.elapsed();
+            assert!(took < SYSLOG_TCP_TIMEOUT * 3, "one send took {took:?}");
+            if took >= SYSLOG_TCP_TIMEOUT {
+                hit_timeout = true;
+                break;
+            }
+        }
+        assert!(
+            hit_timeout,
+            "writes to a server that never reads never stalled"
+        );
+    }
+
+    // ---- blocking helpers and username lookups off the async threads ----
+
+    #[test]
+    fn test_run_blocking_outside_runtime() {
+        assert_eq!(run_blocking(|| 7), 7);
+    }
+
+    #[tokio::test]
+    async fn test_run_blocking_current_thread_runtime() {
+        assert_eq!(run_blocking(|| 8), 8);
+        // resolve_username must not panic on a current-thread runtime either
+        assert_eq!(resolve_username(u32::MAX), "unknown");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_run_blocking_multi_thread_runtime() {
+        assert_eq!(run_blocking(|| 9), 9);
+        assert_eq!(resolve_username(0), "root");
+    }
+
+    // ---- empty lists ----
+
+    #[test]
+    fn test_normalize_empty_lists() {
+        let mut args = RawArgs {
+            syscalls: Some(vec![]),
+            pid_list: Some(vec![]),
+            executables: Some(vec![]),
+            comm_allow: Some(vec![]),
+            comm_deny: Some(vec![]),
+            block_paths: Some(vec![]),
+            ..Default::default()
+        };
+        let cleared = normalize_empty_lists(&mut args);
+        assert_eq!(
+            cleared,
+            [
+                "syscalls",
+                "pid_list",
+                "executables",
+                "comm_allow",
+                "comm_deny",
+                "block_paths"
+            ]
+        );
+        assert_eq!(args, RawArgs::default());
+        // syscalls: [] no longer disables the default execve monitor
+        assert!(should_run_default_execve_monitor(
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            args.syscalls.is_some()
+        ));
+
+        // non-empty lists (even with an empty entry, rejected later) are kept
+        let mut args = RawArgs {
+            syscalls: Some(vec!["open".to_string()]),
+            comm_deny: Some(vec![String::new()]),
+            pid_list: Some(vec![1]),
+            ..Default::default()
+        };
+        assert!(normalize_empty_lists(&mut args).is_empty());
+        assert_eq!(args.comm_deny, Some(vec![String::new()]));
+        assert!(
+            validate_no_empty_entries("--comm-deny", args.comm_deny.as_ref().unwrap()).is_err()
+        );
+    }
+
+    #[test]
+    fn test_empty_lists_from_config_file() {
+        let config: ConfigArgs =
+            yaml_serde::from_str("syscalls: []\ncomm_allow: []\npid_list: []\n").unwrap();
+        let mut args: RawArgs = config.into();
+        normalize_empty_lists(&mut args);
+        assert_eq!(args.syscalls, None);
+        assert_eq!(args.pid_list, None);
+        assert!(validate_system_wide_allow(&args).is_ok());
+        assert!(blocking_options_without_syscalls(&args).is_empty());
+    }
+
+    // ---- --allow-system-wide and blocking options ----
+
+    fn strings(items: &[&str]) -> Option<Vec<String>> {
+        Some(items.iter().map(|s| s.to_string()).collect())
+    }
+
+    #[test]
+    fn test_validate_system_wide_allow_table() {
+        let base = RawArgs {
+            syscalls: strings(&["execve"]),
+            comm_allow: strings(&["bash"]),
+            ..Default::default()
+        };
+        let err = validate_system_wide_allow(&base).unwrap_err();
+        assert!(err.contains("pass --allow-system-wide to confirm"), "{err}");
+
+        let with_cgroup = RawArgs {
+            cgroup: Some(PathBuf::from("/sys/fs/cgroup/job.slice")),
+            ..base.clone()
+        };
+        assert!(validate_system_wide_allow(&with_cgroup).is_ok());
+
+        let confirmed = RawArgs {
+            allow_system_wide: true,
+            ..base.clone()
+        };
+        assert!(validate_system_wide_allow(&confirmed).is_ok());
+
+        let deny = RawArgs {
+            syscalls: strings(&["execve"]),
+            comm_deny: strings(&["nc"]),
+            ..Default::default()
+        };
+        assert!(validate_system_wide_allow(&deny).is_ok());
+
+        // an allow list without --syscalls has no effect, so it isn't refused here
+        // (blocking_options_without_syscalls warns about it instead)
+        let no_syscalls = RawArgs {
+            syscalls: None,
+            ..base.clone()
+        };
+        assert!(validate_system_wide_allow(&no_syscalls).is_ok());
+        assert_eq!(
+            blocking_options_without_syscalls(&no_syscalls),
+            ["--comm-allow"]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_allow_system_wide_merge_is_or() {
+        for (cli, config) in [(false, false), (true, false), (false, true), (true, true)] {
+            let cli_args = RawArgs {
+                allow_system_wide: cli,
+                ..Default::default()
+            };
+            let config_args = ConfigArgs {
+                allow_system_wide: config,
+                ..Default::default()
+            };
+            let merged = merge_args(cli_args, config_args).await;
+            assert_eq!(merged.allow_system_wide, cli || config, "{cli} {config}");
+        }
+        let from_config: RawArgs = ConfigArgs {
+            allow_system_wide: true,
+            ..Default::default()
+        }
+        .into();
+        assert!(from_config.allow_system_wide);
+    }
+
+    #[test]
+    fn test_each_blocking_option_without_syscalls_warns() {
+        let cases: [(RawArgs, &str); 3] = [
+            (
+                RawArgs {
+                    allow_system_wide: true,
+                    ..Default::default()
+                },
+                "--allow-system-wide",
+            ),
+            (
+                RawArgs {
+                    block_paths: strings(&["/etc/shadow"]),
+                    ..Default::default()
+                },
+                "--block-paths",
+            ),
+            (
+                RawArgs {
+                    comm_allow: strings(&["bash"]),
+                    ..Default::default()
+                },
+                "--comm-allow",
+            ),
+        ];
+        for (args, option) in cases {
+            assert_eq!(blocking_options_without_syscalls(&args), [option]);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cli_overrides_config_provenance() {
+        let cli = RawArgs {
+            block_paths: strings(&["/cli"]),
+            comm_allow: strings(&["cli_allow"]),
+            comm_deny: strings(&["cli_deny"]),
+            cgroup: Some(PathBuf::from("/sys/fs/cgroup/cli")),
+            syscalls: strings(&["execve"]),
+            output: Some(OutputCommand::Output {
+                file: None,
+                http: None,
+                syslog: Some(Some("cli.example.com:514/tcp".to_string())),
+            }),
+            ..Default::default()
+        };
+        let config = ConfigArgs {
+            block_paths: strings(&["/config"]),
+            comm_allow: strings(&["cfg_allow"]),
+            comm_deny: strings(&["cfg_deny"]),
+            cgroup: Some(PathBuf::from("/sys/fs/cgroup/config")),
+            syscalls: strings(&["open"]),
+            output: Some(vec![OutputConfig::Syslog {
+                syslog: Some(Some("cfg.example.com:514/udp".to_string())),
+            }]),
+            ..Default::default()
+        };
+        let provenance = merge_provenance(&cli, &config);
+        for field in [
+            "block_paths",
+            "comm_allow",
+            "comm_deny",
+            "cgroup",
+            "syscalls",
+        ] {
+            assert!(
+                provenance.contains(&format!("{field}=cli")),
+                "{field}: {provenance:?}"
+            );
+        }
+        let merged = merge_args(cli, config).await;
+        assert_eq!(merged.block_paths, strings(&["/cli"]));
+        assert_eq!(merged.comm_allow, strings(&["cli_allow"]));
+        assert_eq!(merged.comm_deny, strings(&["cli_deny"]));
+        assert_eq!(merged.cgroup, Some(PathBuf::from("/sys/fs/cgroup/cli")));
+        assert_eq!(merged.syscalls, strings(&["execve"]));
+        match merged.output {
+            Some(OutputCommand::Output { syslog, .. }) => {
+                assert_eq!(syslog, Some(Some("cli.example.com:514/tcp".to_string())))
+            }
+            None => panic!("output lost in merge"),
+        }
+
+        // config-only values are reported as such
+        let config_only = ConfigArgs {
+            cgroup: Some(PathBuf::from("/sys/fs/cgroup/config")),
+            ..Default::default()
+        };
+        assert_eq!(
+            merge_provenance(&RawArgs::default(), &config_only),
+            ["cgroup=config"]
+        );
+    }
+
+    // ---- kernel ring-buffer drop reports ----
+
+    #[test]
+    fn test_ring_drop_deltas() {
+        let mut previous = [0u64; DROP_COUNTERS as usize];
+        assert!(ring_drop_deltas(&mut previous, [0; DROP_COUNTERS as usize]).is_empty());
+
+        let mut totals = [0u64; DROP_COUNTERS as usize];
+        totals[0] = 3;
+        totals[3] = 5;
+        assert_eq!(
+            ring_drop_deltas(&mut previous, totals),
+            [(DROP_NAMES[0], 3), (DROP_NAMES[3], 5)]
+        );
+        // unchanged totals: nothing new
+        assert!(ring_drop_deltas(&mut previous, totals).is_empty());
+
+        // wraparound: u64::MAX -> 1 is 2 new drops
+        let mut previous = [0u64; DROP_COUNTERS as usize];
+        previous[1] = u64::MAX;
+        let mut totals = previous;
+        totals[1] = 1;
+        assert_eq!(
+            ring_drop_deltas(&mut previous, totals),
+            [(DROP_NAMES[1], 2)]
+        );
+
+        // order follows DROP_NAMES whatever the size of each delta
+        let mut previous = [0u64; DROP_COUNTERS as usize];
+        let totals: [u64; DROP_COUNTERS as usize] =
+            std::array::from_fn(|i| (DROP_COUNTERS as u64 - i as u64) * 10);
+        let names: Vec<&str> = ring_drop_deltas(&mut previous, totals)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(names, DROP_NAMES);
+    }
+
+    #[test]
+    fn test_ring_drops_report_formats() {
+        let deltas = [("execve", 3u64), ("zsh zle", 1)];
+        let json = ring_drops_report("node1", true, &deltas, "ts");
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["ring_dropped"]["execve"], 3);
+        assert_eq!(value["ring_dropped"]["zsh zle"], 1);
+        assert!(
+            value["warning"]
+                .as_str()
+                .unwrap()
+                .contains("ring buffer full")
+        );
+        assert_eq!(value["hostname"], "node1");
+
+        let text = ring_drops_report("node1", false, &deltas, "ts");
+        assert!(text.contains("execve: 3"), "{text}");
+        assert!(text.contains("zsh zle: 1"), "{text}");
+    }
+
+    // ---- username cache boundaries ----
+
+    fn real_cache() -> UsernameCache {
+        UsernameCache::new(
+            USERNAME_CACHE_MAX_ENTRIES,
+            USERNAME_CACHE_TTL,
+            USERNAME_CACHE_NEGATIVE_TTL,
+            USERNAME_CACHE_SWEEP_INTERVAL,
+        )
+    }
+
+    #[test]
+    fn test_username_cache_size_boundary() {
+        let mut cache = real_cache();
+        let start = Instant::now();
+        let max = USERNAME_CACHE_MAX_ENTRIES as u32;
+        for uid in 0..max {
+            cache.insert(
+                uid,
+                Some(format!("u{uid}")),
+                start + Duration::from_millis(uid as u64),
+            );
+        }
+        assert_eq!(cache.len(), USERNAME_CACHE_MAX_ENTRIES);
+        let now = start + Duration::from_secs(5);
+        assert!(cache.get(0, now).is_some(), "all {max} entries fit");
+
+        // re-inserting an existing UID while full evicts nothing
+        cache.insert(5, Some("renamed".to_string()), now);
+        assert_eq!(cache.len(), USERNAME_CACHE_MAX_ENTRIES);
+        assert!(cache.get(0, now).is_some());
+        assert_eq!(cache.get(5, now), Some(Some("renamed".to_string())));
+
+        // one more UID evicts exactly the oldest entry
+        cache.insert(max, None, now);
+        assert_eq!(cache.len(), USERNAME_CACHE_MAX_ENTRIES);
+        assert_eq!(cache.get(0, now), None);
+        assert!(cache.get(1, now).is_some());
+        assert_eq!(cache.get(max, now), Some(None));
+    }
+
+    #[test]
+    fn test_username_cache_ttl_boundaries() {
+        let mut cache = real_cache();
+        let t0 = Instant::now();
+        cache.insert(1, Some("alice".to_string()), t0);
+        cache.insert(2, None, t0);
+        let at = |secs| t0 + Duration::from_secs(secs);
+
+        assert_eq!(USERNAME_CACHE_TTL, Duration::from_secs(300));
+        assert_eq!(cache.get(1, at(299)), Some(Some("alice".to_string())));
+        assert_eq!(cache.get(1, at(300)), None);
+
+        assert_eq!(USERNAME_CACHE_NEGATIVE_TTL, Duration::from_secs(30));
+        assert_eq!(cache.get(2, at(29)), Some(None));
+        assert_eq!(cache.get(2, at(30)), None);
+    }
+
+    // ---- task supervision ----
+
+    #[tokio::test]
+    async fn test_first_finished_returns_first_finished_task() {
+        let mut tasks: Vec<(&'static str, tokio::task::JoinHandle<()>)> = vec![
+            ("slow", tokio::spawn(std::future::pending::<()>())),
+            (
+                "fast",
+                tokio::spawn(async {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }),
+            ),
+            (
+                "slower",
+                tokio::spawn(async {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                }),
+            ),
+        ];
+        let (index, result) =
+            tokio::time::timeout(Duration::from_secs(5), crate::first_finished(&mut tasks))
+                .await
+                .unwrap();
+        assert_eq!(tasks[index].0, "fast");
+        assert!(result.is_ok());
+
+        // a panicking task is reported as an error
+        let mut tasks: Vec<(&'static str, tokio::task::JoinHandle<()>)> = vec![
+            ("pending", tokio::spawn(std::future::pending::<()>())),
+            ("panics", tokio::spawn(async { panic!("boom") })),
+        ];
+        let (index, result) = crate::first_finished(&mut tasks).await;
+        assert_eq!(tasks[index].0, "panics");
+        assert!(result.unwrap_err().is_panic());
+        for (_, task) in &tasks {
+            task.abort();
+        }
     }
 }

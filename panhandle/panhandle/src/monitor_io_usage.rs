@@ -1,6 +1,5 @@
 use std::{
     collections::{HashMap, HashSet},
-    os::unix::fs::MetadataExt,
     sync::Arc,
 };
 
@@ -142,6 +141,34 @@ pub fn format_io_json(
     }
 }
 
+/// The `ino:` field of a /proc/<pid>/fdinfo/<fd> file: the inode of the file the fd
+/// refers to (not of the /proc symlink itself).
+pub fn parse_fdinfo_ino(fdinfo: &str) -> Option<u64> {
+    fdinfo
+        .lines()
+        .find_map(|line| line.strip_prefix("ino:"))
+        .and_then(|v| v.trim().parse().ok())
+}
+
+/// Open fd count and distinct target inodes for `pid`, from /proc/<pid>/fdinfo. Only
+/// procfs is read: following the fd links (fs::metadata) would stat the target, which
+/// can hang on a stuck NFS/Lustre mount.
+fn count_fds_and_inodes(pid: i32) -> (usize, usize) {
+    let mut unique_inodes = HashSet::new();
+    let mut fd_count = 0;
+    if let Ok(dir_entries) = std::fs::read_dir(format!("/proc/{}/fdinfo", pid)) {
+        for entry in dir_entries.flatten() {
+            fd_count += 1;
+            if let Ok(info) = std::fs::read_to_string(entry.path())
+                && let Some(ino) = parse_fdinfo_ino(&info)
+            {
+                unique_inodes.insert(ino);
+            }
+        }
+    }
+    (fd_count, unique_inodes.len())
+}
+
 pub async fn monitor_io_usage(
     json_output: &bool,
     http: &bool,
@@ -169,6 +196,7 @@ pub async fn monitor_io_usage(
         // sharing the same parent (common: many children of one shell/container-init)
         // cost one /proc/<ppid>/stat read instead of N when --verbose is set.
         let mut parent_comm_cache: HashMap<u32, String> = HashMap::new();
+        let pid_set: Option<HashSet<u32>> = pid_list.as_ref().map(|p| p.iter().copied().collect());
 
         let all_processes = match procfs::process::all_processes() {
             Ok(procs) => procs,
@@ -188,7 +216,7 @@ pub async fn monitor_io_usage(
 
             let pid = proc.pid();
 
-            if let Some(pids) = pid_list
+            if let Some(pids) = &pid_set
                 && !pids.contains(&(pid as u32))
             {
                 continue;
@@ -204,25 +232,13 @@ pub async fn monitor_io_usage(
                 Err(_) => continue,
             };
 
-            let fd_path = format!("/proc/{}/fd", pid);
-            let mut unique_inodes = HashSet::new();
-            let mut fd_count = 0;
-
-            if let Ok(dir_entries) = std::fs::read_dir(&fd_path) {
-                for entry in dir_entries.flatten() {
-                    fd_count += 1;
-
-                    if let Ok(metadata) = entry.metadata() {
-                        unique_inodes.insert(metadata.ino());
-                    }
-                }
-            }
+            let (fd_count, unique_inodes) = count_fds_and_inodes(pid);
 
             if io.read_bytes == 0
                 && io.write_bytes == 0
                 && io.syscr == 0
                 && io.syscw == 0
-                && unique_inodes.is_empty()
+                && unique_inodes == 0
             {
                 continue;
             }
@@ -270,7 +286,7 @@ pub async fn monitor_io_usage(
                 read_bytes: io.read_bytes,
                 write_bytes: io.write_bytes,
                 open_fds: fd_count,
-                unique_inodes: unique_inodes.len(),
+                unique_inodes,
             });
         }
 

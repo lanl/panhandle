@@ -10,7 +10,7 @@ use aya_ebpf::{
         bpf_ktime_get_boot_ns, bpf_probe_read_user, bpf_probe_read_user_str_bytes,
     },
     macros::{map, tracepoint},
-    maps::{HashMap, RingBuf},
+    maps::{HashMap, PerCpuArray, RingBuf},
     programs::TracePointContext,
 };
 use aya_log_ebpf::{debug, warn};
@@ -20,9 +20,26 @@ mod network_bound;
 mod shell_entry;
 mod socket;
 
-// 1 MiB: ExecveEvent is ~11KB, so this comfortably buffers bursts of execve activity
+// 8 MiB: ExecveEvent is ~11KB, so this holds about 740 events - enough for a burst such
+// as a build or a job array starting while userspace catches up
 #[map(name = "panhandle_execve_events")]
-static PANHANDLE_EVENTS: RingBuf = RingBuf::with_byte_size(1 << 20, 0);
+static PANHANDLE_EVENTS: RingBuf = RingBuf::with_byte_size(8 << 20, 0);
+
+/// Events dropped because a ring buffer was full, indexed by DROP_*, summed across CPUs
+/// and reported by userspace. Per-CPU because the eBPF target has no atomics for a
+/// shared counter; at 5 x u64 that's 40 bytes per CPU (10 KiB on a 256-CPU node).
+#[map(name = "ring_drops")]
+static RING_DROPS: PerCpuArray<u64> = PerCpuArray::with_max_entries(DROP_COUNTERS, 0);
+
+/// Count one event dropped from the ring buffer `index` (a DROP_* constant).
+#[inline(always)]
+pub fn count_drop(index: u32) {
+    if let Some(count) = RING_DROPS.get_ptr_mut(index) {
+        // SAFETY: this CPU's slot, and the program can't be preempted on it
+        unsafe { *count += 1 };
+    }
+}
+
 #[map(name = "uid_options")]
 static UID_OPTIONS: HashMap<u32, u32> = HashMap::<u32, u32>::with_max_entries(4, 0);
 #[map(name = "uid_include_list")]
@@ -31,19 +48,45 @@ static UID_INCLUDE_LIST: HashMap<u32, [u32; UID_COUNT]> =
 
 #[tracepoint]
 pub fn panhandle(ctx: TracePointContext) -> u32 {
-    match try_panhandle(ctx) {
+    // Read the tracepoint data into our SysEnterExecve struct.
+    // SAFETY: this is defined per the kernel docs and may change by version but seems to be pretty stable
+    // kernel-specific docs (RHEL path) /sys/kernel/debug/tracing/events/syscalls/sys_enter_execve/format
+    let Ok(data) = (unsafe { ctx.read_at::<SysEnterExecve>(0) }) else {
+        return 0;
+    };
+    match try_panhandle(&ctx, data.command, data.argv, data.envp) {
         Ok(ret) => ret,
         Err(ret) => ret as u32,
     }
 }
 
-fn try_panhandle(ctx: TracePointContext) -> Result<u32, i64> {
+// execveat (and fexecve, which glibc implements with it) starts programs too; its
+// filename is relative to the fd argument, or empty with AT_EMPTY_PATH
+#[tracepoint]
+pub fn panhandle_execveat(ctx: TracePointContext) -> u32 {
+    // SAFETY: as above, from sys_enter_execveat/format
+    let Ok(data) = (unsafe { ctx.read_at::<SysEnterExecveat>(0) }) else {
+        return 0;
+    };
+    match try_panhandle(&ctx, data.filename, data.argv, data.envp) {
+        Ok(ret) => ret,
+        Err(ret) => ret as u32,
+    }
+}
+
+#[inline(always)]
+fn try_panhandle(
+    ctx: &TracePointContext,
+    filename_ptr: *const u8,
+    argv_ptr: *const *const u8,
+    envp_ptr: *const *const u8,
+) -> Result<u32, i64> {
     let initial_uid = bpf_get_current_uid_gid() as u32;
 
     // skip event if the uid is not in the range of UIDs
     if exclude_uid(initial_uid, &UID_OPTIONS) {
         debug!(
-            &ctx,
+            ctx,
             "execve: skipping, uid {} excluded by range filter", initial_uid
         );
         return Ok(0);
@@ -62,7 +105,7 @@ fn try_panhandle(ctx: TracePointContext) -> Result<u32, i64> {
         let shell_bool: bool = check_shells(command);
         if !shell_bool {
             // this is *probably* not an shell
-            debug!(&ctx, "execve: skipping, comm does not match shell filter");
+            debug!(ctx, "execve: skipping, comm does not match shell filter");
             return Ok(0);
         }
     }
@@ -73,19 +116,11 @@ fn try_panhandle(ctx: TracePointContext) -> Result<u32, i64> {
         && !check_uid_in_uidarray(&initial_uid, &UID_INCLUDE_LIST)
     {
         debug!(
-            &ctx,
+            ctx,
             "execve: skipping, uid {} not in include list", initial_uid
         );
         return Ok(0);
     }
-
-    // Read the tracepoint data into our SysEnterExecve struct.
-    // SAFETY: this is defined per the kernel docs and may change by version but seems to be pretty stable
-    // kernel-specific docs (RHEL path) /sys/kernel/debug/tracing/events/syscalls/sys_enter_execve/format
-    let data: SysEnterExecve = unsafe { ctx.read_at(0).map_err(|_| -1)? };
-    let filename_ptr: *const u8 = data.command;
-    let argv_ptr: *const *const u8 = data.argv;
-    let envp_ptr: *const *const u8 = data.envp;
 
     // iterate over the argv info and copy to struct in the map
     if !argv_ptr.is_null() {
@@ -94,8 +129,9 @@ fn try_panhandle(ctx: TracePointContext) -> Result<u32, i64> {
         let mut entry = match PANHANDLE_EVENTS.reserve::<ExecveEvent>(0) {
             Some(entry) => entry,
             None => {
+                count_drop(DROP_EXECVE);
                 warn!(
-                    &ctx,
+                    ctx,
                     "execve: ring buffer full, dropping event for uid {}", initial_uid
                 );
                 return Ok(0);

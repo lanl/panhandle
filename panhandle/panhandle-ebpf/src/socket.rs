@@ -17,7 +17,9 @@ use aya_ebpf::{
     programs::{BtfTracePointContext, FEntryContext, FExitContext},
 };
 use aya_log_ebpf::warn;
-use panhandle_common::SocketStatsEvent;
+use panhandle_common::{DROP_SOCKET, SocketStatsEvent};
+
+use crate::count_drop;
 
 // Delta events for per-pid socket stats; folded into an accumulator on the userspace side.
 #[map(name = "socket_events")]
@@ -60,7 +62,10 @@ fn try_submit(event: SocketStatsEvent) -> bool {
             entry.submit(0);
             true
         }
-        None => false,
+        None => {
+            count_drop(DROP_SOCKET);
+            false
+        }
     }
 }
 
@@ -197,13 +202,15 @@ fn try_udp_sendmsg(ctx: FExitContext) -> Result<u32, u32> {
     // int udp_sendmsg(struct sock *sk, struct msghdr *msg, size_t len) -> bytes sent, or -errno
     let sent: i32 = ctx.ret().unwrap_or(-1);
 
+    // a failed send (e.g. EAGAIN on a non-blocking socket in a busy loop) carries nothing
+    // to count, and would otherwise put one event per attempt on the ring
+    if sent <= 0 {
+        return Ok(0);
+    }
     let mut event = SocketStatsEvent::new(pid);
     event.udp_sockets_set = 1; // since we don't have the luxury of checking set state, udp_sockets is more like a flag
-
-    if sent > 0 {
-        event.bytes_sent_delta = sent as u64;
-        event.packets_sent_delta = 1;
-    }
+    event.bytes_sent_delta = sent as u64;
+    event.packets_sent_delta = 1;
 
     if !try_submit(event) {
         warn!(

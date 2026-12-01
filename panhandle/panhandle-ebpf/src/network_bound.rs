@@ -5,7 +5,9 @@ use aya_ebpf::{
     programs::{FEntryContext, FExitContext},
 };
 use aya_log_ebpf::warn;
-use panhandle_common::NetWaitEvent;
+use panhandle_common::{DROP_NET_WAIT, NetWaitEvent};
+
+use crate::count_drop;
 
 /// LRU HashMap for tracking TCP/UDP receive start timestamps, one per blocked thread.
 /// Automatically evicts oldest entries when full, preventing leaks from missed exits
@@ -49,7 +51,14 @@ fn record_recv_start(thread_id: u32) {
 // the same pid, since "Network_Wait" is meant to be protocol-agnostic time spent
 // waiting on any socket read; userspace folds both into one accumulator per process.
 fn record_recv_elapsed(ctx: &FExitContext, thread_id: u32, tgid: u32) {
+    // a receive that failed straight away (EAGAIN on a non-blocking socket polled in a
+    // loop) didn't wait for anything; only the start entry needs clearing
+    let received: i32 = ctx.ret().unwrap_or(-1);
     unsafe {
+        if received < 0 {
+            START_TS.remove(&thread_id).ok();
+            return;
+        }
         if let Some(&start) = START_TS.get(&thread_id) {
             let elapsed = bpf_ktime_get_ns() - start;
             match NET_WAIT_EVENTS.reserve::<NetWaitEvent>(0) {
@@ -58,10 +67,13 @@ fn record_recv_elapsed(ctx: &FExitContext, thread_id: u32, tgid: u32) {
                     *ptr = NetWaitEvent::new(tgid, elapsed);
                     entry.submit(0);
                 }
-                None => warn!(
-                    ctx,
-                    "net_wait_events ring buffer full, dropping network wait for pid {}", tgid
-                ),
+                None => {
+                    count_drop(DROP_NET_WAIT);
+                    warn!(
+                        ctx,
+                        "net_wait_events ring buffer full, dropping network wait for pid {}", tgid
+                    )
+                }
             }
             START_TS.remove(&thread_id).ok();
         }

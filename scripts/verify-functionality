@@ -128,6 +128,13 @@ test_validate_comm_too_long() {
     ! sudo "$BIN" --syscalls execve --comm-allow thisnameiswaytoolongforcomm >/dev/null 2>&1
 }
 
+# an allow list without --cgroup would block every unlisted program machine-wide
+test_validate_system_wide_allow_refused() {
+    local log="$WORKDIR/system_wide_allow.log"
+    ! sudo "$BIN" --syscalls execve --comm-allow true >"$log" 2>&1 \
+        && grep -q "allow-system-wide" "$log"
+}
+
 test_validate_missing_config() {
     ! sudo "$BIN" --config "$WORKDIR/does-not-exist.yaml" >/dev/null 2>&1
 }
@@ -164,6 +171,18 @@ test_default_execve_captures_real_event() {
     /bin/true
     wait "$ph_pid" 2>/dev/null
     grep -q '"application":"panhandle"' "$log" && grep -q '"filename":"/bin/true"' "$log"
+}
+
+# execveat (here through a descriptor, as fexecve does) is captured as well as execve
+test_default_execveat_captures_real_event() {
+    local log="$WORKDIR/execveat_event.log"
+    timeout 12 sudo "$BIN" --json --debug >"$log" 2>&1 &
+    local ph_pid=$!
+    wait_monitoring "$log"
+    python3 -c "import os; fd = os.open('/bin/true', os.O_RDONLY); os.execve(fd, ['pnh_fexec_probe'], {})"
+    sleep 1
+    stop_panhandle "$ph_pid"
+    grep -q '"application":"panhandle"' "$log" && grep -q 'pnh_fexec_probe' "$log"
 }
 
 ### --- bash/zsh readline/zle uprobes --- ###
@@ -399,8 +418,7 @@ test_syscalls_warns_when_lsm_inactive() {
     local log="$WORKDIR/syscalls_warn.log"
     timeout 2 sudo "$BIN" --syscalls execve --comm-deny nonexistent_cmm --debug \
         >"$log" 2>&1
-    grep -qi "WARNING.*bpf.*LSM.*not.*active\|WARNING.*never be invoked\|WARNING.*effectively disabled" "$log" \
-        || grep -qi "bpf.*is not in this kernel's active LSM list" "$log"
+    grep -qi "bpf.*LSM, which is not in this kernel's active LSM list" "$log"
 }
 
 ### --- --cgroup: only checks that the LsmCgroup attach itself succeeds without error -  ###
@@ -537,13 +555,15 @@ test_cgroup_deny_execve() {
     ln -sf /bin/true "$WORKDIR/pnh_al_ok"
     local result="$WORKDIR/cg_deny.rc"
     # shellcheck disable=SC2016 # expanded by the inner shell
+    cp /bin/true "$WORKDIR/pnh_dn_real"
     run_in_scratch_cgroup "$result" '
         "$W/pnh_al_ok"; echo denied=$?
-        /bin/true; echo other=$?' \
-        --comm-deny pnh_al_ok
+        /bin/true; echo other=$?
+        exec 3<"$W/pnh_dn_real"; /dev/fd/3; echo via_fd=$?; exec 3<&-' \
+        --comm-deny pnh_al_ok,pnh_dn_real
 
     grep -q "^denied=[1-9]" "$result" && grep -qx "other=0" "$result" \
-        && grep -qx "outside_ok=0" "$result"
+        && grep -q "^via_fd=[1-9]" "$result" && grep -qx "outside_ok=0" "$result"
 }
 
 echo
@@ -554,6 +574,7 @@ check "inverted uid range rejected" test_validate_uid_range_inverted
 check "non-numeric include-uid rejected" test_validate_include_uid_nonnumeric
 check "comm-allow + comm-deny conflict rejected" test_validate_comm_allow_deny_conflict
 check "overlong comm rejected" test_validate_comm_too_long
+check "system-wide --comm-allow refused without --allow-system-wide" test_validate_system_wide_allow_refused
 check "missing config file rejected" test_validate_missing_config
 check "unknown config field rejected" test_validate_config_unknown_field
 check "unsupported config extension rejected" test_validate_config_bad_extension
@@ -563,6 +584,7 @@ echo
 echo "=== Default execve monitor ==="
 check "default execve tracepoint attaches" test_default_execve_attaches
 check "default execve captures a real event" test_default_execve_captures_real_event
+check "default monitor captures execveat (fexecve) too" test_default_execveat_captures_real_event
 
 echo
 echo "=== Shell monitors ==="
@@ -604,12 +626,12 @@ if grep -q "bpf" /sys/kernel/security/lsm 2>/dev/null; then
 else
     skip "--syscalls execve blocking" "kernel's active LSM stack has no 'bpf' entry (/sys/kernel/security/lsm)"
     skip "--syscalls openat path blocking" "kernel's active LSM stack has no 'bpf' entry (/sys/kernel/security/lsm)"
-    check "--syscalls warns that blocking is a silent no-op on this kernel" test_syscalls_warns_when_lsm_inactive
+    check "--syscalls refuses to start when the bpf LSM is inactive" test_syscalls_warns_when_lsm_inactive
 fi
 check "--cgroup scoped LSM hook attaches without error" test_cgroup_blocking_attaches
 if grep -q "bpf" /sys/kernel/security/lsm 2>/dev/null; then
     check "--cgroup --comm-allow: only listed programs (and interpreters) start, inside the cgroup only" test_cgroup_allow_execve
-    check "--cgroup --comm-deny: the denied program can't start inside the cgroup, can outside" test_cgroup_deny_execve
+    check "--cgroup --comm-deny: the denied program can't start inside the cgroup (also via /dev/fd), can outside" test_cgroup_deny_execve
 else
     skip "--cgroup execve enforcement" "kernel's active LSM stack has no 'bpf' entry (/sys/kernel/security/lsm)"
 fi

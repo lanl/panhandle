@@ -63,6 +63,8 @@ pub struct RawArgs {
 
     /// Report network and socket information, such as open TCP connections, states, and traffic. Specify information polling interval with --poll.
     /// Requires kernel 5.17+ (or a distro kernel with the bpf_get_func_ret helper backported) and kernel BTF.
+    /// Per-process TCP state counts are approximate: state changes made in softirq are counted
+    /// against whichever process was running at the time.
     #[arg(long, global = true)]
     #[serde(default)]
     pub socket: bool,
@@ -147,9 +149,10 @@ pub struct RawArgs {
     pub poll: Option<u32>,
 
     /// Specify a comma separated list of syscalls to be blocked. Provide comm_allow or comm_deny to control which processes are blocked when executing these syscalls.
-    /// Requires "bpf" in the kernel's active LSM list (/sys/kernel/security/lsm) to actually
-    /// enforce anything; otherwise the program loads and attaches without error but the kernel
-    /// never invokes it, and panhandle prints a startup warning instead of blocking silently.
+    /// Requires "bpf" in the kernel's active LSM list (/sys/kernel/security/lsm); without it
+    /// panhandle refuses to start, since the kernel would never invoke the blocking programs.
+    /// panhandle itself and kernel threads are never blocked. Matching is by process name, so it
+    /// is a guard rail rather than a security boundary (see the man page for its limits).
     #[arg(long, value_parser, num_args = 1, value_delimiter = ',', global = true)]
     #[serde(default)]
     pub syscalls: Option<Vec<String>>,
@@ -165,6 +168,7 @@ pub struct RawArgs {
     /// Specify a comma separated list of process names (comm) that will be allowed to execute the syscalls specified in --syscalls.
     /// For execve, the name matched is the program being started (its file name, truncated to 15
     /// characters), not the process starting it; a script also needs its interpreter listed.
+    /// Without --cgroup this applies machine-wide and needs --allow-system-wide.
     /// Maximum 64 process names, 15 characters each.
     #[arg(long, value_parser = validate_comm_length, num_args = 1, value_delimiter = ',', global = true)]
     #[serde(default)]
@@ -172,8 +176,8 @@ pub struct RawArgs {
 
     /// Specify a comma separated list of process names (comm) that will be denied from executing the syscalls specified in --syscalls.
     /// For execve, a listed name is blocked both from being started (matched on the program's file
-    /// name, or a script's interpreter) and from starting other programs.
-    /// Maximum 64 process names, 15 characters each.
+    /// name, or a script's interpreter) and from starting other programs, including through a
+    /// file descriptor (/dev/fd/N, fexecve). Maximum 64 process names, 15 characters each.
     #[arg(long, value_parser = validate_comm_length, num_args = 1, value_delimiter = ',', global = true)]
     #[serde(default)]
     pub comm_deny: Option<Vec<String>>,
@@ -184,6 +188,13 @@ pub struct RawArgs {
     /// LSM list to actually enforce anything.
     #[arg(long, value_name = "PATH", global = true)]
     pub cgroup: Option<std::path::PathBuf>,
+
+    /// Confirm that --comm-allow without --cgroup should apply to the whole machine. An
+    /// allow list blocks every program not on it, including system services and login
+    /// shells, so panhandle refuses to start one system-wide unless this is given.
+    #[arg(long, global = true)]
+    #[serde(default)]
+    pub allow_system_wide: bool,
 }
 
 // output parent command with syslog, http, and file subcommands
@@ -307,6 +318,9 @@ pub struct ConfigArgs {
     pub comm_deny: Option<Vec<String>>,
 
     pub cgroup: Option<std::path::PathBuf>,
+
+    #[serde(default)]
+    pub allow_system_wide: bool,
 }
 
 #[derive(Debug, Deserialize, Clone, PartialEq)]
@@ -387,6 +401,7 @@ impl From<ConfigArgs> for RawArgs {
             comm_allow: cfg.comm_allow,
             comm_deny: cfg.comm_deny,
             cgroup: cfg.cgroup,
+            allow_system_wide: cfg.allow_system_wide,
             // output subcommand
             output,
             config: None,
@@ -538,6 +553,7 @@ pub async fn merge_args(cli_args: RawArgs, config_args: ConfigArgs) -> RawArgs {
     final_args.memory = cli_args.memory || config_args.memory;
     final_args.io = cli_args.io || config_args.io;
     final_args.bound = cli_args.bound || config_args.bound;
+    final_args.allow_system_wide = cli_args.allow_system_wide || config_args.allow_system_wide;
 
     // Override non-bools with CLI args if present
     if cli_args.exclude_min_uid.is_some() {
@@ -728,6 +744,26 @@ pub fn validate_no_empty_entries(option: &str, entries: &[String]) -> Result<(),
     }
 }
 
+/// Refuse a system-wide allow list unless confirmed with --allow-system-wide: every
+/// program not on it, system services included, could no longer be started (execve) or
+/// open files (open/openat/creat).
+pub fn validate_system_wide_allow(args: &RawArgs) -> Result<(), String> {
+    let allow_list = args
+        .comm_allow
+        .as_ref()
+        .is_some_and(|list| !list.is_empty());
+    if args.syscalls.is_some() && allow_list && args.cgroup.is_none() && !args.allow_system_wide {
+        Err(
+            "--comm-allow without --cgroup blocks every program not on the list across the \
+             whole machine, including system services and login shells. Scope it with \
+             --cgroup <PATH>, or pass --allow-system-wide to confirm."
+                .to_string(),
+        )
+    } else {
+        Ok(())
+    }
+}
+
 /// Options that only take effect together with --syscalls and were given without it.
 pub fn blocking_options_without_syscalls(args: &RawArgs) -> Vec<&'static str> {
     if args.syscalls.is_some() {
@@ -745,6 +781,9 @@ pub fn blocking_options_without_syscalls(args: &RawArgs) -> Vec<&'static str> {
     }
     if args.block_paths.is_some() {
         unused.push("--block-paths");
+    }
+    if args.allow_system_wide {
+        unused.push("--allow-system-wide");
     }
     unused
 }

@@ -19,7 +19,6 @@ fn test_constants() {
     assert_eq!(NO_LIST, 0);
     assert_eq!(DENY_LIST, 1);
     assert_eq!(ALLOW_LIST, 2);
-    assert_eq!(LIST_MODE, 255);
 }
 
 #[test]
@@ -75,6 +74,27 @@ fn test_socket_stats_event_layout() {
     // number to match, since silently accepting a new padding layout defeats the
     // point of this guard.
     assert_eq!(size_of::<SocketStatsEvent>(), 64);
+    assert_eq!(offset_of!(SocketStatsEvent, _pad), 25);
+    assert_eq!(offset_of!(SocketStatsEvent, bytes_sent_delta), 32);
+}
+
+#[test]
+fn test_net_wait_event_layout() {
+    // explicit padding: no implicit (uninitialized) bytes before elapsed_ns
+    assert_eq!(size_of::<NetWaitEvent>(), 16);
+    assert_eq!(offset_of!(NetWaitEvent, elapsed_ns), 8);
+    assert_eq!(NetWaitEvent::new(1, 2)._pad, 0);
+}
+
+#[test]
+fn test_c_str() {
+    assert_eq!(c_str(b"abc\0stale"), "abc");
+    assert_eq!(c_str(b"no-nul"), "no-nul");
+    assert_eq!(c_str(b"\0"), "");
+    // stops at the first invalid byte instead of blanking the whole field
+    assert_eq!(c_str(b"ok\xffbad\0"), "ok");
+    // a multi-byte char cut off at the buffer end
+    assert_eq!(c_str("ab\u{e9}".as_bytes()[..3].as_ref()), "ab");
 }
 
 #[test]
@@ -96,4 +116,16 @@ fn test_filename_offset_matches_sys_enter_execve_layout() {
         FILENAME_OFFSET,
         "FILENAME_OFFSET must match SysEnterExecve::command's actual offset"
     );
+}
+
+#[test]
+fn test_sys_enter_execveat_layout() {
+    // matches /sys/kernel/tracing/events/syscalls/sys_enter_execveat/format
+    assert_eq!(offset_of!(SysEnterExecveat, fd), 16);
+    assert_eq!(offset_of!(SysEnterExecveat, filename), 24);
+    assert_eq!(offset_of!(SysEnterExecveat, argv), 32);
+    assert_eq!(offset_of!(SysEnterExecveat, envp), 40);
+    assert_eq!(offset_of!(SysEnterExecveat, flags), 48);
+    // execve's own filename is at the same offset
+    assert_eq!(offset_of!(SysEnterExecve, command), 16);
 }

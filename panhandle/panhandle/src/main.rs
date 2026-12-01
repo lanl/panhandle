@@ -38,8 +38,8 @@ mod unit_tests;
 use helpers::{
     OUTPUT_QUEUE_CAPACITY, OutputSinks, consume_execve_ebpf_map, consume_shell_ebpf_map,
     consume_socket_stats_ebpf_map, effective_include_uid, get_canonical_executable_list,
-    redact_url_credentials, resolve_comm_list_mode, spawn_output_worker, validate_count,
-    validate_syslog, validate_url,
+    monitor_ring_drops, redact_url_credentials, resolve_comm_list_mode, spawn_output_worker,
+    validate_count, validate_syslog, validate_url,
 };
 use input_configs::*;
 use monitor_cpu_usage::*;
@@ -210,6 +210,10 @@ fn validate_args_or_exit(args: &RawArgs) {
                     process::exit(1);
                 }
             }
+        }
+        if let Err(e) = validate_system_wide_allow(args) {
+            eprintln!("{}", e);
+            process::exit(1);
         }
     }
 }
@@ -446,7 +450,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         bprm_offsets: blocks(&["execve"]),
     };
 
-    let loaded_ebpf = ebpf_loader::load_ebpf(args.debug, &panhandle_uid_config, btf_needs)?;
+    // already validated by validate_args_or_exit
+    let list_mode = match &args.syscalls {
+        Some(_) => resolve_comm_list_mode(&args.comm_deny, &args.comm_allow)
+            .map(|(mode, _)| mode)
+            .unwrap_or(NO_LIST),
+        None => NO_LIST,
+    };
+    let loaded_ebpf =
+        ebpf_loader::load_ebpf(args.debug, &panhandle_uid_config, btf_needs, list_mode)?;
     let mut ebpf = loaded_ebpf.ebpf;
     let shared_btf = loaded_ebpf.btf;
 
@@ -1016,6 +1028,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // program were already populated by ebpf_loader::load_ebpf above
         ebpf_loader::attach_tracepoint(&mut ebpf, "panhandle", "syscalls", "sys_enter_execve")?;
         debug!("attached eBPF tracepoint 'syscalls:sys_enter_execve'");
+        // execveat (and glibc's fexecve) starts programs too, sharing the same ring buffer
+        ebpf_loader::attach_tracepoint(
+            &mut ebpf,
+            "panhandle_execveat",
+            "syscalls",
+            "sys_enter_execveat",
+        )?;
+        debug!("attached eBPF tracepoint 'syscalls:sys_enter_execveat'");
 
         // Process events from the ring buffer
         let async_fd =
@@ -1036,6 +1056,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             )),
         ));
     }
+    // report events the kernel had to drop because a ring buffer was full; the map is
+    // taken only now, after every program that counts into it is loaded
+    let ring_drops = ebpf_loader::take_per_cpu_array(&mut ebpf, "ring_drops")?;
+    consumer_handles.push((
+        "ring drop monitor",
+        tokio::task::spawn(monitor_ring_drops(
+            ring_drops,
+            hostname.clone(),
+            args.json,
+            output_queue.clone(),
+        )),
+    ));
     // every BTF-based program is attached by now; free the parsed kernel BTF instead of
     // holding it for the daemon's lifetime
     drop(shared_btf);

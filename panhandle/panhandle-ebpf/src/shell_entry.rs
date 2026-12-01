@@ -11,9 +11,9 @@ use aya_ebpf::{
     programs::RetProbeContext,
 };
 use aya_log_ebpf::{debug, warn};
-use panhandle_common::{Readline, UID_COUNT, UID_OPT_INCLUDE_ENABLED};
+use panhandle_common::{DROP_READLINE, DROP_ZLENTRY, Readline, UID_COUNT, UID_OPT_INCLUDE_ENABLED};
 
-use crate::{check_uid_in_uidarray, exclude_uid, get_bool};
+use crate::{check_uid_in_uidarray, count_drop, exclude_uid, get_bool};
 /// Shared implementation for capturing shell command-line entries via libreadline's
 /// (bash) or zle's (zsh) teardown hooks. Both shells need their own top-level
 /// `#[uretprobe]` function (each is attached to a different target binary/symbol), but
@@ -44,6 +44,7 @@ pub fn readline(ctx: RetProbeContext) -> u32 {
         &READLINE_EVENTS,
         &READLINE_UID_OPTIONS,
         &READLINE_UID_INCLUDE_LIST,
+        DROP_READLINE,
     ) {
         Ok(ret) => ret,
         Err(ret) => ret as u32,
@@ -58,6 +59,7 @@ pub fn zlentry(ctx: RetProbeContext) -> u32 {
         &ZLENTRY_EVENTS,
         &ZLENTRY_UID_OPTIONS,
         &ZLENTRY_UID_INCLUDE_LIST,
+        DROP_ZLENTRY,
     ) {
         Ok(ret) => ret,
         Err(ret) => ret as u32,
@@ -71,9 +73,13 @@ fn try_shell_entry(
     events: &RingBuf,
     uid_options: &HashMap<u32, u32>,
     uid_include_list: &HashMap<u32, [u32; UID_COUNT]>,
+    drop_index: u32,
 ) -> Result<u32, i64> {
-    // get the pointer to this event
+    // get the pointer to this event; NULL at end of input (Ctrl-D), which isn't a command
     let ret_ptr: *const u8 = ctx.ret();
+    if ret_ptr.is_null() {
+        return Ok(0);
+    }
     let initial_uid: u32 = bpf_get_current_uid_gid() as u32;
 
     // skip event if the uid is not in the range of UIDs
@@ -102,6 +108,7 @@ fn try_shell_entry(
     let mut entry = match events.reserve::<Readline>(0) {
         Some(entry) => entry,
         None => {
+            count_drop(drop_index);
             warn!(
                 ctx,
                 "{}: ring buffer full, dropping event for uid {}", name, initial_uid

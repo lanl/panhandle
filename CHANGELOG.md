@@ -30,6 +30,74 @@
   plausible.
 - Dependencies updated to the latest releases (tokio 1.54, clap 4.6.10,
   reqwest 0.13.5, ...), and bpf-linker to 0.13.0.
+- Blocking (`--syscalls`):
+  - Fixed: 64 `--comm-allow`/`--comm-deny` names (the documented maximum)
+    failed at startup, because the list mode used a 65th map entry. The mode
+    is now a load-time setting.
+  - Fixed: a program started through a file descriptor (`/dev/fd/N`,
+    `fexecve`, a memfd) got around `--comm-deny`. The name of the file
+    actually run is now checked too.
+  - Execve paths too long to find the program's name now fail closed in
+    both modes.
+  - Processes are matched on their main thread's name, so io_uring workers
+    and renamed threads match their process's entry.
+  - The kernel's own open of a program being started no longer counts as an
+    open, so open blocking doesn't also stop a process starting programs.
+  - panhandle itself and kernel threads are never blocked.
+  - panhandle refuses to start when the "bpf" LSM is inactive (it used to
+    warn and run with blocking disabled), with a separate message when the
+    LSM list can't be read.
+  - `--comm-allow` without `--cgroup` now needs the new
+    `--allow-system-wide` flag.
+  - A `--block-paths` entry whose resolved path is over 255 bytes is
+    rejected instead of being silently cut.
+  - The man page documents what name-based matching can't catch.
+- Monitoring:
+  - The default execve monitor also captures `execveat` (and `fexecve`).
+  - The execve ring buffer grew from 1 MiB to 8 MiB. Every ring buffer now
+    counts events dropped because it was full, and panhandle reports new
+    drops at most every 10 seconds.
+  - Failed UDP sends, failed receives and empty (Ctrl-D) shell lines no
+    longer produce events.
+  - Socket and network-wait events have explicit, zeroed padding.
+- Output:
+  - Text output stops at the first NUL in each field, and invalid UTF-8 no
+    longer blanks a field.
+  - HTTP and syslog sends go through a background queue of 1024 events, so
+    a slow destination can't make the kernel drop events. Events dropped
+    when the queue is full are counted and reported, and the queue is
+    flushed for up to 5 seconds on shutdown.
+  - Syslog keeps one connection open and reconnects with backoff. UDP
+    messages are cut at 1800 bytes.
+  - HTTP treats any non-2xx response as a failure, and retries connection
+    errors, timeouts and 5xx twice.
+  - Usernames are cached (4096 entries, 5-minute expiry).
+  - SIGTERM (`systemctl stop`) shuts down cleanly. panhandle exits with an
+    error if any monitor or consumer task stops unexpectedly.
+  - New log files are created with mode 0600 and never through a symlink.
+  - `--verbose` masks credentials in HTTP URLs.
+- Config:
+  - Fixed: an unreadable config file was parsed as if its error message
+    were its contents.
+  - `syslog:` with no value means the local syslog.
+  - An empty `include_uid` counts as unset.
+  - Empty list entries are rejected.
+  - Blocking options given without `--syscalls` produce a warning.
+  - The 20-path `--executables` limit no longer counts the paths panhandle
+    adds for symlinks.
+- Resource monitors:
+  - Fixed: CPU time could overflow on long-running processes.
+  - CPU % uses the measured time between samples. A process's first sample
+    no longer counts towards its average or maximum.
+  - Fixed: GPU `gpu_id` reported utilisation instead of the device index.
+    A failing GPU query no longer crashes panhandle, and each process is
+    reported once per poll.
+  - Major faults are reported per poll instead of as a lifetime total.
+  - `--io` counts unique files by inode.
+  - A reused PID no longer inherits the previous process's history.
+  - Socket tables are read once per network namespace.
+  - Every per-process table is pruned after each successful scan and
+    capped, so memory stays bounded however long panhandle runs.
 
 ## v1.0.25
 

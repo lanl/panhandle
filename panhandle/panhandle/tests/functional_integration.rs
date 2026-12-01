@@ -1374,6 +1374,11 @@ fn matrix_rejected_inputs() {
             vec!["Invalid syslog argument"],
         ),
         (
+            "system-wide allow list without --allow-system-wide",
+            vec![texts("syscalls", &["execve"]), texts("comm_allow", &["a"])],
+            vec!["pass --allow-system-wide to confirm"],
+        ),
+        (
             "missing cgroup path",
             vec![
                 texts("syscalls", &["execve"]),

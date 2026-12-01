@@ -22,8 +22,16 @@ pub struct BtfNeeds {
     pub programs: bool,
     /// open/openat/creat blocking needs struct file's f_path offset
     pub file_f_path_offset: bool,
-    /// execve blocking needs struct linux_binprm's filename/interp offsets
+    /// execve blocking needs struct linux_binprm's filename/interp/file offsets and the
+    /// path -> dentry -> name chain to a file's name
     pub bprm_offsets: bool,
+}
+
+impl BtfNeeds {
+    /// Any LSM blocking program will be loaded; these all read task_struct fields
+    fn blocking(&self) -> bool {
+        self.file_f_path_offset || self.bprm_offsets
+    }
 }
 
 /// Loaded eBPF programs and maps
@@ -40,11 +48,14 @@ pub struct LoadedEbpf {
 /// bytes give the parsed `Btf` returned for attaching BTF-based programs and, for
 /// open/openat/creat blocking, `struct file`'s `f_path` offset - injected as the
 /// `FILE_F_PATH_OFFSET` load-time global (left at 0 otherwise; the open-blocking
-/// programs are then never loaded, so it's never used).
+/// programs are then never loaded, so it's never used). The other blocking offsets are
+/// injected the same way, along with `list_mode` (NO_LIST/DENY_LIST/ALLOW_LIST) and
+/// panhandle's own process id, which blocking always exempts.
 pub fn load_ebpf(
     debug: bool,
     uid_config: &PanhandleConfig,
     btf_needs: BtfNeeds,
+    list_mode: u8,
 ) -> Result<LoadedEbpf> {
     let ebpf_bytes = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/panhandle"));
 
@@ -86,6 +97,40 @@ pub fn load_ebpf(
         "interp",
         "--syscalls execve",
     )?;
+    let bprm_file_offset = kernel_offset(
+        btf_needs.bprm_offsets,
+        "linux_binprm",
+        "file",
+        "--syscalls execve",
+    )?;
+    // execve blocking reads the exec'd file's name through its f_path too
+    let file_f_path_offset = if btf_needs.bprm_offsets && !btf_needs.file_f_path_offset {
+        kernel_offset(true, "file", "f_path", "--syscalls execve")?
+    } else {
+        file_f_path_offset
+    };
+    let mut name_offsets = [0u32; 3];
+    for (slot, (strukt, member)) in
+        name_offsets
+            .iter_mut()
+            .zip([("path", "dentry"), ("dentry", "d_name"), ("qstr", "name")])
+    {
+        *slot = kernel_offset(btf_needs.bprm_offsets, strukt, member, "--syscalls execve")?;
+    }
+    let file_f_mode_offset = kernel_offset(
+        btf_needs.file_f_path_offset,
+        "file",
+        "f_mode",
+        open_blocking,
+    )?;
+    let blocking = "--syscalls";
+    let mut task_offsets = [0u32; 3];
+    for (slot, member) in task_offsets
+        .iter_mut()
+        .zip(["flags", "group_leader", "comm"])
+    {
+        *slot = kernel_offset(btf_needs.blocking(), "task_struct", member, blocking)?;
+    }
     let btf = if btf_needs.programs {
         btf_bytes
             .as_deref()
@@ -95,11 +140,22 @@ pub fn load_ebpf(
     };
     drop(btf_bytes);
 
+    let panhandle_tgid = std::process::id();
     let mut ebpf = {
         let mut loader = EbpfLoader::new();
         loader.override_global("FILE_F_PATH_OFFSET", &file_f_path_offset, true);
         loader.override_global("BPRM_FILENAME_OFFSET", &bprm_filename_offset, true);
         loader.override_global("BPRM_INTERP_OFFSET", &bprm_interp_offset, true);
+        loader.override_global("BPRM_FILE_OFFSET", &bprm_file_offset, true);
+        loader.override_global("PATH_DENTRY_OFFSET", &name_offsets[0], true);
+        loader.override_global("DENTRY_D_NAME_OFFSET", &name_offsets[1], true);
+        loader.override_global("QSTR_NAME_OFFSET", &name_offsets[2], true);
+        loader.override_global("FILE_F_MODE_OFFSET", &file_f_mode_offset, true);
+        loader.override_global("TASK_FLAGS_OFFSET", &task_offsets[0], true);
+        loader.override_global("TASK_GROUP_LEADER_OFFSET", &task_offsets[1], true);
+        loader.override_global("TASK_COMM_OFFSET", &task_offsets[2], true);
+        loader.override_global("PANHANDLE_TGID", &panhandle_tgid, true);
+        loader.override_global("LIST_MODE", &list_mode, true);
         // aya only parses target BTF itself for objects with CO-RE relocations; hand it
         // ours so that never means a second parse
         if let Some(btf) = &btf {
@@ -417,6 +473,18 @@ pub fn create_ring_buffer_async_fd(
 
     unsafe { AsyncFd::register_with_interest(ring_buf, Interest::READABLE) }
         .map_err(|e| PanhandleError::AsyncFd(e.to_string()))
+}
+
+/// Take a per-CPU array map (e.g. `ring_drops`) out of the eBPF object, to move into a
+/// task. Like `get_hash_map`, only once every program using it is loaded.
+pub fn take_per_cpu_array<V: aya::Pod>(
+    ebpf: &mut aya::Ebpf,
+    map_name: &str,
+) -> Result<aya::maps::PerCpuArray<aya::maps::MapData, V>> {
+    let map = ebpf
+        .take_map(map_name)
+        .ok_or_else(|| PanhandleError::MissingMap(map_name.to_string()))?;
+    aya::maps::PerCpuArray::try_from(map).map_err(PanhandleError::EbpfMap)
 }
 
 /// Get a HashMap from the eBPF maps, taking ownership of it. Only safe to use once no

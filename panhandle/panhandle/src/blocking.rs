@@ -2,18 +2,50 @@ use crate::config::BlockingConfig;
 use crate::ebpf_loader::{attach_lsm_cgroup_hook, attach_lsm_hook, get_hash_map_mut};
 use crate::error::{PanhandleError, Result};
 use aya::{Btf, maps::HashMap};
-use panhandle_common::{LIST_MODE, NO_LIST};
+use panhandle_common::MAX_PATH_LENGTH;
 
-/// Returns true if the "bpf" LSM is present in the kernel's active LSM list
-/// (`/sys/kernel/security/lsm`). A BPF_PROG_TYPE_LSM program can load and
-/// attach successfully via BPF_RAW_TRACEPOINT_OPEN even when this is false
-/// (that call only requires CONFIG_BPF_LSM=y), but the kernel's security
-/// framework will never actually invoke the hook, so blocking silently does
-/// nothing (applies to both system-wide and --cgroup-scoped blocking).
-fn bpf_lsm_active() -> bool {
-    std::fs::read_to_string("/sys/kernel/security/lsm")
-        .map(|contents| lsm_list_contains_bpf(&contents))
-        .unwrap_or(false)
+const LSM_LIST_PATH: &str = "/sys/kernel/security/lsm";
+
+/// Error unless the "bpf" LSM is in the kernel's active LSM list. A BPF_PROG_TYPE_LSM
+/// program loads and attaches successfully via BPF_RAW_TRACEPOINT_OPEN even without it
+/// (that only requires CONFIG_BPF_LSM=y), but the kernel then never invokes the hook,
+/// so blocking would silently do nothing (system-wide and --cgroup-scoped alike).
+fn check_bpf_lsm_active(lsm_list: std::io::Result<String>) -> Result<()> {
+    match lsm_list {
+        Ok(contents) if lsm_list_contains_bpf(&contents) => Ok(()),
+        Ok(contents) => Err(PanhandleError::KernelNotSupported(format!(
+            "--syscalls needs the \"bpf\" LSM, which is not in this kernel's active LSM list \
+             ({LSM_LIST_PATH}: {}), so nothing would actually be blocked. Add \"bpf\" to the \
+             kernel's lsm= boot parameter (or the distro's CONFIG_LSM default) and reboot.",
+            contents.trim()
+        ))),
+        Err(e) => Err(PanhandleError::KernelNotSupported(format!(
+            "--syscalls needs the \"bpf\" LSM, but the active LSM list could not be read \
+             from {LSM_LIST_PATH} ({e}; is securityfs mounted?), so it can't be confirmed \
+             that blocking would be enforced"
+        ))),
+    }
+}
+
+/// The resolved form of a --block-paths entry to store alongside it, if it differs. The
+/// kernel reports an opened file by its resolved path, so a path given through a symlink
+/// (e.g. /bin -> /usr/bin) or relative to the cwd would never match as written. A path
+/// that doesn't exist yet is matched only as written.
+fn resolved_block_path(path: &str) -> Result<Option<String>> {
+    let Ok(resolved) = std::fs::canonicalize(path) else {
+        return Ok(None);
+    };
+    let Some(resolved) = resolved.to_str().map(str::to_owned) else {
+        return Err(PanhandleError::PathValidation(format!(
+            "--block-paths entry {path} resolves to a path that is not valid UTF-8"
+        )));
+    };
+    if resolved.len() > MAX_PATH_LENGTH {
+        return Err(PanhandleError::PathValidation(format!(
+            "--block-paths entry {path} resolves to {resolved}, longer than the {MAX_PATH_LENGTH}-byte limit"
+        )));
+    }
+    Ok(Some(resolved).filter(|r| r != path))
 }
 
 fn lsm_list_contains_bpf(contents: &str) -> bool {
@@ -30,16 +62,7 @@ pub fn setup_syscall_blocking(
         return Ok(());
     }
 
-    if !bpf_lsm_active() {
-        eprintln!(
-            "WARNING: --syscalls requested, but the \"bpf\" LSM is not in this kernel's active \
-             LSM list (/sys/kernel/security/lsm). The BPF_PROG_TYPE_LSM program will load and \
-             attach without error, but the kernel will never invoke it, so NO process will \
-             actually be blocked. Add \"bpf\" to the kernel's lsm= boot parameter (or your \
-             distro's CONFIG_LSM default list) and reboot to enable real enforcement. \
-             Continuing to run with blocking effectively disabled."
-        );
-    }
+    check_bpf_lsm_active(std::fs::read_to_string(LSM_LIST_PATH))?;
 
     let list_type = config.list_type;
 
@@ -56,13 +79,7 @@ pub fn setup_syscall_blocking(
             .map_err(PanhandleError::EbpfMap)?;
     }
 
-    // Insert mode indicator
-    if list_type != NO_LIST {
-        let mode_key = [LIST_MODE; 16];
-        comm_map
-            .insert(&mode_key, &list_type, 0)
-            .map_err(PanhandleError::EbpfMap)?;
-    }
+    // the list mode itself was injected at load time (ebpf_loader::load_ebpf)
 
     // Populate BLOCKED_PATHS map
     let mut path_map: HashMap<_, [u8; 256], u8> = get_hash_map_mut(ebpf, "BLOCKED_PATHS")?;
@@ -74,18 +91,11 @@ pub fn setup_syscall_blocking(
             .map_err(PanhandleError::EbpfMap)?;
     } else {
         for path_str in &config.block_paths {
-            // the kernel reports an opened file by its resolved path, so a path given
-            // through a symlink (e.g. /bin -> /usr/bin) or relative to the cwd would never
-            // match as written; store the resolved form as well when it exists
-            let resolved = std::fs::canonicalize(path_str)
-                .ok()
-                .and_then(|p| p.to_str().map(str::to_owned))
-                .filter(|p| p != path_str);
+            let resolved = resolved_block_path(path_str)?;
             for candidate in std::iter::once(path_str.as_str()).chain(resolved.as_deref()) {
                 let mut path = [0u8; 256];
                 let bytes = candidate.as_bytes();
-                let len = bytes.len().min(255);
-                path[..len].copy_from_slice(&bytes[..len]);
+                path[..bytes.len()].copy_from_slice(bytes);
                 path_map
                     .insert(&path, &1u8, 0)
                     .map_err(PanhandleError::EbpfMap)?;
@@ -138,7 +148,11 @@ fn hooks_for_syscalls(syscalls: &[String]) -> Vec<(&'static str, &'static str, &
 
 #[cfg(test)]
 mod tests {
-    use super::{hooks_for_syscalls, lsm_list_contains_bpf};
+    use panhandle_common::MAX_PATH_LENGTH;
+
+    use super::{
+        check_bpf_lsm_active, hooks_for_syscalls, lsm_list_contains_bpf, resolved_block_path,
+    };
 
     #[test]
     fn open_variants_attach_file_open_once() {
@@ -176,5 +190,61 @@ mod tests {
     #[test]
     fn does_not_match_substring() {
         assert!(!lsm_list_contains_bpf("ebpf,bpfilter"));
+    }
+
+    #[test]
+    fn bpf_lsm_missing_or_unreadable_is_an_error() {
+        assert!(check_bpf_lsm_active(Ok("lockdown,capability,bpf\n".into())).is_ok());
+        let absent = check_bpf_lsm_active(Ok("lockdown,capability,selinux\n".into()))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            absent.contains("not in this kernel's active LSM list"),
+            "{absent}"
+        );
+        assert!(absent.contains("selinux"), "{absent}");
+        let unreadable = check_bpf_lsm_active(Err(std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied,
+        )))
+        .unwrap_err()
+        .to_string();
+        assert!(unreadable.contains("could not be read"), "{unreadable}");
+    }
+
+    #[test]
+    fn resolved_block_paths() {
+        assert_eq!(resolved_block_path("/nonexistent/pnh/x").unwrap(), None);
+        let dir = std::env::temp_dir().join(format!("pnh_resolve_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("target");
+        std::fs::write(&file, b"").unwrap();
+        let canonical = std::fs::canonicalize(&file).unwrap();
+        let canonical = canonical.to_str().unwrap();
+        // already canonical: nothing extra to store
+        assert_eq!(resolved_block_path(canonical).unwrap(), None);
+        let link = dir.join("link");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert_eq!(
+            resolved_block_path(link.to_str().unwrap())
+                .unwrap()
+                .as_deref(),
+            Some(canonical)
+        );
+
+        // a short path through a symlink into a directory whose real path is too long
+        let mut deep = dir.clone();
+        while deep.as_os_str().len() <= MAX_PATH_LENGTH {
+            deep.push("d".repeat(50));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        let short = dir.join("short");
+        let _ = std::fs::remove_file(&short);
+        std::os::unix::fs::symlink(&deep, &short).unwrap();
+        let err = resolved_block_path(short.to_str().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("byte limit"), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

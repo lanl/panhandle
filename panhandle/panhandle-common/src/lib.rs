@@ -20,7 +20,6 @@ pub const FILENAME_OFFSET: usize = 16;
 pub const NO_LIST: u8 = 0;
 pub const DENY_LIST: u8 = 1;
 pub const ALLOW_LIST: u8 = 2;
-pub const LIST_MODE: u8 = 255;
 
 // Process blocking limits
 pub const MAX_PATH_LENGTH: usize = 255;
@@ -36,6 +35,36 @@ pub const UID_OPT_SHELLS: u32 = 0;
 pub const UID_OPT_EXCLUDE_MIN: u32 = 1;
 pub const UID_OPT_EXCLUDE_MAX: u32 = 2;
 pub const UID_OPT_INCLUDE_ENABLED: u32 = 3;
+
+// Indexes into the per-CPU `ring_drops` counter array: events each ring buffer dropped
+// because it was full, summed across CPUs and reported by userspace.
+pub const DROP_EXECVE: u32 = 0;
+pub const DROP_SOCKET: u32 = 1;
+pub const DROP_NET_WAIT: u32 = 2;
+pub const DROP_READLINE: u32 = 3;
+pub const DROP_ZLENTRY: u32 = 4;
+pub const DROP_COUNTERS: u32 = 5;
+/// The ring buffer behind each `ring_drops` index, for reporting.
+pub const DROP_NAMES: [&str; DROP_COUNTERS as usize] = [
+    "execve",
+    "socket",
+    "network wait",
+    "bash readline",
+    "zsh zle",
+];
+
+/// The text of a NUL-terminated, fixed-size buffer: everything before the first NUL
+/// (later bytes may be stale scratch data), up to the first invalid UTF-8 byte, so one
+/// bad byte or a character cut at the buffer end doesn't blank the whole field.
+pub fn c_str(buf: &[u8]) -> &str {
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let bytes = &buf[..end];
+    match core::str::from_utf8(bytes) {
+        Ok(s) => s,
+        // valid_up_to() marks a char boundary, so this can't fail
+        Err(e) => core::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap_or_default(),
+    }
+}
 
 // structs used for consuming or presenting the desired data
 // this readline struct is used by the zlentry and readline methods
@@ -192,6 +221,9 @@ pub struct SocketStatsEvent {
     // Not a delta: UDP is connectionless, so this is a one-way "seen a UDP socket for
     // this pid" flag (1) applied via max(), mirroring NetStats::udp_sockets.
     pub udp_sockets_set: u8,
+    // explicit, zeroed padding (what #[repr(C)] would insert anyway before the u64s), so
+    // no uninitialized bytes are copied into the ring buffer
+    pub _pad: [u8; 7],
     pub bytes_sent_delta: u64,
     pub bytes_recv_delta: u64,
     pub packets_sent_delta: u64,
@@ -220,6 +252,7 @@ impl SocketStatsEvent {
             tcp_time_wait_delta: 0,
             tcp_fin_wait_delta: 0,
             udp_sockets_set: 0,
+            _pad: [0; 7],
             bytes_sent_delta: 0,
             bytes_recv_delta: 0,
             packets_sent_delta: 0,
@@ -240,6 +273,8 @@ impl SocketStatsEvent {
 #[derive(Clone, Copy)]
 pub struct NetWaitEvent {
     pub pid: u32,
+    // explicit, zeroed padding before the u64 (see SocketStatsEvent::_pad)
+    pub _pad: u32,
     pub elapsed_ns: u64,
 }
 
@@ -256,7 +291,11 @@ impl NetWaitEvent {
     /// assert_eq!(event.elapsed_ns, 5_000_000);
     /// ```
     pub const fn new(pid: u32, elapsed_ns: u64) -> Self {
-        Self { pid, elapsed_ns }
+        Self {
+            pid,
+            _pad: 0,
+            elapsed_ns,
+        }
     }
 }
 
@@ -274,6 +313,25 @@ pub struct SysEnterExecve {
     pub command: *const u8,
     pub argv: *const *const u8,
     pub envp: *const *const u8,
+}
+
+/// sys_enter_execveat's tracepoint record: the common header, then each syscall argument
+/// in an 8-byte slot (fd, filename, argv, envp, flags) from offset 16.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct SysEnterExecveat {
+    pub common_type: u16,
+    pub common_flags: u8,
+    pub common_preempt_count: u8,
+    pub common_pid: i32,
+    // __syscall_nr, at 8 or - on kernels that add common_preempt_lazy_count, such as
+    // RHEL 9's - at 12; not needed, so left as opaque bytes
+    pub _syscall_nr: [u8; 8],
+    pub fd: i64,
+    pub filename: *const u8,
+    pub argv: *const *const u8,
+    pub envp: *const *const u8,
+    pub flags: i64,
 }
 
 #[repr(C)]
@@ -335,14 +393,8 @@ impl core::fmt::Display for Readline {
         write!(
             f,
             "entry: {}, command: {}, uid: {}, pid: {}, gid: {}, tgid: {}",
-            core::str::from_utf8(&self.entry)
-                .unwrap_or_default()
-                .trim_end_matches("\0")
-                .trim(),
-            core::str::from_utf8(&self.command)
-                .unwrap_or_default()
-                .trim_end_matches("\0")
-                .trim(),
+            c_str(&self.entry).trim(),
+            c_str(&self.command).trim(),
             self.uid,
             self.pid,
             self.gid,
@@ -358,14 +410,8 @@ impl core::fmt::Debug for ExecveEvent {
         write!(
             f,
             "{{\"filename\": \"{}\", \"command\": \"{}\", \"uid\": \"{}\", \"pid\": \"{}\", \"gid\": \"{}\", \"tgid\": \"{}\", ",
-            core::str::from_utf8(&self.filename)
-                .unwrap_or_default()
-                .trim_end_matches('\0')
-                .trim(),
-            core::str::from_utf8(&self.command)
-                .unwrap_or_default()
-                .trim_end_matches('\0')
-                .trim(),
+            c_str(&self.filename).trim(),
+            c_str(&self.command).trim(),
             self.uid,
             self.pid,
             self.gid,
@@ -375,10 +421,7 @@ impl core::fmt::Debug for ExecveEvent {
         write!(f, "\"args\": [")?;
         let mut first = true;
         for arg in &self.argv {
-            let arg = core::str::from_utf8(arg)
-                .unwrap_or_default()
-                .trim_end_matches('\0')
-                .trim();
+            let arg = c_str(arg).trim();
             if arg.is_empty() || arg.starts_with('\0') {
                 break;
             }
@@ -391,10 +434,7 @@ impl core::fmt::Debug for ExecveEvent {
         write!(f, "], \"envs\": [")?;
         let mut first = true;
         for env in &self.envp {
-            let env = core::str::from_utf8(env)
-                .unwrap_or_default()
-                .trim_end_matches('\0')
-                .trim();
+            let env = c_str(env).trim();
             if env.is_empty() || env.starts_with('\0') {
                 break;
             }
@@ -415,14 +455,8 @@ impl core::fmt::Display for ExecveEvent {
         write!(
             f,
             "filename: {}, command: {}, uid: {}, pid: {}, gid: {}, tgid: {}, ",
-            core::str::from_utf8(&self.filename)
-                .unwrap_or_default()
-                .trim_end_matches('\0')
-                .trim(),
-            core::str::from_utf8(&self.command)
-                .unwrap_or_default()
-                .trim_end_matches('\0')
-                .trim(),
+            c_str(&self.filename).trim(),
+            c_str(&self.command).trim(),
             self.uid,
             self.pid,
             self.gid,
@@ -430,20 +464,14 @@ impl core::fmt::Display for ExecveEvent {
         )?;
         write!(f, "args: [")?;
         for arg in &self.argv {
-            let arg = core::str::from_utf8(arg)
-                .unwrap_or_default()
-                .trim_end_matches('\0')
-                .trim();
+            let arg = c_str(arg).trim();
             if !arg.is_empty() && !arg.starts_with('\0') {
                 write!(f, "{arg},")?;
             }
         }
         write!(f, "], envs: [")?;
         for env in &self.envp {
-            let env = core::str::from_utf8(env)
-                .unwrap_or_default()
-                .trim_end_matches('\0')
-                .trim();
+            let env = c_str(env).trim();
             if !env.is_empty() && !env.starts_with('\0') {
                 write!(f, "{env},")?;
             }

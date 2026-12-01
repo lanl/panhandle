@@ -56,7 +56,7 @@ Monitor events from the execve syscall. This is the program default if no other 
 Output execve syscall events only from the shells: bash, tcsh, & zsh. This does not effect the output of the bash or zsh options.
 .TP
 \fB--socket\fP
-Report network and socket information, such as open TCP connections, states, and traffic. Specify information polling interval with --poll. Requires kernel 5.17+ (or a distro kernel with the bpf_get_func_ret helper backported) and kernel BTF.
+Report network and socket information, such as open TCP connections, states, and traffic. Specify information polling interval with --poll. Requires kernel 5.17+ (or a distro kernel with the bpf_get_func_ret helper backported) and kernel BTF. TCP state changes the kernel makes outside the process (in softirq, e.g. a connection completing or a peer closing it) are counted against whichever process was running on that CPU at the time, so per-process TCP state counts are approximate; byte and packet counts are attributed to the process that sent or received them.
 .TP
 \fB--cpu\fP
 Receive a report of CPU usage over time. Filter by pid using --pid-list. Specify information polling interval with --poll.
@@ -87,9 +87,9 @@ Polling interval in seconds that specifies the frequency of information returned
 .TP
 \fB--syscalls\fI <SYSCALLS>\fR
 Specify a comma separated list of syscalls to be blocked. Provide comm_allow or comm_deny to control which processes are blocked when executing these syscalls.
-Requires "bpf" in the kernel's active LSM list (/sys/kernel/security/lsm) to actually enforce
-anything; otherwise the program loads and attaches without error but the kernel never invokes
-it, and panhandle prints a startup warning instead of blocking silently.
+Requires "bpf" in the kernel's active LSM list (/sys/kernel/security/lsm); without it the kernel
+would never invoke the blocking programs, so panhandle refuses to start (and says so separately
+if that list can't be read). panhandle itself and kernel threads are never blocked.
 .TP
 \fB--block-paths\fI <FILEPATHS>\fR
 Specify a comma separated list of file paths to be blocked when blocking processes using --syscalls. Provide comm_allow or comm_deny to control which processes are blocked. Paths are matched on the file actually opened, so symlinks in a path (e.g. /bin -> /usr/bin) are resolved at startup; a path that does not exist yet is matched as written. Maximum 64 paths.
@@ -100,14 +100,21 @@ Specify a comma separated list of process names (comm) that will be allowed to e
 \fB--comm-deny\fI <COMMS>\fR
 Specify a comma separated list of process names (comm) that will be denied from executing the syscalls specified in --syscalls. For execve, a listed name is blocked both from being started (matched on the program's file name, or a script's interpreter) and from starting other programs. Maximum 64 process names, 15 characters each.
 .IP
-The comm is the kernel's short process name: the file name the process was started from, truncated to 15 characters. It is not the target of a symlink, so \fB/usr/bin/python3\fP (a link to python3.9) runs with comm "python3" while \fB/usr/bin/python3.9\fP runs with comm "python3.9". A script started directly (e.g. \fB./job.py\fP with a \fB#!/usr/bin/python3\fP line) runs with the script's name as its comm, not the interpreter's. Check a running process's comm in \fB/proc/<PID>/comm\fP.
+The comm is the kernel's short process name: the file name the process was started from, truncated to 15 characters. It is not the target of a symlink, so \fB/usr/bin/python3\fP (a link to python3.9) runs with comm "python3" while \fB/usr/bin/python3.9\fP runs with comm "python3.9". A script started directly (e.g. \fB./job.py\fP with a \fB#!/usr/bin/python3\fP line) runs with the script's name as its comm, not the interpreter's. Check a running process's comm in \fB/proc/<PID>/comm\fP. A process is matched on its main thread's comm, so threads that rename themselves (e.g. io_uring workers) are still matched as their process.
+.IP
+For execve, a path too long to find the program's name (over 510 bytes) is blocked in both modes. With \fB--comm-deny\fP, a program started through a file descriptor (\fB/dev/fd/N\fP, fexecve, a memfd) is also matched on the name of the file actually run. The kernel's own open of a program being started is left to the execve check, so open blocking does not also stop a process from starting programs.
+.IP
+Matching is by name, not identity, and has limits: a process can rename itself (\fBprctl\fP(PR_SET_NAME)); a copy or hard link of a program under another name is a different name; and \fB--block-paths\fP matches the path the kernel reports, which bind mounts, chroots and containers change, and does not cover a file opened elsewhere and passed over a Unix socket (SCM_RIGHTS) or opened by a shell redirection. Treat it as a guard rail, not a security boundary.
 .TP
 \fB--cgroup\fI <PATH>\fR
 Scope --syscalls blocking to a single cgroup v2 directory (e.g. /sys/fs/cgroup/myjob.slice)
 instead of blocking system-wide. Requires a kernel with LsmCgroup support (6.0+) and, like
 --syscalls generally, "bpf" in the kernel's active LSM list to actually enforce anything.
+.TP
+\fB--allow-system-wide\fR
+Confirm that \fB--comm-allow\fP without \fB--cgroup\fP should apply to the whole machine. An allow list blocks every program not on it, including system services and login shells, so panhandle refuses to start one system-wide unless this is given.
 .IP
-\fB--cgroup\fP, \fB--comm-allow\fP, \fB--comm-deny\fP and \fB--block-paths\fP only take effect together with \fB--syscalls\fP; panhandle prints a warning when they are given without it. Empty list entries are rejected.
+\fB--cgroup\fP, \fB--comm-allow\fP, \fB--comm-deny\fP, \fB--block-paths\fP and \fB--allow-system-wide\fP only take effect together with \fB--syscalls\fP; panhandle prints a warning when they are given without it. Empty list entries are rejected.
 .SS "output subcommand"
 Output destinations are only available via the \fBoutput\fP subcommand, placed after any
 other options on the command line (e.g. \fBpanhandle --bash output --file /var/log/panhandle.log\fP).
@@ -131,6 +138,8 @@ Remote UDP example: --syslog hpcsyslog.lanl.gov:514/udp
 One connection to the syslog server is kept open and reused; after a failure it is reopened, waiting longer between attempts (1 second, doubling up to 1 minute) while the server stays unreachable. Over UDP, messages longer than 1800 bytes are cut and end with "...[truncated]"; execve events with many arguments or environment variables can exceed this, so use TCP to receive them in full.
 .IP
 HTTP and syslog sends happen in the background through a queue of up to 1024 events, so a slow destination does not cause kernel events to be lost. If the queue fills up, new events are not sent to HTTP/syslog (they are still written to the terminal and \fB--file\fP), and a warning with the number of dropped events is logged at most every 10 seconds. On shutdown (\fBctrl-c\fP or SIGTERM, e.g. \fBsystemctl stop\fP) queued events are sent for up to 5 seconds.
+.IP
+Kernel events reach panhandle through fixed-size ring buffers (8 MiB for execve, 1 MiB for network waits, 256 KiB each for socket and shell events), shared by all CPUs. If panhandle falls behind and one fills, the kernel drops the events and counts them; a warning naming each ring and how many were dropped is logged at most every 10 seconds, and sent to HTTP/syslog when configured.
 .SH FILES
 .TP
 \fC/opt/panhandle/panhandle.yaml\fR

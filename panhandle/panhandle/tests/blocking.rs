@@ -9,8 +9,7 @@ mod common {
     pub use panhandle::error::PanhandleError;
     pub use panhandle::helpers::resolve_comm_list_mode;
     pub use panhandle_common::{
-        ALLOW_LIST, DENY_LIST, LIST_MODE, MAX_BLOCKED_PATHS, MAX_COMM_LENGTH, MAX_PATH_LENGTH,
-        NO_LIST,
+        ALLOW_LIST, DENY_LIST, MAX_BLOCKED_PATHS, MAX_COMM_LENGTH, MAX_PATH_LENGTH, NO_LIST,
     };
 }
 
@@ -302,13 +301,11 @@ fn test_list_mode_constants() {
     assert_eq!(common::NO_LIST, 0);
     assert_eq!(common::DENY_LIST, 1);
     assert_eq!(common::ALLOW_LIST, 2);
-    assert_eq!(common::LIST_MODE, 255); // Special key for mode indicator
 }
 
 #[test]
 fn test_comms_map_mode_insertion() {
-    // Test the mode key insertion logic
-    let _mode_key = [common::LIST_MODE; 16];
+    // The list mode is a load-time global, not a COMMS entry; only list values go in
 
     // For DENY_LIST (1)
     let mode_val_deny = common::DENY_LIST;
@@ -318,7 +315,7 @@ fn test_comms_map_mode_insertion() {
     let mode_val_allow = common::ALLOW_LIST;
     assert_eq!(mode_val_allow, 2);
 
-    // For NO_LIST (0) - mode key should not be inserted
+    // For NO_LIST (0)
     let mode_val_none = common::NO_LIST;
     assert_eq!(mode_val_none, 0);
 }
@@ -373,10 +370,6 @@ fn test_comm_map_insertion() {
         // Here we just verify the key format
         assert_eq!(comm.len(), 16);
     }
-
-    // Mode key
-    let _mode_key = [common::LIST_MODE; 16];
-    assert_eq!(_mode_key, [255u8; 16]);
 }
 
 #[test]

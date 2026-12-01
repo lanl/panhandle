@@ -475,6 +475,100 @@ async fn report_dropped(sinks: &OutputSinks, dropped: &AtomicU64) {
     sinks.deliver(&report).await;
 }
 
+/// New kernel ring-buffer drops since the last call, by ring name. `totals` are the
+/// `ring_drops` counters summed across CPUs; the kernel never resets them, so `previous`
+/// keeps the last totals seen (a fixed array: no growth however long panhandle runs).
+pub fn ring_drop_deltas(
+    previous: &mut [u64; DROP_COUNTERS as usize],
+    totals: [u64; DROP_COUNTERS as usize],
+) -> Vec<(&'static str, u64)> {
+    let mut deltas = Vec::new();
+    for (i, total) in totals.into_iter().enumerate() {
+        let delta = total.wrapping_sub(previous[i]);
+        previous[i] = total;
+        if delta > 0 {
+            deltas.push((DROP_NAMES[i], delta));
+        }
+    }
+    deltas
+}
+
+/// The report for events the kernel dropped because a ring buffer was full: userspace
+/// fell behind, so the activity in question was never seen.
+pub fn ring_drops_report(
+    hostname: &str,
+    json: bool,
+    deltas: &[(&str, u64)],
+    ts_utc: &str,
+) -> String {
+    if json {
+        let dropped: serde_json::Map<String, serde_json::Value> = deltas
+            .iter()
+            .map(|(name, count)| (name.to_string(), (*count).into()))
+            .collect();
+        serde_json::json!({
+            "application": "panhandle",
+            "hostname": hostname,
+            "warning": "kernel ring buffer full, events dropped",
+            "ring_dropped": dropped,
+            "ts_utc": ts_utc,
+        })
+        .to_string()
+    } else {
+        let counts: Vec<String> = deltas
+            .iter()
+            .map(|(name, count)| format!("{name}: {count}"))
+            .collect();
+        format!(
+            "application: panhandle, hostname: {}, warning: kernel ring buffer full, events dropped ({}), ts_utc: '{}'",
+            hostname,
+            counts.join(", "),
+            ts_utc
+        )
+    }
+}
+
+/// Every `DROPPED_REPORT_INTERVAL`, report any new kernel ring-buffer drops: logged
+/// locally, and queued for HTTP/syslog when those are configured.
+pub async fn monitor_ring_drops(
+    drops: aya::maps::PerCpuArray<MapData, u64>,
+    hostname: Arc<String>,
+    json: bool,
+    output_queue: Option<OutputQueue>,
+) {
+    let mut previous = [0u64; DROP_COUNTERS as usize];
+    let mut tick = tokio::time::interval(DROPPED_REPORT_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let mut totals = [0u64; DROP_COUNTERS as usize];
+        for (i, total) in totals.iter_mut().enumerate() {
+            match drops.get(&(i as u32), 0) {
+                Ok(per_cpu) => *total = per_cpu.iter().fold(0u64, |a, b| a.wrapping_add(*b)),
+                Err(e) => {
+                    debug!("could not read ring_drops[{}]: {}", i, e);
+                    // keep the last total so a failed read isn't reported as new drops later
+                    *total = previous[i];
+                }
+            }
+        }
+        let deltas = ring_drop_deltas(&mut previous, totals);
+        if deltas.is_empty() {
+            continue;
+        }
+        let report = ring_drops_report(
+            &hostname,
+            json,
+            &deltas,
+            &format_event_timestamp(OffsetDateTime::now_utc()),
+        );
+        warn!("{}", report);
+        if let Some(queue) = &output_queue {
+            queue.push(report);
+        }
+    }
+}
+
 /// Spawn the task that sends queued messages to the remote destinations one at a time,
 /// in order. Every `DROPPED_REPORT_INTERVAL` it reports how many messages were dropped
 /// because the queue was full (if any) and resets the count. On shutdown it closes the

@@ -20,6 +20,9 @@ StandardOutput=journal
 StandardError=append:/var/log/panhandle/panhandle_error.log
 # files panhandle creates (log files) are owner-only
 UMask=0077
+# the /proc scans and output connections need more fds than the default 1024 on a
+# busy node (panhandle also raises its soft limit to the hard limit at startup)
+LimitNOFILE=65536
 
 # panhandle runs as full root: loading eBPF programs and LSM hooks, taskstats
 # netlink queries, and reading every process's /proc entries haven't been narrowed

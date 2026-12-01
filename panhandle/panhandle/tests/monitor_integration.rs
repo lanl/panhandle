@@ -18,7 +18,7 @@ mod common {
         format_gpu_process_json, format_gpu_prose, format_gpu_summary_json,
         format_gpu_summary_prose,
     };
-    pub use panhandle::monitor_io_usage::{format_io_json, format_io_prose};
+    pub use panhandle::monitor_io_usage::{UniqueInodes, format_io_json, format_io_prose};
     pub use panhandle::monitor_network_usage::{
         SharedNetStats, apply_socket_stats_event, format_socket_json, format_socket_prose,
         get_network_info, ip_to_interface, prune_dead_pids,
@@ -300,6 +300,7 @@ fn test_gpu_monitor_format_functions() {
         Some(0),
         Some("root"),
         0,
+        "GPU-1",
         25,
         10,
         5,
@@ -311,7 +312,7 @@ fn test_gpu_monitor_format_functions() {
     assert!(verbose.contains("Parent Comm: systemd"));
     assert!(verbose.contains("User ID: 0"));
     assert!(verbose.contains("User: root"));
-    assert!(verbose.contains("GPU: 0"));
+    assert!(verbose.contains("GPU: 0, GPU UUID: GPU-1"));
     assert!(verbose.contains("VRAM: 25%"));
     assert!(verbose.contains("Encoder: 10%"));
     assert!(verbose.contains("Decoder: 5%"));
@@ -326,6 +327,7 @@ fn test_gpu_monitor_format_functions() {
         None,
         None,
         0,
+        "GPU-1",
         25,
         10,
         5,
@@ -359,6 +361,7 @@ fn test_gpu_monitor_json_functions() {
         Some(0),
         Some("root"),
         0,
+        "GPU-1",
         25,
         10,
         5,
@@ -372,18 +375,21 @@ fn test_gpu_monitor_json_functions() {
     assert_eq!(parsed["UID"], "0");
     assert_eq!(parsed["Username"], "root");
     assert_eq!(parsed["GPU_ID"], 0);
+    assert_eq!(parsed["GPU_UUID"], "GPU-1");
     assert_eq!(parsed["VRAM_Percent"], 25);
     assert_eq!(parsed["Encoder_Percent"], 10);
     assert_eq!(parsed["Decoder_Percent"], 5);
 
     // Test format_gpu_process_json compact
-    let compact =
-        common::format_gpu_process_json(false, 42, hostile, None, None, None, None, 0, 25, 10, 5);
+    let compact = common::format_gpu_process_json(
+        false, 42, hostile, None, None, None, None, 0, "GPU-1", 25, 10, 5,
+    );
     let parsed: serde_json::Value = serde_json::from_str(&compact).expect("Valid JSON");
     assert_eq!(parsed["Type"], "gpu");
     assert_eq!(parsed["PID"], 42);
     assert_eq!(parsed["Comm"], hostile);
     assert_eq!(parsed["GPU_ID"], 0);
+    assert_eq!(parsed["GPU_UUID"], "GPU-1");
     assert!(!parsed.as_object().unwrap().contains_key("PPID"));
 
     // Test format_gpu_summary_json with UUID
@@ -417,7 +423,7 @@ fn test_io_monitor_format_functions() {
         1024,
         512,
         12,
-        10,
+        common::UniqueInodes::Exact(10),
     );
     assert!(verbose.contains("Type: io"));
     assert!(verbose.contains("PID: 42"));
@@ -436,7 +442,20 @@ fn test_io_monitor_format_functions() {
 
     // Test format_io_prose compact
     let compact = common::format_io_prose(
-        false, 42, "bash", None, None, None, None, None, 100, 50, 1024, 512, 12, 10,
+        false,
+        42,
+        "bash",
+        None,
+        None,
+        None,
+        None,
+        None,
+        100,
+        50,
+        1024,
+        512,
+        12,
+        common::UniqueInodes::Exact(10),
     );
     assert!(compact.contains("Type: io"));
     assert!(compact.contains("PID: 42"));
@@ -465,7 +484,7 @@ fn test_io_monitor_json_functions() {
         1024,
         512,
         12,
-        10,
+        common::UniqueInodes::Exact(10),
     );
     let parsed: serde_json::Value = serde_json::from_str(&verbose).expect("Valid JSON");
     assert_eq!(parsed["Type"], "io");
@@ -485,7 +504,20 @@ fn test_io_monitor_json_functions() {
 
     // Test format_io_json compact
     let compact = common::format_io_json(
-        false, 42, hostile, None, None, None, None, None, 100, 50, 1024, 512, 12, 10,
+        false,
+        42,
+        hostile,
+        None,
+        None,
+        None,
+        None,
+        None,
+        100,
+        50,
+        1024,
+        512,
+        12,
+        common::UniqueInodes::Exact(10),
     );
     let parsed: serde_json::Value = serde_json::from_str(&compact).expect("Valid JSON");
     assert_eq!(parsed["Type"], "io");
@@ -819,7 +851,7 @@ fn test_network_get_network_info_fallback() {
         )
     );
 
-    // Non-"lo" interface used as fallback
+    // No owned socket: a non-"lo" interface isn't guessed either
     let eth0 = NetworkInterface {
         name: "eth0".to_string(),
         addr: vec![Addr::V4(V4IfAddr {
@@ -834,9 +866,9 @@ fn test_network_get_network_info_fallback() {
     assert_eq!(
         common::get_network_info(nonexistent_pid, &[lo, eth0]),
         (
-            "eth0".to_string(),
-            "192.168.1.10".to_string(),
-            "11:22:33:44:55:66".to_string()
+            "unknown".to_string(),
+            "0.0.0.0".to_string(),
+            "00:00:00:00:00:00".to_string()
         )
     );
 }

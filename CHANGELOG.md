@@ -136,6 +136,31 @@
   - Socket tables are read once per network namespace.
   - Every per-process table is pruned after each successful scan and
     capped, so memory stays bounded however long panhandle runs.
+  - Monitors poll on a fixed schedule: a slow scan no longer stretches the
+    interval.
+  - Kernel threads are skipped unless listed in `--pid-list`, and
+    `--pid-list` reads only the listed processes.
+  - /proc is scanned one process at a time, and panhandle raises its open
+    file limit at startup (the service sets `LimitNOFILE=65536`).
+  - `--cpu` reports nothing on the first poll, or for a process until its
+    second sample.
+  - `--memory-faults` treats faults from before panhandle started as a
+    baseline, so they no longer trigger reports on the first poll.
+  - `--gpu` uses NVML directly. Per-process lines add `GPU_UUID`. GPUs
+    without an encoder/decoder (A100/H100) or with no running processes
+    are still reported. Without an NVIDIA driver it logs one warning.
+  - `--bound` shows block I/O, swap-in and page waits as `n/a` (omitted
+    from JSON) when `kernel.task_delayacct` is 0. If taskstats doesn't
+    work on the kernel, it reports network waits only.
+  - Fixed: `--bound` could drop network waits of processes started
+    mid-scan, and spun on ring buffer read errors.
+  - `--io` skips processes with no I/O and no open files. It shows
+    `Unique Inodes: n/a` (omitted from JSON) on kernels before 5.14, and
+    reads at most 4096 fds per process; past that the count is a lower
+    bound (`4096+`, `Unique_Inodes_Lower_Bound`).
+  - `--socket`: the UDP flag means a UDP send this poll. Socket counts are
+    no longer lost when a PID is reused. Sockets bound to every interface
+    report `any`/`*` instead of guessing the first one.
 
 ## v1.0.25
 

@@ -8,7 +8,6 @@ use std::{
 };
 
 use clap::Parser;
-use machine_info::Machine;
 use panhandle::{
     blocking,
     config::{BlockingConfig, PanhandleConfig},
@@ -23,7 +22,7 @@ use tokio::{
         unix::{SignalKind, signal},
     },
     task::JoinHandle,
-    time::{Duration, sleep},
+    time::{Duration, Interval, MissedTickBehavior, interval},
 };
 use uzers::get_current_uid;
 
@@ -56,6 +55,16 @@ const OUTPUT_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Total time shutdown may take (monitors stopping, then the output flush), below the
 /// service's TimeoutStopSec=15.
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(8);
+
+/// Monitor poll schedule: one poll every `seconds` measured start-to-start, so a slow
+/// scan or output doesn't stretch the period. A poll that overruns pushes the
+/// schedule back rather than firing a burst of catch-up polls. The first tick is
+/// immediate.
+fn poll_ticker(seconds: u32) -> Interval {
+    let mut ticker = interval(Duration::from_secs(seconds.into()));
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    ticker
+}
 
 /// Resolves when the first of `tasks` finishes, with its index and result. Pending
 /// forever when `tasks` is empty.
@@ -395,6 +404,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         warn!("{}", warning);
     }
 
+    match procfs_helpers::raise_nofile_limit() {
+        Ok((old, new)) if new > old => {
+            debug!("raised the open file limit from {old} to {new}");
+        }
+        Ok(_) => {}
+        Err(e) => {
+            debug!("couldn't raise the open file limit: {e}");
+        }
+    }
+
     // grab hostname and convert to Arc string
     let hostname = match hostname::get() {
         Ok(os_str) => match os_str.into_string() {
@@ -620,9 +639,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut last_total_busy: Option<u64> = None;
             let mut last_pid_times: StdHashMap<u32, u64> = StdHashMap::new();
             let mut pid_stats: StdHashMap<u32, PidStats> = StdHashMap::new();
-            let mut sample_count = 0u64;
+            let mut last_system_sample_at = None;
 
+            let mut ticker = poll_ticker(polling_freq_seconds);
             loop {
+                ticker.tick().await;
                 if let Err(e) = monitor_cpu_usage(
                     &pid_filter,
                     &json_output,
@@ -637,14 +658,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &mut last_total_busy,
                     &mut last_pid_times,
                     &mut pid_stats,
-                    &mut sample_count,
+                    &mut last_system_sample_at,
                     polling_freq_seconds,
                 )
                 .await
                 {
                     error!("CPU monitoring error: {}", e);
                 }
-                let _ = sleep(Duration::from_secs(polling_freq_seconds.into())).await;
             }
         }));
     }
@@ -660,11 +680,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let syslog = syslog_address.clone();
         let client = Client::new();
         let pid_filter = args.pid_list.clone();
-        let machine = Machine::new();
+        let gpu_monitor = GpuMonitor::new();
         gpu_handle = Some(tokio::spawn(async move {
+            let mut ticker = poll_ticker(polling_freq_seconds);
             loop {
+                ticker.tick().await;
                 if let Err(e) = monitor_gpu_usage(
-                    &machine,
+                    &gpu_monitor,
                     &json_output,
                     &http_bool,
                     &syslog_bool,
@@ -680,7 +702,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 {
                     error!("GPU monitoring error {}", e);
                 }
-                let _ = sleep(Duration::from_secs(polling_freq_seconds.into())).await;
             }
         }));
     }
@@ -740,7 +761,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // Spawn network monitoring task
         socket_handle = Some(tokio::spawn(async move {
+            let mut ticker = poll_ticker(polling_freq_seconds);
             loop {
+                ticker.tick().await;
                 if let Err(e) = monitor_network_usage(
                     &net_stats,
                     &json_output,
@@ -758,7 +781,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 {
                     error!("Network monitoring error: {}", e);
                 }
-                let _ = sleep(Duration::from_secs(polling_freq_seconds.into())).await;
             }
         }));
     }
@@ -777,7 +799,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let pid_filter = args.pid_list.clone();
 
         io_handle = Some(tokio::spawn(async move {
+            let mut ticker = poll_ticker(polling_freq_seconds);
+            let mut io_state = IoMonitorState::default();
             loop {
+                ticker.tick().await;
                 if let Err(e) = monitor_io_usage(
                     &json_output,
                     &http_bool,
@@ -789,12 +814,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &url,
                     &client,
                     &pid_filter,
+                    &mut io_state,
                 )
                 .await
                 {
                     error!("IO monitoring error: {}", e);
                 }
-                let _ = sleep(Duration::from_secs(polling_freq_seconds.into())).await;
             }
         }));
     }
@@ -811,7 +836,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let pid_filter = args.pid_list.clone();
 
         memory_fault_handle = Some(tokio::task::spawn(async move {
+            let mut ticker = poll_ticker(polling_freq_seconds);
             loop {
+                ticker.tick().await;
                 procfs_helpers::get_major_faults(
                     threshold_fault_count,
                     &args.json,
@@ -826,7 +853,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &pid_filter,
                 )
                 .await;
-                let _ = sleep(Duration::from_secs(polling_freq_seconds.into())).await;
             }
         }));
     }
@@ -842,7 +868,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let client = Client::new();
         memory_usage_handle = Some(tokio::task::spawn(async move {
+            let mut ticker = poll_ticker(polling_freq_seconds);
             loop {
+                ticker.tick().await;
                 procfs_helpers::get_all_memory_usage(
                     &args.json,
                     &http_bool,
@@ -856,7 +884,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &pid_filter,
                 )
                 .await;
-                let _ = sleep(Duration::from_secs(polling_freq_seconds.into())).await;
             }
         }));
     }
@@ -872,14 +899,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         debug!("attached eBPF fentry 'tcp_recvmsg_entry' -> tcp_recvmsg");
 
         // Attach fexit on return from tcp_recvmsg to compute elapsed wait time and
-        // fold it into NET_WAIT.
+        // send it to the net_wait_events ring buffer.
         // the variant reading the return value at this kernel's parameter count
         let (tcp_exit, udp_exit) =
             recvmsg_exits.unwrap_or(("tcp_recvmsg_exit_any", "udp_recvmsg_exit_any"));
         ebpf_loader::attach_fexit(&mut ebpf, tcp_exit, "tcp_recvmsg", btf)?;
         debug!("attached eBPF fexit '{tcp_exit}' -> tcp_recvmsg");
 
-        // Same timing pair for UDP, folding into the same NET_WAIT entry per process -
+        // Same timing pair for UDP, counted in the same per-process network wait -
         // "Network_Wait" is meant to cover time spent waiting on any socket read.
         ebpf_loader::attach_fentry(&mut ebpf, "udp_recvmsg_entry", "udp_recvmsg", btf)?;
         debug!("attached eBPF fentry 'udp_recvmsg_entry' -> udp_recvmsg");
@@ -910,9 +937,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let verbose_mode = args.verbose;
         let client = Client::new();
         let net_wait_for_task = net_wait;
+        let mut bound_state = BoundMonitorState::new();
 
         bound_handle = Some(tokio::task::spawn(async move {
+            let mut ticker = poll_ticker(polling_freq_seconds);
             loop {
+                ticker.tick().await;
                 monitor_process_bounds(
                     &args.json,
                     &http_bool,
@@ -925,9 +955,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &args.debug,
                     &net_wait_for_task,
                     &args.pid_list,
+                    &mut bound_state,
                 )
                 .await;
-                let _ = sleep(Duration::from_secs(polling_freq_seconds.into())).await;
             }
         }))
     }
@@ -1185,7 +1215,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Abort the monitors, then wait for each to actually stop before returning: one
     // that's mid-scan inside block_in_place can't be interrupted, and if main returned
-    // first it would reach its next sleep() on a runtime that's shutting down, which
+    // first it would reach its next timer tick on a runtime that's shutting down, which
     // panics. Monitors and the output flush share one SHUTDOWN_DEADLINE so a stuck scan
     // or a slow destination can't hang shutdown past systemd's stop timeout.
     let shutdown_deadline = tokio::time::Instant::now() + SHUTDOWN_DEADLINE;

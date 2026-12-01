@@ -1631,8 +1631,8 @@ mod tests {
     }
 
     // test get_network_info's fallback chain: an all-unknown result when there's no
-    // matching connection and no usable non-loopback interface, then falling back to the
-    // first non-"lo" interface with an address once one is available
+    // matching connection, whether or not a non-loopback interface exists (the first
+    // such interface used to be guessed; it no longer is)
     #[test]
     fn test_get_network_info_fallback_and_unknown() {
         use std::net::Ipv4Addr;
@@ -1676,7 +1676,7 @@ mod tests {
             )
         );
 
-        // a non-"lo" interface with an address is used as the fallback default
+        // with no owned socket, a non-"lo" interface isn't guessed either
         let eth0 = NetworkInterface {
             name: "eth0".to_string(),
             addr: vec![Addr::V4(V4IfAddr {
@@ -1691,9 +1691,9 @@ mod tests {
         assert_eq!(
             get_network_info(nonexistent_pid, &[lo, eth0]),
             (
-                "eth0".to_string(),
-                "192.168.1.10".to_string(),
-                "11:22:33:44:55:66".to_string()
+                "unknown".to_string(),
+                "0.0.0.0".to_string(),
+                "00:00:00:00:00:00".to_string()
             )
         );
     }
@@ -1919,13 +1919,14 @@ mod tests {
             Some(0),
             Some("root"),
             0,
+            "GPU-1",
             25,
             10,
             5,
         );
         assert_eq!(
             verbose,
-            "Type: gpu, PID: 42, Comm: nvidia-smi, Parent PID: 1, Parent Comm: systemd, User ID: 0, User: root, GPU: 0, VRAM: 25%, Encoder: 10%, Decoder: 5%"
+            "Type: gpu, PID: 42, Comm: nvidia-smi, Parent PID: 1, Parent Comm: systemd, User ID: 0, User: root, GPU: 0, GPU UUID: GPU-1, VRAM: 25%, Encoder: 10%, Decoder: 5%"
         );
 
         let compact = format_gpu_prose(
@@ -1937,13 +1938,14 @@ mod tests {
             None,
             None,
             0,
+            "GPU-1",
             25,
             10,
             5,
         );
         assert_eq!(
             compact,
-            "Type: gpu, PID: 42, Comm: nvidia-smi, GPU: 0, VRAM: 25%, Encoder: 10%, Decoder: 5%"
+            "Type: gpu, PID: 42, Comm: nvidia-smi, GPU: 0, GPU UUID: GPU-1, VRAM: 25%, Encoder: 10%, Decoder: 5%"
         );
     }
 
@@ -1975,7 +1977,7 @@ mod tests {
             1024,
             512,
             12,
-            10,
+            UniqueInodes::Exact(10),
         );
         assert_eq!(
             verbose,
@@ -1983,7 +1985,20 @@ mod tests {
         );
 
         let compact = format_io_prose(
-            false, 42, "bash", None, None, None, None, None, 100, 50, 1024, 512, 12, 10,
+            false,
+            42,
+            "bash",
+            None,
+            None,
+            None,
+            None,
+            None,
+            100,
+            50,
+            1024,
+            512,
+            12,
+            UniqueInodes::Exact(10),
         );
         assert_eq!(
             compact,
@@ -2376,6 +2391,7 @@ mod tests {
             Some(0),
             Some("root"),
             0,
+            "GPU-1",
             25,
             10,
             5,
@@ -2388,8 +2404,9 @@ mod tests {
         assert_eq!(parsed_verbose["Username"], "root");
         assert_eq!(parsed_verbose["GPU_ID"], 0);
 
-        let compact =
-            format_gpu_process_json(false, 42, hostile, None, None, None, None, 0, 25, 10, 5);
+        let compact = format_gpu_process_json(
+            false, 42, hostile, None, None, None, None, 0, "GPU-1", 25, 10, 5,
+        );
         assert_valid_json(&compact);
         let parsed: serde_json::Value = serde_json::from_str(&compact).unwrap();
         assert_eq!(parsed["Comm"], hostile);
@@ -2422,7 +2439,7 @@ mod tests {
             1024,
             512,
             12,
-            10,
+            UniqueInodes::Exact(10),
         );
         assert_valid_json(&verbose);
         // verbose mode carries the owner and state fields with their values
@@ -2433,7 +2450,20 @@ mod tests {
         assert_eq!(parsed_verbose["Open_FDs"], 12);
 
         let compact = format_io_json(
-            false, 42, hostile, None, None, None, None, None, 100, 50, 1024, 512, 12, 10,
+            false,
+            42,
+            hostile,
+            None,
+            None,
+            None,
+            None,
+            None,
+            100,
+            50,
+            1024,
+            512,
+            12,
+            UniqueInodes::Exact(10),
         );
         assert_valid_json(&compact);
         let parsed: serde_json::Value = serde_json::from_str(&compact).unwrap();
@@ -2761,23 +2791,13 @@ mod tests {
     #[test]
     fn test_format_bound_prose() {
         let verbose = format_bound_prose(
+            BoundFields::All,
             true,
             42,
             "bash",
             Some(1),
             Some("systemd"),
-            10,
-            20,
-            30,
-            40,
-            50,
-            60,
-            70,
-            80,
-            90,
-            100,
-            110,
-            120,
+            [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120],
         );
         assert_eq!(
             verbose,
@@ -2790,7 +2810,13 @@ mod tests {
         );
 
         let compact = format_bound_prose(
-            false, 42, "bash", None, None, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120,
+            BoundFields::All,
+            false,
+            42,
+            "bash",
+            None,
+            None,
+            [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120],
         );
         assert_eq!(
             compact,
@@ -2806,23 +2832,13 @@ mod tests {
     #[test]
     fn test_format_bound_json() {
         let verbose = format_bound_json(
+            BoundFields::All,
             true,
             42,
             "bash",
             Some(1),
             Some("systemd"),
-            10,
-            20,
-            30,
-            40,
-            50,
-            60,
-            70,
-            80,
-            90,
-            100,
-            110,
-            120,
+            [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120],
         );
         assert_eq!(
             verbose,
@@ -2835,7 +2851,13 @@ mod tests {
         );
 
         let compact = format_bound_json(
-            false, 42, "bash", None, None, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120,
+            BoundFields::All,
+            false,
+            42,
+            "bash",
+            None,
+            None,
+            [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120],
         );
         assert_eq!(
             compact,
@@ -2848,9 +2870,7 @@ mod tests {
         );
 
         // comm containing characters that need JSON escaping must come through json_quoted
-        let escaped = format_bound_json(
-            false, 7, "a\"b", None, None, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        );
+        let escaped = format_bound_json(BoundFields::All, false, 7, "a\"b", None, None, [0; 12]);
         assert!(escaped.contains("\"Comm\": \"a\\\"b\""));
     }
 
@@ -3657,7 +3677,6 @@ mod monitor_fix_tests {
         time::{Duration, Instant},
     };
 
-    use machine_info::GraphicsProcessUtilization;
     use panhandle_common::{NetStats, NetWaitEvent, SocketStatsEvent};
 
     use crate::{
@@ -3831,8 +3850,11 @@ mod monitor_fix_tests {
         assert_eq!(net_wait_for(&mut map, ProcKey::new(7, 60), 2), (0, 0));
         assert_eq!(map[&7].starttime, Some(60));
         // and pruning against a live set where pid 7 has yet another starttime drops it
-        let live = HashMap::from([(7u32, 70u64)]);
-        prune_net_wait(&mut map, &live);
+        let scan = BoundsScan {
+            listed: HashSet::from([7]),
+            starttimes: HashMap::from([(7u32, 70u64)]),
+        };
+        prune_net_wait(&mut map, &scan, &HashSet::from([7]));
         assert!(map.is_empty());
     }
 
@@ -3872,11 +3894,16 @@ mod monitor_fix_tests {
     fn fault_state_stops_realerting_on_cumulative_count() {
         let mut state = FaultMonitorState::default();
         let k = ProcKey::new(1, 1);
-        assert_eq!(state.observe(k, 500, 0, 1), (500, 0)); // over a threshold of 100
+        state.begin_poll(Some(100));
+        // first poll: lifetime counts are only a baseline
+        assert_eq!(state.observe(k, 500, 0, 1), (0, 0));
+        state.begin_poll(Some(200));
         assert_eq!(state.observe(k, 500, 0, 2), (0, 0)); // no new faults: no re-alert
+        state.begin_poll(Some(300));
         assert_eq!(state.observe(k, 650, 0, 3), (150, 0));
-        // a reused pid starts from its own process-start baseline
-        assert_eq!(state.observe(ProcKey::new(1, 2), 20, 0, 4), (20, 0));
+        // a reused pid that started since the previous poll counts from process start
+        state.begin_poll(Some(400));
+        assert_eq!(state.observe(ProcKey::new(1, 350), 20, 0, 4), (20, 0));
     }
 
     // --- item 5: unique inodes from fdinfo ---
@@ -3952,9 +3979,9 @@ mod monitor_fix_tests {
 
     #[test]
     fn gpu_processes_are_deduped_by_pid() {
-        let p = |pid, gpu, memory, encoder, decoder| GraphicsProcessUtilization {
+        let p = |pid, gpu, memory, encoder, decoder| GpuProcessSample {
             pid,
-            gpu,
+            sm: gpu,
             memory,
             encoder,
             decoder,
@@ -3967,7 +3994,7 @@ mod monitor_fix_tests {
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].pid, 10);
         assert_eq!(
-            (out[0].gpu, out[0].memory, out[0].encoder, out[0].decoder),
+            (out[0].sm, out[0].memory, out[0].encoder, out[0].decoder),
             (5, 9, 2, 0)
         );
         assert_eq!(out[1].pid, 20);
@@ -4079,11 +4106,15 @@ mod monitor_fix_tests {
             apply_net_wait_event(&net_wait, &NetWaitEvent::new(pid, 1));
         }
         let mut map = net_wait.lock().unwrap();
-        finish_bounds_scan(&mut map, None, 1000);
+        let existed: HashSet<u32> = map.keys().copied().collect();
+        finish_bounds_scan(&mut map, None, &existed, 1000);
         assert_eq!(map.len(), 10, "failed scan must not prune");
 
-        let live: HashMap<u32, u64> = (0..4).map(|p| (p, 1)).collect();
-        finish_bounds_scan(&mut map, Some(&live), 1000);
+        let scan = BoundsScan {
+            listed: (0..4).collect(),
+            starttimes: (0..4).map(|p| (p, 1)).collect(),
+        };
+        finish_bounds_scan(&mut map, Some(&scan), &existed, 1000);
         assert_eq!(map.len(), 4);
 
         for pid in 100..400u32 {
@@ -4095,7 +4126,7 @@ mod monitor_fix_tests {
                 },
             );
         }
-        finish_bounds_scan(&mut map, None, 50);
+        finish_bounds_scan(&mut map, None, &HashSet::new(), 50);
         assert!(map.len() <= 50);
         assert!(map.contains_key(&399));
     }
@@ -5032,5 +5063,563 @@ mod output_review_tests {
         for (_, task) in &tasks {
             task.abort();
         }
+    }
+}
+
+// =====================================================================================
+// Monitor review fixes: first CPU sample, kernel threads, fault baselines, net-wait
+// pruning mid-scan, io inode availability, per-interval UDP flag, socket reset on pid
+// reuse, GPU field mapping, taskstats/delayacct handling, and real-/proc scans on a
+// multi-threaded runtime (block_in_place panics on a current_thread one).
+// =====================================================================================
+#[cfg(test)]
+mod monitor_review_tests {
+    use std::{
+        collections::{HashMap, HashSet},
+        net::{IpAddr, Ipv4Addr},
+        sync::{Arc, Mutex},
+    };
+
+    use linux_taskstats::TaskStats;
+    use nvml_wrapper::{
+        error::NvmlError,
+        struct_wrappers::device::{MemoryInfo, ProcessUtilizationSample, Utilization},
+        structs::device::UtilizationInfo,
+    };
+    use panhandle_common::{NetStats, NetWaitEvent, SocketStatsEvent};
+
+    use crate::{
+        monitor_cpu_usage::*, monitor_gpu_usage::*, monitor_io_usage::*, monitor_network_usage::*,
+        monitor_process_bounds::*, procfs_helpers::*,
+    };
+
+    fn own_pid_list() -> Option<Vec<u32>> {
+        Some(vec![std::process::id()])
+    }
+
+    // --- cpu: the first sample has no baseline and isn't reported ---
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cpu_first_poll_reports_nothing_then_samples() {
+        let (hostname, addr, url) = (
+            Arc::new("h".to_string()),
+            Arc::new(String::new()),
+            Arc::new(String::new()),
+        );
+        let client = reqwest::Client::new();
+        let (mut busy, mut times, mut stats, mut sampled_at) =
+            (None, HashMap::new(), HashMap::new(), None);
+        let pid = std::process::id();
+        for poll in 0..2 {
+            monitor_cpu_usage(
+                &own_pid_list(),
+                &false,
+                &false,
+                &false,
+                &false,
+                &hostname,
+                &addr,
+                &url,
+                &client,
+                &false,
+                &mut busy,
+                &mut times,
+                &mut stats,
+                &mut sampled_at,
+                1,
+            )
+            .await
+            .unwrap();
+            assert!(busy.is_some() && sampled_at.is_some());
+            // the first poll only records the baseline; the second folds in a sample
+            assert_eq!(stats[&pid].sample_count, poll);
+        }
+    }
+
+    // --- kernel thread filter ---
+
+    #[test]
+    fn kernel_threads_are_recognised() {
+        assert!(is_kernel_thread(2, 0, 0), "kthreadd");
+        assert!(is_kernel_thread(100, 2, 0), "child of kthreadd");
+        assert!(is_kernel_thread(100, 1, PF_KTHREAD));
+        assert!(!is_kernel_thread(100, 1, 0));
+        assert!(!is_kernel_thread(1, 0, 0), "init isn't a kernel thread");
+
+        let me = procfs::process::Process::myself().unwrap().stat().unwrap();
+        assert!(!stat_is_kernel_thread(&me));
+        if let Ok(kthreadd) = procfs::process::Process::new(2).and_then(|p| p.stat()) {
+            assert!(stat_is_kernel_thread(&kthreadd));
+        }
+    }
+
+    #[test]
+    fn process_scan_lists_ourselves() {
+        let mut visited = HashSet::new();
+        let listed = for_each_process(|pid, _| {
+            visited.insert(pid);
+        })
+        .unwrap();
+        let pid = std::process::id();
+        assert!(listed.contains(&pid) && visited.contains(&pid));
+
+        // with a filter, only the listed pids are opened, and the filter is returned
+        let filter = [pid, u32::MAX];
+        let mut visited = Vec::new();
+        let listed = for_each_target_process(Some(&filter), |pid, _| visited.push(pid)).unwrap();
+        assert_eq!(visited, vec![pid]);
+        assert_eq!(listed, HashSet::from(filter));
+    }
+
+    // --- major faults: per-interval deltas, first-sight baseline, new processes ---
+
+    #[test]
+    fn faults_first_sight_is_a_baseline_unless_process_is_new() {
+        let mut state = FaultMonitorState::default();
+        let old = ProcKey::new(10, 50);
+        state.begin_poll(Some(1000));
+        // first poll: even a huge lifetime count is only a baseline
+        assert_eq!(state.observe(old, 9000, 7, 1), (0, 0));
+
+        state.begin_poll(Some(2000));
+        assert_eq!(
+            state.observe(old, 9100, 7, 2),
+            (100, 0),
+            "delta, not lifetime"
+        );
+        // first seen now but started before the previous poll: baseline only
+        assert_eq!(state.observe(ProcKey::new(11, 900), 500, 0, 2), (0, 0));
+        // started since the previous poll: all its faults happened this interval
+        assert_eq!(state.observe(ProcKey::new(12, 1000), 300, 4, 2), (300, 4));
+        assert_eq!(state.observe(ProcKey::new(13, 1500), 60, 0, 2), (60, 0));
+
+        state.begin_poll(Some(3000));
+        assert_eq!(state.observe(ProcKey::new(12, 1000), 300, 4, 3), (0, 0));
+    }
+
+    // --- bounds: net-wait pruning only drops entries that existed before the scan ---
+
+    #[test]
+    fn prune_net_wait_keeps_pids_added_mid_scan() {
+        let net_wait: SharedNetWaitMap = Arc::new(Mutex::new(HashMap::new()));
+        apply_net_wait_event(&net_wait, &NetWaitEvent::new(1, 1_000_000));
+        apply_net_wait_event(&net_wait, &NetWaitEvent::new(2, 1_000_000));
+        let existed: HashSet<u32> = net_wait.lock().unwrap().keys().copied().collect();
+
+        // pid 3 was born after readdir went past it, and recorded a wait mid-scan
+        apply_net_wait_event(&net_wait, &NetWaitEvent::new(3, 1_000_000));
+        let scan = BoundsScan {
+            listed: HashSet::from([1]),
+            starttimes: HashMap::from([(1, 5)]),
+        };
+        let mut map = net_wait.lock().unwrap();
+        finish_bounds_scan(&mut map, Some(&scan), &existed, 1000);
+        let mut kept: Vec<u32> = map.keys().copied().collect();
+        kept.sort();
+        assert_eq!(kept, vec![1, 3], "pid 2 exited; pid 3 is new and kept");
+
+        // a listed pid whose stat couldn't be read keeps its totals
+        let scan = BoundsScan {
+            listed: HashSet::from([1, 3]),
+            starttimes: HashMap::new(),
+        };
+        let existed: HashSet<u32> = map.keys().copied().collect();
+        prune_net_wait(&mut map, &scan, &existed);
+        assert_eq!(map.len(), 2);
+    }
+
+    // --- io: reported by fd count / I/O, inodes unavailable without `ino:` ---
+
+    #[test]
+    fn io_skip_uses_fd_count_and_io() {
+        assert!(!io_entry_is_reported([0; 4], 0));
+        assert!(io_entry_is_reported([0; 4], 3), "open fds but no I/O yet");
+        assert!(io_entry_is_reported([0, 1, 0, 0], 0));
+    }
+
+    #[test]
+    fn io_unique_inodes_availability() {
+        assert_eq!(
+            unique_inodes_result(5, false, false, 0),
+            UniqueInodes::Unavailable,
+            "fds but no ino: line (kernel < 5.14)"
+        );
+        assert_eq!(
+            unique_inodes_result(0, false, false, 0),
+            UniqueInodes::Exact(0)
+        );
+        assert_eq!(
+            unique_inodes_result(4, true, false, 3),
+            UniqueInodes::Exact(3)
+        );
+        assert_eq!(
+            unique_inodes_result(4, true, true, 3),
+            UniqueInodes::AtLeast(3)
+        );
+        assert_eq!(UniqueInodes::Unavailable.to_string(), "n/a");
+        assert_eq!(UniqueInodes::AtLeast(7).to_string(), "7+");
+
+        let fmt = |inodes| {
+            let json = format_io_json(
+                false, 1, "x", None, None, None, None, None, 0, 0, 0, 0, 2, inodes,
+            );
+            let prose = format_io_prose(
+                false, 1, "x", None, None, None, None, None, 0, 0, 0, 0, 2, inodes,
+            );
+            (
+                serde_json::from_str::<serde_json::Value>(&json).unwrap(),
+                prose,
+            )
+        };
+        let (json, prose) = fmt(UniqueInodes::Unavailable);
+        assert!(json.get("Unique_Inodes").is_none());
+        assert!(prose.ends_with("Unique Inodes: n/a"));
+        let (json, _) = fmt(UniqueInodes::AtLeast(4096));
+        assert_eq!(json["Unique_Inodes"], 4096);
+        assert_eq!(json["Unique_Inodes_Lower_Bound"], true);
+        let (json, _) = fmt(UniqueInodes::Exact(2));
+        assert_eq!(json["Unique_Inodes"], 2);
+        assert!(json.get("Unique_Inodes_Lower_Bound").is_none());
+    }
+
+    #[test]
+    fn io_inode_count_is_capped_and_cached() {
+        let pid = std::process::id() as i32;
+        let _files: Vec<_> = (0..3).map(|_| tempfile::tempfile().unwrap()).collect();
+        assert!(count_fds(pid) >= 3);
+        match count_unique_inodes(pid, 1) {
+            UniqueInodes::AtLeast(n) => assert!(n <= 1),
+            UniqueInodes::Unavailable => {}
+            other => panic!("expected a lower bound, got {:?}", other),
+        }
+
+        let mut state = IoMonitorState::default();
+        let key = ProcKey::new(1, 1);
+        let counts = std::cell::Cell::new(0);
+        let count = || {
+            counts.set(counts.get() + 1);
+            UniqueInodes::Exact(5)
+        };
+        state.inodes(key, [1, 1, 0, 0], 5, 1, count);
+        state.inodes(key, [1, 1, 0, 0], 5, 2, count);
+        assert_eq!(counts.get(), 1, "unchanged process isn't recounted");
+        state.inodes(key, [2, 1, 0, 0], 5, 3, count);
+        state.inodes(key, [2, 1, 0, 0], 6, 4, count);
+        assert_eq!(counts.get(), 3);
+        state.finish_scan(Some(&HashSet::new()), 100);
+        assert!(state.is_empty());
+    }
+
+    // --- network: UDP flag per interval, socket reset on pid reuse, wildcard binds ---
+
+    #[test]
+    fn udp_flag_is_cleared_after_each_report() {
+        let net_stats: SharedNetStats = Arc::new(Mutex::new(HashMap::new()));
+        let mut e = SocketStatsEvent::new(5);
+        e.udp_sockets_set = 1;
+        apply_socket_stats_event(&net_stats, &e);
+        let snap = snapshot_net_stats(&net_stats);
+        assert_eq!(snap[0].1.udp_sockets, 1);
+        assert_eq!(snapshot_net_stats(&net_stats)[0].1.udp_sockets, 0);
+        // a UDP event during the next interval sets it again
+        apply_socket_stats_event(&net_stats, &e);
+        assert_eq!(snapshot_net_stats(&net_stats)[0].1.udp_sockets, 1);
+    }
+
+    #[test]
+    fn pid_reuse_socket_reset_keeps_new_deltas() {
+        let net_stats: SharedNetStats = Arc::new(Mutex::new(HashMap::new()));
+        let mut e = SocketStatsEvent::new(9);
+        e.bytes_sent_delta = 1000;
+        e.tcp_established_delta = 2;
+        apply_socket_stats_event(&net_stats, &e);
+        let (_, old) = snapshot_net_stats(&net_stats)[0];
+
+        // the new holder of pid 9 sends 50 bytes before the reset runs
+        let mut e = SocketStatsEvent::new(9);
+        e.bytes_sent_delta = 50;
+        e.tcp_established_delta = 1;
+        apply_socket_stats_event(&net_stats, &e);
+
+        let mut map = net_stats.lock().unwrap();
+        subtract_net_snapshot(map.get_mut(&9).unwrap(), &old);
+        assert_eq!(map[&9].bytes_sent, 50);
+        assert_eq!(map[&9].tcp_established, 1);
+        let mut zero = NetStats::default();
+        subtract_net_snapshot(&mut zero, &old);
+        assert_eq!(zero.bytes_sent, 0, "saturates");
+    }
+
+    #[test]
+    fn wildcard_bound_sockets_report_any_interface() {
+        let table: SocketTable = HashMap::from([
+            (1, IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+            (2, IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        ]);
+        let any = Some(("any".to_string(), "*".to_string()));
+        assert_eq!(match_owned_sockets(&[1], &table, &[]), any);
+        assert_eq!(match_owned_sockets(&[2, 1], &table, &[]), any);
+        assert_eq!(match_owned_sockets(&[2], &table, &[]), None);
+        assert_eq!(ANY_INTERFACE, ("any", "*"));
+    }
+
+    // --- tracking cap boundaries ---
+
+    #[test]
+    fn tracking_cap_boundaries() {
+        assert_eq!(tracking_cap_for(None), DEFAULT_TRACKING_CAP);
+        assert_eq!(tracking_cap_for(Some(0)), DEFAULT_TRACKING_CAP);
+        assert_eq!(tracking_cap_for(Some(32_768)), 65_536);
+        assert_eq!(tracking_cap_for(Some(524_288)), 1 << 20);
+        assert_eq!(tracking_cap_for(Some(524_289)), MAX_TRACKING_CAP);
+        assert_eq!(MAX_TRACKING_CAP, 1 << 20);
+    }
+
+    // --- GPU: each NVML field fails independently ---
+
+    fn sample(pid: u32, sm: u32) -> ProcessUtilizationSample {
+        ProcessUtilizationSample {
+            pid,
+            timestamp: 0,
+            sm_util: sm,
+            mem_util: 2,
+            enc_util: 0,
+            dec_util: 0,
+        }
+    }
+
+    #[test]
+    fn gpu_mapping_zeroes_unsupported_and_missing_fields() {
+        // an A100-like GPU: no NVENC/NVDEC, idle (no processes)
+        let reading = GpuReading {
+            uuid: Ok("GPU-abc".into()),
+            utilization: Ok(Utilization {
+                gpu: 40,
+                memory: 30,
+            }),
+            memory: Ok(MemoryInfo {
+                free: 0,
+                total: 0,
+                used: 2048 * 1024 * 1024,
+            }),
+            encoder: Err(NvmlError::NotSupported),
+            decoder: Err(NvmlError::NotSupported),
+            temperature: Ok(55),
+            processes: Err(NvmlError::NotFound),
+        };
+        let s = map_gpu_reading(0, reading);
+        assert_eq!(s.uuid, "GPU-abc");
+        assert_eq!((s.gpu_percent, s.vram_percent, s.vram_mb), (40, 30, 2048));
+        assert_eq!((s.encoder_percent, s.decoder_percent), (0, 0));
+        assert_eq!(s.temperature, 55);
+        assert!(s.processes.is_empty());
+
+        // everything failing still gives a report, keyed by index
+        let reading = GpuReading {
+            uuid: Err(NvmlError::NotSupported),
+            utilization: Err(NvmlError::NotSupported),
+            memory: Err(NvmlError::NotFound),
+            encoder: Ok(UtilizationInfo {
+                utilization: 12,
+                sampling_period: 0,
+            }),
+            decoder: Err(NvmlError::Unknown),
+            temperature: Err(NvmlError::NotSupported),
+            processes: Ok(vec![sample(7, 10), sample(8, 1), sample(7, 30)]),
+        };
+        let s = map_gpu_reading(3, reading);
+        assert_eq!(s.uuid, "3");
+        assert_eq!((s.gpu_percent, s.vram_mb, s.encoder_percent), (0, 0, 12));
+        assert_eq!(s.processes.len(), 2, "deduped by pid");
+        assert_eq!((s.processes[0].pid, s.processes[0].sm), (7, 30));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn gpu_monitor_runs_with_or_without_a_driver() {
+        let monitor = GpuMonitor::new();
+        let s = Arc::new(String::new());
+        monitor_gpu_usage(
+            &monitor,
+            &false,
+            &false,
+            &false,
+            &false,
+            &false,
+            &s,
+            &s,
+            &s,
+            &reqwest::Client::new(),
+            &own_pid_list(),
+        )
+        .await
+        .unwrap();
+    }
+
+    // --- bounds: taskstats failures and delay accounting off ---
+
+    #[test]
+    fn taskstats_panics_and_errors_are_contained() {
+        let panicked = guarded_taskstats_query(|| -> Result<TaskStats, linux_taskstats::Error> {
+            panic!("copy_from_slice: source slice length does not match")
+        });
+        assert!(matches!(panicked, TaskstatsQuery::Panicked));
+        let failed = guarded_taskstats_query(|| Err(linux_taskstats::Error::NoFamilyId));
+        assert!(matches!(failed, TaskstatsQuery::Failed));
+    }
+
+    #[test]
+    fn taskstats_disabled_when_every_first_poll_query_fails() {
+        let fresh = || BoundMonitorState {
+            delayacct: true,
+            taskstats_disabled: false,
+            taskstats_checked: false,
+        };
+        let mut state = fresh();
+        state.finish_taskstats_check(0, 0);
+        assert_eq!(
+            state.fields(),
+            BoundFields::All,
+            "no queries yet: undecided"
+        );
+        state.finish_taskstats_check(10, 0);
+        assert_eq!(state.fields(), BoundFields::NetworkOnly);
+
+        let mut state = fresh();
+        state.finish_taskstats_check(10, 1);
+        assert_eq!(state.fields(), BoundFields::All);
+        // only the first poll decides
+        state.finish_taskstats_check(10, 0);
+        assert_eq!(state.fields(), BoundFields::All);
+
+        let mut state = fresh();
+        state.delayacct = false;
+        assert_eq!(state.fields(), BoundFields::NoDelayacct);
+        state.disable_taskstats();
+        assert_eq!(state.fields(), BoundFields::NetworkOnly);
+    }
+
+    #[test]
+    fn delayacct_sysctl_parsing() {
+        assert!(!parse_task_delayacct(Some("0\n".into())));
+        assert!(parse_task_delayacct(Some("1\n".into())));
+        assert!(parse_task_delayacct(None), "no sysctl: always on");
+    }
+
+    #[test]
+    fn delayacct_off_formatting() {
+        let values = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let prose = format_bound_prose(BoundFields::NoDelayacct, false, 1, "x", None, None, values);
+        assert_eq!(
+            prose,
+            "Type: bound, PID: 1, Comm: x, CPU Wait Count: 1, CPU Wait Time MS: 2, \
+            Voluntary Ctx Switches: 3, Nonvoluntary Ctx Switches: 4, \
+            BlkIO Wait Count: n/a, BlkIO Wait Time MS: n/a, \
+            Swapin Wait Count: n/a, Swapin Wait Time MS: n/a, \
+            Page Wait Count: n/a, Page Wait Time MS: n/a, \
+            Network Wait Count: 11, Network Wait Time MS: 12"
+        );
+        let json: serde_json::Value = serde_json::from_str(&format_bound_json(
+            BoundFields::NoDelayacct,
+            false,
+            1,
+            "x",
+            None,
+            None,
+            values,
+        ))
+        .unwrap();
+        for key in ["BlkIO_Wait_Count", "Swapin_Wait_Time_MS", "Page_Wait_Count"] {
+            assert!(json.get(key).is_none(), "{} omitted", key);
+        }
+        assert_eq!(json["CPU_Wait_Count"], 1);
+        assert_eq!(json["Network_Wait_Time_MS"], 12);
+
+        let json: serde_json::Value = serde_json::from_str(&format_bound_json(
+            BoundFields::NetworkOnly,
+            false,
+            1,
+            "x",
+            None,
+            None,
+            values,
+        ))
+        .unwrap();
+        assert!(json.get("CPU_Wait_Count").is_none());
+        assert_eq!(json["Network_Wait_Count"], 11);
+    }
+
+    // --- real /proc scans on a multi-threaded runtime ---
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn proc_scanning_monitors_run_on_multi_thread_runtime() {
+        let s = Arc::new(String::new());
+        let client = reqwest::Client::new();
+        let mine = own_pid_list();
+        for pid_list in [&mine, &None] {
+            let mut io_state = IoMonitorState::default();
+            monitor_io_usage(
+                &false,
+                &false,
+                &false,
+                &false,
+                &false,
+                &s,
+                &s,
+                &s,
+                &client,
+                pid_list,
+                &mut io_state,
+            )
+            .await
+            .unwrap();
+            if pid_list.is_some() {
+                assert!(!io_state.is_empty(), "our own process has open fds");
+            }
+            get_major_faults(
+                u64::MAX,
+                &false,
+                &false,
+                &false,
+                &false,
+                &s,
+                &s,
+                &s,
+                &client,
+                &false,
+                pid_list,
+            )
+            .await;
+            get_all_memory_usage(
+                &false, &false, &false, &false, &s, &s, &s, &client, &false, pid_list,
+            )
+            .await;
+        }
+
+        // bounds needs the taskstats netlink family; without privileges it reports
+        // network waits only (or nothing), but it mustn't panic
+        let net_wait: SharedNetWaitMap = Arc::new(Mutex::new(HashMap::new()));
+        let mut state = BoundMonitorState::new();
+        monitor_process_bounds(
+            &false, &false, &false, &false, &s, &s, &s, &client, &false, &net_wait, &mine,
+            &mut state,
+        )
+        .await;
+
+        let net_stats: SharedNetStats = Arc::new(Mutex::new(HashMap::new()));
+        let mut e = SocketStatsEvent::new(std::process::id());
+        e.bytes_sent_delta = 1;
+        e.udp_sockets_set = 1;
+        apply_socket_stats_event(&net_stats, &e);
+        monitor_network_usage(
+            &net_stats, &false, &false, &false, &false, &false, &s, &s, &s, &client, &mine,
+        )
+        .await
+        .unwrap();
+        let map = net_stats.lock().unwrap();
+        assert_eq!(
+            map[&std::process::id()].udp_sockets,
+            0,
+            "flag reset by the poll"
+        );
     }
 }

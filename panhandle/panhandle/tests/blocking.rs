@@ -2,10 +2,13 @@
 
 use std::collections::HashMap;
 
+use panhandle::{blocking::hooks_for_syscalls, input_configs::validate_path_length};
+
 mod common {
     pub use aya::Btf;
     pub use panhandle::blocking::setup_syscall_blocking;
-    pub use panhandle::config::BlockingConfig;
+    pub use panhandle::config::{BlockingConfig, PanhandleConfig};
+    pub use panhandle::ebpf_loader::{BlockingGlobals, BtfNeeds, get_hash_map_mut, load_ebpf};
     pub use panhandle::error::PanhandleError;
     pub use panhandle::helpers::resolve_comm_list_mode;
     pub use panhandle_common::{
@@ -297,55 +300,6 @@ fn test_blocked_paths_map_key_format() {
 }
 
 #[test]
-fn test_list_mode_constants() {
-    assert_eq!(common::NO_LIST, 0);
-    assert_eq!(common::DENY_LIST, 1);
-    assert_eq!(common::ALLOW_LIST, 2);
-}
-
-#[test]
-fn test_comms_map_mode_insertion() {
-    // The list mode is a load-time global, not a COMMS entry; only list values go in
-
-    // For DENY_LIST (1)
-    let mode_val_deny = common::DENY_LIST;
-    assert_eq!(mode_val_deny, 1);
-
-    // For ALLOW_LIST (2)
-    let mode_val_allow = common::ALLOW_LIST;
-    assert_eq!(mode_val_allow, 2);
-
-    // For NO_LIST (0)
-    let mode_val_none = common::NO_LIST;
-    assert_eq!(mode_val_none, 0);
-}
-
-#[test]
-fn test_syscall_to_lsm_hook_mapping() {
-    // Test the mapping from syscalls to LSM hooks
-    let test_cases = vec![
-        ("open", "file_open", "block_open"),
-        ("openat", "file_open", "block_open"),
-        ("creat", "file_open", "block_open"),
-        ("execve", "bprm_check_security", "block_execve"),
-    ];
-
-    for (syscall, expected_hook, expected_program) in test_cases {
-        match syscall {
-            "open" | "openat" | "creat" => {
-                assert_eq!(expected_hook, "file_open");
-                assert_eq!(expected_program, "block_open");
-            }
-            "execve" => {
-                assert_eq!(expected_hook, "bprm_check_security");
-                assert_eq!(expected_program, "block_execve");
-            }
-            _ => panic!("Unknown syscall: {}", syscall),
-        }
-    }
-}
-
-#[test]
 fn test_comm_map_insertion() {
     // Test the COMMS map insertion logic
     let _comm_map: HashMap<[u8; 16], u8> = HashMap::new();
@@ -524,38 +478,215 @@ fn test_comm_truncation_at_15_chars() {
     assert_eq!(comm[15], 0);
 }
 
+/// The real eBPF object loaded the way main.rs loads it (maps created, no program
+/// loaded or attached), or None when not root, since creating maps needs root.
+fn load_real_ebpf(globals: common::BlockingGlobals) -> Option<aya::Ebpf> {
+    if unsafe { libc::geteuid() } != 0 {
+        eprintln!("skipping: loading the eBPF object needs root");
+        return None;
+    }
+    let loaded = common::load_ebpf(
+        false,
+        &common::PanhandleConfig::default(),
+        common::BtfNeeds::default(),
+        globals,
+    )
+    .expect("load the embedded eBPF object");
+    Some(loaded.ebpf)
+}
+
+/// Populate the COMMS and BLOCKED_PATHS maps through setup_syscall_blocking without
+/// attaching anything: "bogus" maps to no LSM hook, so the attach loop is empty. Returns
+/// None (skip) on hosts where the bpf LSM isn't active, which setup checks first.
+fn populate_maps_only(ebpf: &mut aya::Ebpf, config: common::BlockingConfig) -> Option<()> {
+    assert_eq!(
+        config.syscalls,
+        ["bogus"],
+        "must not attach any LSM program"
+    );
+    let btf = common::Btf::from_sys_fs().expect("BTF not available on this system");
+    match common::setup_syscall_blocking(ebpf, &config, &btf) {
+        Ok(()) => Some(()),
+        Err(common::PanhandleError::KernelNotSupported(e)) => {
+            eprintln!("skipping: {e}");
+            None
+        }
+        Err(e) => panic!("setup_syscall_blocking failed: {e}"),
+    }
+}
+
+fn blocked_paths(ebpf: &mut aya::Ebpf) -> Vec<[u8; 256]> {
+    let map: aya::maps::HashMap<_, [u8; 256], u8> =
+        common::get_hash_map_mut(ebpf, "BLOCKED_PATHS").unwrap();
+    map.keys().map(Result::unwrap).collect()
+}
+
+fn comm_entries(ebpf: &mut aya::Ebpf) -> Vec<([u8; 16], u8)> {
+    let map: aya::maps::HashMap<_, [u8; 16], u8> = common::get_hash_map_mut(ebpf, "COMMS").unwrap();
+    let mut entries: Vec<_> = map.iter().map(Result::unwrap).collect();
+    entries.sort();
+    entries
+}
+
+fn comm_key(name: &str) -> [u8; 16] {
+    let mut key = [0u8; 16];
+    key[..name.len()].copy_from_slice(name.as_bytes());
+    key
+}
+
 #[test]
 fn test_path_truncation_at_255_chars() {
-    // Paths are truncated to 255 chars + null terminator in 256-byte array
-    let long_path = "a".repeat(300);
-    let mut path = [0u8; 256];
-    let bytes = long_path.as_bytes();
-    let len = bytes.len().min(255);
-    path[..len].copy_from_slice(&bytes[..len]);
+    // a path is never truncated: one over the 255-byte limit is refused up front...
+    let max = format!("/{}", "a".repeat(common::MAX_PATH_LENGTH - 1));
+    assert_eq!(max.len(), 255);
+    assert!(validate_path_length(&max).is_ok());
+    let over = format!("{max}a");
+    let err = validate_path_length(&over).unwrap_err();
+    assert!(err.contains("exceeds maximum length of 255"), "{err}");
 
-    // Should be truncated to 255 chars
-    assert_eq!(path[255], 0);
-    // First 255 should be 'a'
-    assert!(path[..255].iter().all(|&b| b == b'a'));
+    // ...and one at the limit is stored whole, NUL-terminated in the 256-byte key
+    let Some(mut ebpf) = load_real_ebpf(common::BlockingGlobals {
+        list_mode: common::DENY_LIST,
+        has_block_paths: true,
+    }) else {
+        return;
+    };
+    let config = common::BlockingConfig {
+        syscalls: vec!["bogus".to_string()],
+        list_type: common::DENY_LIST,
+        comms: vec!["pnh_nobody_cmd".to_string()],
+        block_paths: vec![max.clone()],
+        ..Default::default()
+    };
+    if populate_maps_only(&mut ebpf, config).is_none() {
+        return;
+    }
+    let keys = blocked_paths(&mut ebpf);
+    // the path doesn't exist, so there's no resolved form to store alongside it
+    assert_eq!(keys.len(), 1);
+    assert_eq!(&keys[0][..255], max.as_bytes());
+    assert_eq!(keys[0][255], 0);
+}
+
+#[test]
+fn test_empty_block_paths_leaves_map_empty() {
+    // no --block-paths: no placeholder entry; HAS_BLOCK_PATHS=0 makes the open program
+    // deny every open instead
+    let Some(mut ebpf) = load_real_ebpf(common::BlockingGlobals {
+        list_mode: common::DENY_LIST,
+        has_block_paths: false,
+    }) else {
+        return;
+    };
+    let config = common::BlockingConfig {
+        syscalls: vec!["bogus".to_string()],
+        list_type: common::DENY_LIST,
+        comms: vec!["pnh_nobody_cmd".to_string()],
+        block_paths: vec![],
+        ..Default::default()
+    };
+    if populate_maps_only(&mut ebpf, config).is_none() {
+        return;
+    }
+    assert!(blocked_paths(&mut ebpf).is_empty());
+}
+
+#[test]
+fn test_comms_map_mode_insertion() {
+    // COMMS holds only the listed comms, each mapped to the list mode; the mode itself
+    // is the LIST_MODE load-time global, not a COMMS entry
+    for mode in [common::DENY_LIST, common::ALLOW_LIST] {
+        let Some(mut ebpf) = load_real_ebpf(common::BlockingGlobals {
+            list_mode: mode,
+            has_block_paths: false,
+        }) else {
+            return;
+        };
+        let config = common::BlockingConfig {
+            syscalls: vec!["bogus".to_string()],
+            list_type: mode,
+            comms: vec!["bash".to_string(), "zsh".to_string()],
+            ..Default::default()
+        };
+        if populate_maps_only(&mut ebpf, config).is_none() {
+            return;
+        }
+        assert_eq!(
+            comm_entries(&mut ebpf),
+            vec![(comm_key("bash"), mode), (comm_key("zsh"), mode)]
+        );
+    }
+}
+
+#[test]
+fn test_list_mode_constants() {
+    // NO_LIST must be 0: it's the eBPF side's default LIST_MODE, and what
+    // BlockingGlobals::default() injects when there's no comm list
+    assert_eq!(common::NO_LIST, 0);
+    assert_ne!(common::DENY_LIST, common::ALLOW_LIST);
+    assert_ne!(common::DENY_LIST, common::NO_LIST);
+    assert_ne!(common::ALLOW_LIST, common::NO_LIST);
+    let defaults = common::BlockingGlobals::default();
+    assert_eq!(defaults.list_mode, common::NO_LIST);
+    assert!(!defaults.has_block_paths);
+    let list = Some(vec!["a".to_string()]);
+    assert_eq!(
+        common::resolve_comm_list_mode(&list, &None).unwrap().0,
+        common::DENY_LIST
+    );
+    assert_eq!(
+        common::resolve_comm_list_mode(&None, &list).unwrap().0,
+        common::ALLOW_LIST
+    );
 }
 
 #[test]
 fn test_setup_syscall_blocking_warning_on_empty_list() {
-    // Test the warning when syscall blocking enabled but no comm list
-    let mut ebpf = match aya::Ebpf::load(&[]) {
-        Ok(ebpf) => ebpf,
-        Err(_) => return,
+    // --syscalls with no comm list: main.rs warns and never calls
+    // setup_syscall_blocking, and loads with NO_LIST and no blocking BTF needs, so the
+    // LSM programs are never even loaded
+    assert_eq!(
+        common::resolve_comm_list_mode(&None, &None),
+        Ok((common::NO_LIST, vec![]))
+    );
+    let Some(ebpf) = load_real_ebpf(common::BlockingGlobals::default()) else {
+        return;
     };
-    let btf = common::Btf::from_sys_fs().expect("BTF not available on this system");
+    for program in [
+        "block_open",
+        "block_open_cgroup",
+        "block_execve",
+        "block_execve_cgroup",
+    ] {
+        let program = ebpf
+            .program(program)
+            .unwrap_or_else(|| panic!("{program} missing from the eBPF object"));
+        assert!(program.fd().is_err(), "an LSM program was loaded");
+    }
+}
 
-    let config = common::BlockingConfig {
-        syscalls: vec!["open".to_string()],
-        block_paths: vec![],
-        ..Default::default()
-    };
+#[test]
+fn test_syscall_to_lsm_hook_mapping() {
+    let hooks =
+        |s: &[&str]| hooks_for_syscalls(&s.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    let open = ("file_open", "block_open", "block_open_cgroup");
+    let exec = ("bprm_check_security", "block_execve", "block_execve_cgroup");
+    for syscall in ["open", "openat", "creat"] {
+        assert_eq!(hooks(&[syscall]), [open]);
+    }
+    assert_eq!(hooks(&["execve"]), [exec]);
+    assert_eq!(hooks(&["open", "execve", "openat", "creat"]), [open, exec]);
+}
 
-    let result = common::setup_syscall_blocking(&mut ebpf, &config, &btf);
-    // Should succeed up to the map insertion (which will fail without real maps)
-    // The warning is printed to stderr but not returned as error
-    assert!(result.is_err());
+#[test]
+fn test_execveat_maps_to_execve_hook() {
+    let hooks =
+        |s: &[&str]| hooks_for_syscalls(&s.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    assert_eq!(hooks(&["execveat"]), hooks(&["execve"]));
+    assert_eq!(
+        hooks(&["execveat"]),
+        [("bprm_check_security", "block_execve", "block_execve_cgroup")]
+    );
+    // both together still attach the hook once
+    assert_eq!(hooks(&["execve", "execveat"]).len(), 1);
 }

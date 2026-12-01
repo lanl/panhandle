@@ -129,3 +129,46 @@ fn test_sys_enter_execveat_layout() {
     // execve's own filename is at the same offset
     assert_eq!(offset_of!(SysEnterExecve, command), 16);
 }
+
+#[test]
+fn test_drop_counter_constants() {
+    // indexes into the per-CPU ring_drops array: distinct, dense from 0, and one name each
+    let indexes = [
+        DROP_EXECVE,
+        DROP_SOCKET,
+        DROP_NET_WAIT,
+        DROP_READLINE,
+        DROP_ZLENTRY,
+    ];
+    assert_eq!(indexes, [0, 1, 2, 3, 4]);
+    assert_eq!(DROP_COUNTERS as usize, indexes.len());
+    assert_eq!(DROP_NAMES.len(), DROP_COUNTERS as usize);
+    assert_eq!(DROP_NAMES[DROP_EXECVE as usize], "execve");
+    assert_eq!(DROP_NAMES[DROP_SOCKET as usize], "socket");
+    assert_eq!(DROP_NAMES[DROP_NET_WAIT as usize], "network wait");
+    assert_eq!(DROP_NAMES[DROP_READLINE as usize], "bash readline");
+    assert_eq!(DROP_NAMES[DROP_ZLENTRY as usize], "zsh zle");
+}
+
+#[test]
+fn test_comm_keys_are_16_bytes_with_at_most_15_name_bytes() {
+    // a COMMS key is the kernel's TASK_COMM_LEN (16) buffer: up to 15 name bytes and
+    // always at least one trailing NUL
+    const TASK_COMM_LEN: usize = 16;
+    assert_eq!(MAX_COMM_LENGTH, TASK_COMM_LEN - 1);
+    assert_eq!(Readline::new_for_test().command.len(), TASK_COMM_LEN);
+    assert_eq!(ExecveEvent::new_for_test().command.len(), TASK_COMM_LEN);
+
+    let mut key = [0u8; TASK_COMM_LEN];
+    let name = "a".repeat(MAX_COMM_LENGTH);
+    key[..name.len()].copy_from_slice(name.as_bytes());
+    assert_eq!(key[MAX_COMM_LENGTH], 0);
+    assert_eq!(c_str(&key), name);
+}
+
+#[test]
+fn test_blocking_limits() {
+    assert_eq!(MAX_PATH_LENGTH, 255);
+    assert_eq!(MAX_BLOCKED_PATHS, 64);
+    assert_eq!(MAX_BLOCKED_COMMS, 64);
+}

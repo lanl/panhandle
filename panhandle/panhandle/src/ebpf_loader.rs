@@ -53,7 +53,8 @@ pub const BLOCKING_OFFSETS: [(&str, &str); 13] = [
     ("task_struct", "mm"),
     ("mm_struct", "exe_file"),
 ];
-const BLOCKING_OFFSET_GLOBALS: [&str; 13] = [
+/// The load-time global each BLOCKING_OFFSETS entry is injected as, in the same order.
+pub const BLOCKING_OFFSET_GLOBALS: [&str; 13] = [
     "FILE_F_PATH_OFFSET",
     "FILE_F_FLAGS_OFFSET",
     "BPRM_FILENAME_OFFSET",

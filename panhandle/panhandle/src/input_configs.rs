@@ -829,3 +829,89 @@ pub fn blocking_options_without_syscalls(args: &RawArgs) -> Vec<&'static str> {
     }
     unused
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::{RawArgs, is_cgroup_hierarchy_root, validate_system_wide_allow};
+
+    #[test]
+    fn cgroup_hierarchy_root_detection() {
+        let cgroup_root = Path::new("/sys/fs/cgroup");
+        if cgroup_root.exists() {
+            assert!(is_cgroup_hierarchy_root(cgroup_root));
+            // trailing slash and dot components resolve to the same mount point
+            assert!(is_cgroup_hierarchy_root(Path::new("/sys/fs/cgroup/.")));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!is_cgroup_hierarchy_root(dir.path()));
+        assert!(!is_cgroup_hierarchy_root(&dir.path().join("missing")));
+        assert!(!is_cgroup_hierarchy_root(Path::new(
+            "/nonexistent/panhandle/cgroup"
+        )));
+    }
+
+    fn allow_args() -> RawArgs {
+        RawArgs {
+            syscalls: Some(vec!["execve".to_string()]),
+            comm_allow: Some(vec!["bash".to_string()]),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn system_wide_allow_matrix() {
+        // allow list with no --cgroup: system-wide, refused
+        let err = validate_system_wide_allow(&allow_args()).unwrap_err();
+        assert!(err.contains("--allow-system-wide"), "{err}");
+
+        // --cgroup naming the hierarchy root is system-wide too
+        if is_cgroup_hierarchy_root(Path::new("/sys/fs/cgroup")) {
+            let root = RawArgs {
+                cgroup: Some(PathBuf::from("/sys/fs/cgroup")),
+                ..allow_args()
+            };
+            assert!(validate_system_wide_allow(&root).is_err());
+            let confirmed_root = RawArgs {
+                allow_system_wide: true,
+                ..root
+            };
+            assert!(validate_system_wide_allow(&confirmed_root).is_ok());
+        }
+
+        // a cgroup below the root (any directory that isn't a mount point) is scoped
+        let dir = tempfile::tempdir().unwrap();
+        let scoped = RawArgs {
+            cgroup: Some(dir.path().to_path_buf()),
+            ..allow_args()
+        };
+        assert!(validate_system_wide_allow(&scoped).is_ok());
+
+        let confirmed = RawArgs {
+            allow_system_wide: true,
+            ..allow_args()
+        };
+        assert!(validate_system_wide_allow(&confirmed).is_ok());
+
+        let deny = RawArgs {
+            comm_allow: None,
+            comm_deny: Some(vec!["bash".to_string()]),
+            ..allow_args()
+        };
+        assert!(validate_system_wide_allow(&deny).is_ok());
+
+        let no_syscalls = RawArgs {
+            syscalls: None,
+            ..allow_args()
+        };
+        assert!(validate_system_wide_allow(&no_syscalls).is_ok());
+
+        // an empty allow list blocks nothing
+        let empty_allow = RawArgs {
+            comm_allow: Some(vec![]),
+            ..allow_args()
+        };
+        assert!(validate_system_wide_allow(&empty_allow).is_ok());
+    }
+}

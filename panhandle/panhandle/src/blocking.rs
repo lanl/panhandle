@@ -123,7 +123,7 @@ pub fn setup_syscall_blocking(
 /// Map requested syscalls to the (hook, program, cgroup program) triples to attach,
 /// once each: open/openat/creat all share the file_open hook, and aya refuses to load
 /// the same program twice, so listing more than one of them must not attach twice.
-fn hooks_for_syscalls(syscalls: &[String]) -> Vec<(&'static str, &'static str, &'static str)> {
+pub fn hooks_for_syscalls(syscalls: &[String]) -> Vec<(&'static str, &'static str, &'static str)> {
     let mut hooks = Vec::new();
     for syscall in syscalls {
         let hook = match syscall.as_str() {
@@ -241,5 +241,101 @@ mod tests {
             .to_string();
         assert!(err.contains("byte limit"), "{err}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn execveat_shares_the_execve_hook() {
+        let execve = hooks_for_syscalls(&["execve".to_string()]);
+        assert_eq!(hooks_for_syscalls(&["execveat".to_string()]), execve);
+        assert_eq!(
+            hooks_for_syscalls(&["execve".to_string(), "execveat".to_string()]),
+            execve
+        );
+    }
+
+    /// A file whose canonical path is exactly `len` bytes, and a short symlink to it.
+    fn file_with_canonical_len(dir: &std::path::Path, len: usize) -> (String, String) {
+        let base = std::fs::canonicalize(dir).unwrap();
+        let mut target = base.clone();
+        // NAME_MAX is 255: build the length out of directories of at most 150 bytes,
+        // leaving the file name at least 49
+        let room = |t: &std::path::Path| len - t.as_os_str().len() - 1;
+        while room(&target) > 200 {
+            target.push("d".repeat((room(&target) - 50).min(150)));
+            std::fs::create_dir_all(&target).unwrap();
+        }
+        let room = room(&target);
+        target.push("f".repeat(room));
+        std::fs::write(&target, b"").unwrap();
+        let target = target.into_os_string().into_string().unwrap();
+        assert_eq!(target.len(), len);
+        let link = base.join(format!("link{len}"));
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        (target, link.into_os_string().into_string().unwrap())
+    }
+
+    #[test]
+    fn resolved_block_path_length_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (target, link) = file_with_canonical_len(dir.path(), MAX_PATH_LENGTH);
+        assert_eq!(resolved_block_path(&link).unwrap(), Some(target));
+
+        let dir = tempfile::tempdir().unwrap();
+        let (_, link) = file_with_canonical_len(dir.path(), MAX_PATH_LENGTH + 1);
+        let err = resolved_block_path(&link).unwrap_err().to_string();
+        assert!(err.contains("255-byte limit"), "{err}");
+    }
+
+    #[test]
+    fn resolved_block_path_rejects_non_utf8_target() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join(std::ffi::OsStr::from_bytes(b"bad\xffname"));
+        std::fs::write(&target, b"").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = resolved_block_path(link.to_str().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not valid UTF-8"), "{err}");
+    }
+
+    /// The comm list is limited (validate_args_or_exit, via validate_count) to the size
+    /// of the COMMS map: 64 entries are accepted, 65 refused.
+    #[test]
+    fn comm_list_limit_matches_comms_map() {
+        use panhandle_common::MAX_BLOCKED_COMMS;
+        let label = "comm-allow/comm-deny entries";
+        assert_eq!(MAX_BLOCKED_COMMS, 64);
+        assert!(crate::helpers::validate_count(64, MAX_BLOCKED_COMMS, label).is_ok());
+        let err = crate::helpers::validate_count(65, MAX_BLOCKED_COMMS, label).unwrap_err();
+        assert!(err.contains("exceeds the maximum of 64"), "{err}");
+    }
+
+    /// The COMMS map in the embedded eBPF object holds exactly MAX_BLOCKED_COMMS keys.
+    /// Creating the maps needs root; skipped otherwise.
+    #[test]
+    fn comms_map_holds_64_entries() {
+        use panhandle_common::MAX_BLOCKED_COMMS;
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("skipping: creating eBPF maps needs root");
+            return;
+        }
+        let bytes = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/panhandle"));
+        let mut ebpf = aya::Ebpf::load(bytes).expect("load embedded eBPF object");
+        let mut comms: aya::maps::HashMap<_, [u8; 16], u8> =
+            crate::ebpf_loader::get_hash_map_mut(&mut ebpf, "COMMS").unwrap();
+        for i in 0..MAX_BLOCKED_COMMS {
+            let mut key = [0u8; 16];
+            let name = format!("pnh_comm_{i}");
+            key[..name.len()].copy_from_slice(name.as_bytes());
+            comms.insert(&key, &panhandle_common::DENY_LIST, 0).unwrap();
+        }
+        let mut key = [0u8; 16];
+        key[..9].copy_from_slice(b"pnh_extra");
+        assert!(
+            comms.insert(&key, &panhandle_common::DENY_LIST, 0).is_err(),
+            "COMMS accepted more than {MAX_BLOCKED_COMMS} entries"
+        );
     }
 }

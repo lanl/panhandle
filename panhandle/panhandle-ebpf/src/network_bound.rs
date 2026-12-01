@@ -9,12 +9,14 @@ use panhandle_common::{DROP_NET_WAIT, NetWaitEvent};
 
 use crate::count_drop;
 
-/// LRU HashMap for tracking TCP/UDP receive start timestamps, one per blocked thread.
-/// Automatically evicts oldest entries when full, preventing leaks from missed exits
-/// (e.g., process death, function not returning). Sized well above the number of
-/// threads expected to be blocked in a receive at once: eviction drops the *oldest*
-/// start time, i.e. the longest in-progress wait, so a too-small map would lose exactly
-/// the waits that matter most. Fixed size (not per-CPU), roughly 1 MiB.
+/// Receive start timestamps, one per thread currently in tcp_recvmsg/udp_recvmsg. fexit
+/// runs for every return, including a thread interrupted by a signal mid-receive, so
+/// an entry is normally removed on the way out. LRU only as a backstop for entries that
+/// are never removed (a fentry whose fexit didn't attach, or a map update that failed),
+/// and for more simultaneous waiters than the map holds: eviction drops the *oldest*
+/// start time, i.e. the longest in-progress wait, so the map must stay well above the
+/// number of threads blocked at once. 16384 entries here; userspace raises it to 256
+/// per possible CPU on bigger nodes (ebpf_loader.rs). About 64 bytes per entry.
 #[map]
 static START_TS: LruHashMap<u32, u64> = LruHashMap::with_max_entries(16384, 0);
 
@@ -26,7 +28,7 @@ static START_TS: LruHashMap<u32, u64> = LruHashMap::with_max_entries(16384, 0);
 #[map(name = "net_wait_events")]
 static NET_WAIT_EVENTS: RingBuf = RingBuf::with_byte_size(1 << 20, 0);
 
-// START_TS is keyed by the raw pid_tgid value (the specific *thread* that entered
+// START_TS is keyed by the thread id (pid_tgid's low 32 bits: the *thread* that entered
 // tcp_recvmsg/udp_recvmsg - each fentry/fexit pair always fires on that same thread),
 // so two threads of the same process reading concurrently never clobber each other's
 // start timestamp; it's shared between the TCP and UDP probes below for the same

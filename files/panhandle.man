@@ -50,7 +50,7 @@ Only include events from the specified uid(s), can be a comma separated list. Ma
 Output events as valid json strings separated by newlines.
 .TP
 \fB-s, --syscall-execve\fP
-Monitor events from the execve syscall. This is the program default if no other arguments are selected.
+Monitor events from the execve syscall. This is the program default if no other arguments are selected. An event is reported for every exec attempt, including ones that fail: a shell searching \fBPATH\fP tries each directory in turn, so one command can be reported several times (once per directory tried), and an exec blocked by \fB--syscalls\fP is reported too.
 .TP
 \fB--shells\fP
 Output execve syscall events only from the shells: sh, bash, csh, tcsh, & zsh. This does not affect the output of the bash or zsh options.
@@ -80,7 +80,7 @@ Verbose output: adds parent process (PPID/Parent_Comm), owner (UID/Username), an
 Print version
 .TP
 \fB-z, --zsh\fP
-Monitor events from the zsh shell using the zlentry function.
+Monitor events from the zsh shell using the zleentry function. Only lines read at the prompt (zsh's ZLE_CMD_READ) are reported, not the edit buffer zsh fetches while completing or refreshing.
 .TP
 \fB--poll <POLLING_FREQUENCY_SECONDS>\fP
 Polling interval in seconds that specifies the frequency of information returned by the following options: metric collection options: CPU, GPU, memory, memory_faults, socket, io, bound. Leaving empty defaults to 30 seconds.
@@ -90,8 +90,9 @@ Specify a comma separated list of syscalls to be blocked. Provide comm_allow or 
 Supported values: open, openat, creat, execve, execveat (open, openat and creat share one hook, so any of them blocks all opens; execve and execveat likewise share one, so either blocks both). Requires kernel BTF; open blocking needs 5.10+ (bpf_d_path).
 Requires "bpf" in the kernel's active LSM list (/sys/kernel/security/lsm); without it the kernel
 would never invoke the blocking programs, so panhandle refuses to start (and says so separately
-if that list can't be read). panhandle itself and kernel threads are never blocked; root processes are not exempt.
+if that list can't be read). panhandle itself and kernel threads are never blocked, nor are tasks with no user address space, such as the kernel's usermode helpers (modprobe, a core_pattern pipe, request-key), which on 5.19+ are not marked as kernel threads; root processes are not exempt.
 With no \fB--comm-allow\fP or \fB--comm-deny\fP, nothing is blocked (panhandle warns). With open blocking and no \fB--block-paths\fP, every open by a matched process is blocked.
+The blocking programs read names into per-CPU scratch buffers. On a fully preemptible kernel (preempt=full, the default of some PREEMPT_DYNAMIC kernels, or PREEMPT_RT) another program on the same CPU can rarely overwrite one mid-check, so a single check can judge the wrong name. panhandle logs a warning at startup on such kernels (read from /sys/kernel/debug/sched/preempt, the preempt= boot option, or the kernel version string); when the mode of a PREEMPT_DYNAMIC kernel can't be determined it logs an informational note instead.
 .TP
 \fB--block-paths\fI <FILEPATHS>\fR
 Specify a comma separated list of file paths to be blocked when blocking processes using --syscalls. Provide comm_allow or comm_deny to control which processes are blocked. Paths are matched on the file actually opened, so symlinks in a path (e.g. /bin -> /usr/bin) are resolved at startup; a path that does not exist yet is matched as written. Maximum 64 paths, 255 bytes each; a path that resolves to more than 255 bytes is rejected.
@@ -104,7 +105,7 @@ Specify a comma separated list of process names (comm) that will be denied from 
 .IP
 The comm is the kernel's short process name: the file name the process was started from, truncated to 15 characters. It is not the target of a symlink, so \fB/usr/bin/python3\fP (a link to python3.9) runs with comm "python3" while \fB/usr/bin/python3.9\fP runs with comm "python3.9". A script started directly (e.g. \fB./job.py\fP with a \fB#!/usr/bin/python3\fP line) runs with the script's name as its comm, not the interpreter's. Check a running process's comm in \fB/proc/<PID>/comm\fP. A process is matched on its main thread's comm, so threads that rename themselves (e.g. io_uring workers) are still matched as their process.
 .IP
-For execve, a path too long to find the program's name (over 510 bytes) is blocked in both modes. With \fB--comm-deny\fP, a program started through a file descriptor (\fB/dev/fd/N\fP, fexecve, a memfd) is also matched on the name of the file actually run. The kernel's own open of a program being started is left to the execve check, so open blocking does not also stop a process from starting programs.
+For execve, a path too long to find the program's name (over 510 bytes) is blocked in both modes. With \fB--comm-deny\fP, a program started through a file descriptor (\fB/dev/fd/N\fP, fexecve, a memfd) is also matched on the name of the file actually run; the process starting it is matched on its comm or the name of the binary it runs. With \fB--comm-allow\fP, such a program is judged by the file actually run, and for a script started that way the interpreter must also be listed. The kernel's own open of a program being started is left to the execve check, so open blocking does not also stop a process from starting programs.
 .IP
 Matching is by name, not identity, and has limits: a process can rename itself (\fBprctl\fP(PR_SET_NAME)); a copy or hard link of a program under another name is a different name; and \fB--block-paths\fP matches the path the kernel reports, which bind mounts, chroots and containers change, and does not cover a file opened elsewhere and passed over a Unix socket (SCM_RIGHTS) or opened by a shell redirection. Treat it as a guard rail, not a security boundary.
 .TP

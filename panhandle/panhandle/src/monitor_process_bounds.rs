@@ -1,16 +1,17 @@
 use std::collections::{HashMap, HashSet};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
 
 use aya::maps::{MapData, RingBuf};
-use linux_taskstats::{self};
+use linux_taskstats::{self, TaskStats};
 use panhandle_common::NetWaitEvent;
-use procfs::process::all_processes;
 use reqwest::Client as reqwest_Client;
 use tokio::io::unix::AsyncFd;
 
 use crate::helpers::*;
 use panhandle::procfs_helpers::{
-    ProcKey, current_poll_seq, enforce_cap, lock_state, next_poll_seq, tracking_cap,
+    ProcKey, current_poll_seq, enforce_cap, for_each_target_process, lock_state, next_poll_seq,
+    stat_is_kernel_thread, tracking_cap,
 };
 
 /// Per-pid network-wait stats accumulated from `NetWaitEvent` deltas read off the
@@ -72,26 +73,153 @@ pub fn net_wait_for(
     }
 }
 
-/// Drop net-wait totals for processes not in `live` (pid present with the same
-/// starttime, or not yet pinned to one). Only call after a successful scan.
-pub fn prune_net_wait(map: &mut HashMap<u32, NetWaitStat>, live: &HashMap<u32, u64>) {
-    map.retain(|pid, stat| match live.get(pid) {
-        Some(&starttime) => stat.starttime.is_none_or(|st| st == starttime),
-        None => false,
+/// What one /proc scan saw, for pruning the net-wait map.
+#[derive(Default)]
+pub struct BoundsScan {
+    /// Every pid the scan listed, including ones whose stat couldn't be read.
+    pub listed: HashSet<u32>,
+    /// pid -> starttime of every process whose stat was read.
+    pub starttimes: HashMap<u32, u64>,
+}
+
+/// Drop net-wait totals for processes that exited or whose pid was reused. Only pids in
+/// `existed` (the map's keys when the scan started) are candidates: a process born
+/// mid-scan can have waits recorded after readdir went past its pid, and those must
+/// survive until the next scan sees it. Only call after a successful scan.
+pub fn prune_net_wait(
+    map: &mut HashMap<u32, NetWaitStat>,
+    scan: &BoundsScan,
+    existed: &HashSet<u32>,
+) {
+    map.retain(|pid, stat| {
+        if !existed.contains(pid) {
+            return true;
+        }
+        match scan.starttimes.get(pid) {
+            Some(&starttime) => stat.starttime.is_none_or(|st| st == starttime),
+            None => scan.listed.contains(pid),
+        }
     });
 }
 
-/// End-of-poll maintenance for the net-wait map. `live` is `None` when the scan
+/// End-of-poll maintenance for the net-wait map. `scan` is `None` when the scan
 /// failed, in which case nothing is pruned (only the cap is enforced).
 pub fn finish_bounds_scan(
     map: &mut HashMap<u32, NetWaitStat>,
-    live: Option<&HashMap<u32, u64>>,
+    scan: Option<&BoundsScan>,
+    existed: &HashSet<u32>,
     cap: usize,
 ) {
-    if let Some(live) = live {
-        prune_net_wait(map, live);
+    if let Some(scan) = scan {
+        prune_net_wait(map, scan, existed);
     }
     enforce_cap(map, cap, |_, s| s.last_seen);
+}
+
+/// Which delay fields a bound report can fill in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoundFields {
+    /// taskstats with delay accounting: everything.
+    All,
+    /// kernel.task_delayacct=0: blkio/swapin/page waits are always 0, so they're shown
+    /// as n/a (omitted from JSON). CPU waits and context switches are still reported.
+    NoDelayacct,
+    /// taskstats unusable on this kernel: only the eBPF network waits.
+    NetworkOnly,
+}
+
+/// Whether delay accounting is on, from /proc/sys/kernel/task_delayacct. Kernels
+/// without the sysctl (before 5.14) always have it on unless booted with nodelayacct.
+pub fn read_task_delayacct() -> bool {
+    parse_task_delayacct(std::fs::read_to_string("/proc/sys/kernel/task_delayacct").ok())
+}
+
+pub fn parse_task_delayacct(contents: Option<String>) -> bool {
+    contents.is_none_or(|s| s.trim() != "0")
+}
+
+/// Long-lived state of the bound monitor, owned by its task.
+pub struct BoundMonitorState {
+    pub delayacct: bool,
+    pub taskstats_disabled: bool,
+    /// Set once a poll has made at least one taskstats query.
+    pub taskstats_checked: bool,
+}
+
+impl BoundMonitorState {
+    /// Reads the delay accounting sysctl, warning once if it's off.
+    pub fn new() -> Self {
+        let delayacct = read_task_delayacct();
+        if !delayacct {
+            log::warn!(
+                "--bound: delay accounting is off, so block I/O, swap-in and page reclaim waits \
+                 are reported as n/a; set kernel.task_delayacct=1 or boot with delayacct to enable them"
+            );
+        }
+        BoundMonitorState {
+            delayacct,
+            taskstats_disabled: false,
+            taskstats_checked: false,
+        }
+    }
+
+    pub fn fields(&self) -> BoundFields {
+        if self.taskstats_disabled {
+            BoundFields::NetworkOnly
+        } else if self.delayacct {
+            BoundFields::All
+        } else {
+            BoundFields::NoDelayacct
+        }
+    }
+
+    /// Record the first poll's taskstats outcome: if every query failed (`attempts > 0`,
+    /// `successes == 0`), warn once and stop querying taskstats.
+    pub fn finish_taskstats_check(&mut self, attempts: usize, successes: usize) {
+        if self.taskstats_checked || attempts == 0 {
+            return;
+        }
+        self.taskstats_checked = true;
+        if successes == 0 {
+            self.disable_taskstats();
+        }
+    }
+
+    pub fn disable_taskstats(&mut self) {
+        if !self.taskstats_disabled {
+            log::warn!(
+                "--bound: taskstats queries fail on this kernel, reporting network waits only"
+            );
+        }
+        self.taskstats_disabled = true;
+        self.taskstats_checked = true;
+    }
+}
+
+impl Default for BoundMonitorState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Outcome of one taskstats query.
+pub enum TaskstatsQuery {
+    Ok(Box<TaskStats>),
+    Failed,
+    /// The query panicked. linux-taskstats copies a fixed-size struct out of the reply,
+    /// which panics if the running kernel's struct is shorter than the one it was built
+    /// against; that happens for every pid, so the caller gives up on taskstats.
+    Panicked,
+}
+
+pub fn guarded_taskstats_query(
+    query: impl FnOnce() -> Result<TaskStats, linux_taskstats::Error>,
+) -> TaskstatsQuery {
+    match catch_unwind(AssertUnwindSafe(query)) {
+        Ok(Ok(stats)) => TaskstatsQuery::Ok(Box::new(stats)),
+        Ok(Err(_)) => TaskstatsQuery::Failed,
+        Err(_) => TaskstatsQuery::Panicked,
+    }
 }
 
 /// Fully-owned per-process data gathered in the blocking scan phase.
@@ -122,10 +250,18 @@ pub async fn consume_net_wait_ebpf_map(
     mut async_fd: AsyncFd<RingBuf<MapData>>,
     net_wait: SharedNetWaitMap,
 ) {
+    let mut consecutive_errors = 0u32;
     loop {
-        let Ok(mut guard) = async_fd.readable_mut().await else {
-            continue;
+        let mut guard = match async_fd.readable_mut().await {
+            Ok(guard) => guard,
+            Err(e) => {
+                if readable_error_backoff("network wait", &e, &mut consecutive_errors).await {
+                    continue;
+                }
+                return;
+            }
         };
+        consecutive_errors = 0;
 
         let mut events: Vec<NetWaitEvent> = Vec::new();
         let ring_buf = guard.get_inner_mut();
@@ -143,150 +279,101 @@ pub async fn consume_net_wait_ebpf_map(
     }
 }
 
-/// Plain-text rendering of a per-process delay/taskstats entry.
-pub fn format_bound_prose(
-    verbose: bool,
-    pid: u32,
-    comm: &str,
-    ppid: Option<u32>,
-    parent_comm: Option<&str>,
-    cpu_wait_count: u64,
-    cpu_wait_time_ms: u64,
-    voluntary_switches: u64,
-    nonvoluntary_switches: u64,
-    blkio_wait_count: u64,
-    blkio_wait_time_ms: u64,
-    swapin_wait_count: u64,
-    swapin_wait_time_ms: u64,
-    page_wait_count: u64,
-    page_wait_time_ms: u64,
-    network_wait_count: u64,
-    network_wait_time_ms: u64,
-) -> String {
-    if verbose {
-        let ppid_val = ppid.unwrap_or(0);
-        let parent_comm_val = parent_comm.unwrap_or("unknown");
-        format!(
-            "Type: bound, PID: {}, Comm: {}, Parent PID: {}, Parent Comm: {}, \
-            CPU Wait Count: {}, CPU Wait Time MS: {}, Voluntary Ctx Switches: {}, Nonvoluntary Ctx Switches: {}, \
-            BlkIO Wait Count: {}, BlkIO Wait Time MS: {}, \
-            Swapin Wait Count: {}, Swapin Wait Time MS: {}, \
-            Page Wait Count: {}, Page Wait Time MS: {}, \
-            Network Wait Count: {}, Network Wait Time MS: {}",
-            pid,
-            comm,
-            ppid_val,
-            parent_comm_val,
-            cpu_wait_count,
-            cpu_wait_time_ms,
-            voluntary_switches,
-            nonvoluntary_switches,
-            blkio_wait_count,
-            blkio_wait_time_ms,
-            swapin_wait_count,
-            swapin_wait_time_ms,
-            page_wait_count,
-            page_wait_time_ms,
-            network_wait_count,
-            network_wait_time_ms
-        )
-    } else {
-        format!(
-            "Type: bound, PID: {}, Comm: {}, \
-            CPU Wait Count: {}, CPU Wait Time MS: {}, Voluntary Ctx Switches: {}, Nonvoluntary Ctx Switches: {}, \
-            BlkIO Wait Count: {}, BlkIO Wait Time MS: {}, \
-            Swapin Wait Count: {}, Swapin Wait Time MS: {}, \
-            Page Wait Count: {}, Page Wait Time MS: {}, \
-            Network Wait Count: {}, Network Wait Time MS: {}",
-            pid,
-            comm,
-            cpu_wait_count,
-            cpu_wait_time_ms,
-            voluntary_switches,
-            nonvoluntary_switches,
-            blkio_wait_count,
-            blkio_wait_time_ms,
-            swapin_wait_count,
-            swapin_wait_time_ms,
-            page_wait_count,
-            page_wait_time_ms,
-            network_wait_count,
-            network_wait_time_ms
-        )
-    }
+/// The counters of a bound entry, as (prose label, JSON key, value) with `None` for a
+/// field that `fields` says isn't available.
+fn bound_counters(
+    fields: BoundFields,
+    values: [u64; 12],
+) -> impl Iterator<Item = (&'static str, &'static str, Option<u64>)> {
+    const NAMES: [(&str, &str); 12] = [
+        ("CPU Wait Count", "CPU_Wait_Count"),
+        ("CPU Wait Time MS", "CPU_Wait_Time_MS"),
+        ("Voluntary Ctx Switches", "Voluntary_Ctx_Switches"),
+        ("Nonvoluntary Ctx Switches", "Nonvoluntary_Ctx_Switches"),
+        ("BlkIO Wait Count", "BlkIO_Wait_Count"),
+        ("BlkIO Wait Time MS", "BlkIO_Wait_Time_MS"),
+        ("Swapin Wait Count", "Swapin_Wait_Count"),
+        ("Swapin Wait Time MS", "Swapin_Wait_Time_MS"),
+        ("Page Wait Count", "Page_Wait_Count"),
+        ("Page Wait Time MS", "Page_Wait_Time_MS"),
+        ("Network Wait Count", "Network_Wait_Count"),
+        ("Network Wait Time MS", "Network_Wait_Time_MS"),
+    ];
+    NAMES
+        .into_iter()
+        .zip(values)
+        .enumerate()
+        .map(move |(i, ((label, key), value))| {
+            let available = match fields {
+                BoundFields::All => true,
+                // indices 4..10 are the blkio/swapin/page delays
+                BoundFields::NoDelayacct => !(4..10).contains(&i),
+                BoundFields::NetworkOnly => i >= 10,
+            };
+            (label, key, available.then_some(value))
+        })
 }
 
-/// JSON rendering of a per-process delay/taskstats entry, mirroring `format_bound_prose`.
-pub fn format_bound_json(
+/// Plain-text rendering of a per-process delay/taskstats entry; fields unavailable on
+/// this host (see `BoundFields`) are shown as n/a. `values` are the counters in output
+/// order (CPU wait count/ms, voluntary/nonvoluntary switches, blkio, swapin, page and
+/// network wait count/ms).
+pub fn format_bound_prose(
+    fields: BoundFields,
     verbose: bool,
     pid: u32,
     comm: &str,
     ppid: Option<u32>,
     parent_comm: Option<&str>,
-    cpu_wait_count: u64,
-    cpu_wait_time_ms: u64,
-    voluntary_switches: u64,
-    nonvoluntary_switches: u64,
-    blkio_wait_count: u64,
-    blkio_wait_time_ms: u64,
-    swapin_wait_count: u64,
-    swapin_wait_time_ms: u64,
-    page_wait_count: u64,
-    page_wait_time_ms: u64,
-    network_wait_count: u64,
-    network_wait_time_ms: u64,
+    values: [u64; 12],
 ) -> String {
+    let mut out = format!("Type: bound, PID: {}, Comm: {}", pid, comm);
     if verbose {
-        let ppid_val = ppid.unwrap_or(0);
-        let parent_comm_val = parent_comm.unwrap_or("unknown");
-        format!(
-            "{{\"Type\": \"bound\", \"PID\": {}, \"Comm\": {}, \"PPID\": {}, \"Parent_Comm\": {}, \
-            \"CPU_Wait_Count\": {}, \"CPU_Wait_Time_MS\": {}, \"Voluntary_Ctx_Switches\": {}, \"Nonvoluntary_Ctx_Switches\": {}, \
-            \"BlkIO_Wait_Count\": {}, \"BlkIO_Wait_Time_MS\": {}, \
-            \"Swapin_Wait_Count\": {}, \"Swapin_Wait_Time_MS\": {}, \
-            \"Page_Wait_Count\": {}, \"Page_Wait_Time_MS\": {}, \
-            \"Network_Wait_Count\": {}, \"Network_Wait_Time_MS\": {}}}",
-            pid,
-            json_quoted(comm),
-            ppid_val,
-            json_quoted(parent_comm_val),
-            cpu_wait_count,
-            cpu_wait_time_ms,
-            voluntary_switches,
-            nonvoluntary_switches,
-            blkio_wait_count,
-            blkio_wait_time_ms,
-            swapin_wait_count,
-            swapin_wait_time_ms,
-            page_wait_count,
-            page_wait_time_ms,
-            network_wait_count,
-            network_wait_time_ms
-        )
-    } else {
-        format!(
-            "{{\"Type\": \"bound\", \"PID\": {}, \"Comm\": {}, \
-            \"CPU_Wait_Count\": {}, \"CPU_Wait_Time_MS\": {}, \"Voluntary_Ctx_Switches\": {}, \"Nonvoluntary_Ctx_Switches\": {}, \
-            \"BlkIO_Wait_Count\": {}, \"BlkIO_Wait_Time_MS\": {}, \
-            \"Swapin_Wait_Count\": {}, \"Swapin_Wait_Time_MS\": {}, \
-            \"Page_Wait_Count\": {}, \"Page_Wait_Time_MS\": {}, \
-            \"Network_Wait_Count\": {}, \"Network_Wait_Time_MS\": {}}}",
-            pid,
-            json_quoted(comm),
-            cpu_wait_count,
-            cpu_wait_time_ms,
-            voluntary_switches,
-            nonvoluntary_switches,
-            blkio_wait_count,
-            blkio_wait_time_ms,
-            swapin_wait_count,
-            swapin_wait_time_ms,
-            page_wait_count,
-            page_wait_time_ms,
-            network_wait_count,
-            network_wait_time_ms
-        )
+        out.push_str(&format!(
+            ", Parent PID: {}, Parent Comm: {}",
+            ppid.unwrap_or(0),
+            parent_comm.unwrap_or("unknown")
+        ));
     }
+    for (label, _, value) in bound_counters(fields, values) {
+        match value {
+            Some(v) => out.push_str(&format!(", {}: {}", label, v)),
+            None => out.push_str(&format!(", {}: n/a", label)),
+        }
+    }
+    out
+}
+
+/// JSON rendering of a per-process delay/taskstats entry, mirroring
+/// `format_bound_prose`; unavailable fields are omitted.
+pub fn format_bound_json(
+    fields: BoundFields,
+    verbose: bool,
+    pid: u32,
+    comm: &str,
+    ppid: Option<u32>,
+    parent_comm: Option<&str>,
+    values: [u64; 12],
+) -> String {
+    let mut out = format!(
+        "{{\"Type\": \"bound\", \"PID\": {}, \"Comm\": {}",
+        pid,
+        json_quoted(comm)
+    );
+    if verbose {
+        out.push_str(&format!(
+            ", \"PPID\": {}, \"Parent_Comm\": {}",
+            ppid.unwrap_or(0),
+            json_quoted(parent_comm.unwrap_or("unknown"))
+        ));
+    }
+    for (_, key, value) in bound_counters(fields, values) {
+        if let Some(v) = value {
+            out.push_str(&format!(", \"{}\": {}", key, v));
+        }
+    }
+    out.push('}');
+    out
 }
 
 pub async fn monitor_process_bounds(
@@ -301,6 +388,7 @@ pub async fn monitor_process_bounds(
     debug: &bool,
     net_wait: &SharedNetWaitMap,
     pid_filter: &Option<Vec<u32>>,
+    state: &mut BoundMonitorState,
 ) {
     let (needs_plain, needs_json) = output_needs(*http, *syslog, *use_json, *debug);
     let scan_start = std::time::Instant::now();
@@ -310,39 +398,75 @@ pub async fn monitor_process_bounds(
     // reporting loop below only formats and outputs.
     let (entries, scanned): (Vec<BoundEntry>, usize) = tokio::task::block_in_place(|| {
         let mut entries = Vec::new();
-        let pid_set: Option<HashSet<u32>> =
-            pid_filter.as_ref().map(|p| p.iter().copied().collect());
         // ppid -> parent comm, scoped to this poll (dropped when it ends).
         let mut parent_comm_cache: HashMap<u32, String> = HashMap::new();
 
         // Open once per polling cycle rather than once per process: Client::open() does
         // a full netlink round-trip to resolve the taskstats generic-netlink family id.
-        // If either the /proc listing or the netlink client fails, nothing is reported
-        // and - crucially - nothing is pruned: an empty live set would otherwise wipe
-        // every accumulated net-wait total.
-        let (Ok(procs), Ok(bound_client)) = (all_processes(), linux_taskstats::Client::open())
-        else {
-            finish_bounds_scan(&mut lock_state(net_wait), None, tracking_cap());
-            return (entries, 0);
+        // If the netlink client fails (and taskstats is still in use), nothing is
+        // reported and nothing is pruned.
+        let bound_client = if state.taskstats_disabled {
+            None
+        } else {
+            match linux_taskstats::Client::open() {
+                Ok(client) => Some(client),
+                Err(_) => {
+                    finish_bounds_scan(
+                        &mut lock_state(net_wait),
+                        None,
+                        &HashSet::new(),
+                        tracking_cap(),
+                    );
+                    return (entries, 0);
+                }
+            }
         };
 
-        // pid -> starttime of every process seen this cycle, for pruning.
-        let mut live: HashMap<u32, u64> = HashMap::new();
-        for proc_res in procs.flatten() {
+        // Only entries present before the scan may be pruned (see prune_net_wait).
+        let existed: HashSet<u32> = lock_state(net_wait).keys().copied().collect();
+        let mut scan = BoundsScan::default();
+        let (mut attempts, mut successes) = (0usize, 0usize);
+        let listed = for_each_target_process(pid_filter.as_deref(), |_, proc_res| {
             let Ok(stat) = proc_res.stat() else {
-                continue;
+                return;
             };
+            drop(proc_res);
             let key = ProcKey::from_stat(&stat);
-            live.insert(key.pid, key.starttime);
-            // apply the --pid-list filter before the per-process taskstats netlink query
-            if pid_set.as_ref().is_some_and(|pids| !pids.contains(&key.pid)) {
-                continue;
+            scan.starttimes.insert(key.pid, key.starttime);
+            if pid_filter.is_none() && stat_is_kernel_thread(&stat) {
+                return;
             }
+
             // tgid_stats aggregates over every thread in the process; pid_stats would
             // only cover the thread-group leader.
-            let Ok(bound_stats) = bound_client.tgid_stats(key.pid) else {
-                continue;
+            let task_stats = match &bound_client {
+                Some(client) if !state.taskstats_disabled => {
+                    attempts += 1;
+                    match guarded_taskstats_query(|| client.tgid_stats(key.pid)) {
+                        TaskstatsQuery::Ok(stats) => {
+                            successes += 1;
+                            Some(stats)
+                        }
+                        TaskstatsQuery::Failed => return,
+                        TaskstatsQuery::Panicked => {
+                            state.disable_taskstats();
+                            None
+                        }
+                    }
+                }
+                _ => None,
             };
+
+            // network bound indicators, accumulated in userspace from NetWaitEvent
+            // deltas streamed off the net_wait_events ring buffer (see
+            // consume_net_wait_ebpf_map). Cumulative over the process's life, same as
+            // the taskstats counters.
+            let (network_wait_count, network_wait_time_ms) =
+                net_wait_for(&mut lock_state(net_wait), key, seq);
+            // without taskstats there's nothing to say about a process with no waits
+            if task_stats.is_none() && network_wait_count == 0 {
+                return;
+            }
 
             let (ppid, parent_comm) = if *verbose {
                 let parent_pid = stat.ppid as u32;
@@ -354,45 +478,61 @@ pub async fn monitor_process_bounds(
                 (None, None)
             };
 
-            let delays = bound_stats.delays;
-            let ctx_switches = bound_stats.ctx_switches;
-
-            // network bound indicators, accumulated in userspace from NetWaitEvent
-            // deltas streamed off the net_wait_events ring buffer (see
-            // consume_net_wait_ebpf_map). Cumulative over the process's life, same as
-            // the taskstats counters.
-            let (network_wait_count, network_wait_time_ms) =
-                net_wait_for(&mut lock_state(net_wait), key, seq);
-
-            entries.push(BoundEntry {
+            let ms = |d: std::time::Duration| d.as_millis() as u64;
+            let mut entry = BoundEntry {
                 pid: key.pid,
                 comm: stat.comm,
                 ppid,
                 parent_comm,
-                // CPU bound indicators
-                cpu_wait_count: delays.cpu.count,
-                cpu_wait_time_ms: delays.cpu.delay_total.as_millis() as u64,
-                voluntary_switches: ctx_switches.voluntary,
-                nonvoluntary_switches: ctx_switches.non_voluntary,
-                // synchronous block I/O bound indicators
-                blkio_wait_count: delays.blkio.count,
-                blkio_wait_time_ms: delays.blkio.delay_total.as_millis() as u64,
-                // swap-in delays
-                swapin_wait_count: delays.swapin.count,
-                swapin_wait_time_ms: delays.swapin.delay_total.as_millis() as u64,
-                // memory bound indicators
-                page_wait_count: delays.freepages.count,
-                page_wait_time_ms: delays.freepages.delay_total.as_millis() as u64,
+                cpu_wait_count: 0,
+                cpu_wait_time_ms: 0,
+                voluntary_switches: 0,
+                nonvoluntary_switches: 0,
+                blkio_wait_count: 0,
+                blkio_wait_time_ms: 0,
+                swapin_wait_count: 0,
+                swapin_wait_time_ms: 0,
+                page_wait_count: 0,
+                page_wait_time_ms: 0,
                 network_wait_count,
                 network_wait_time_ms,
-            });
-        }
+            };
+            if let Some(stats) = task_stats {
+                let delays = stats.delays;
+                // CPU bound indicators
+                entry.cpu_wait_count = delays.cpu.count;
+                entry.cpu_wait_time_ms = ms(delays.cpu.delay_total);
+                entry.voluntary_switches = stats.ctx_switches.voluntary;
+                entry.nonvoluntary_switches = stats.ctx_switches.non_voluntary;
+                // synchronous block I/O bound indicators
+                entry.blkio_wait_count = delays.blkio.count;
+                entry.blkio_wait_time_ms = ms(delays.blkio.delay_total);
+                // swap-in delays
+                entry.swapin_wait_count = delays.swapin.count;
+                entry.swapin_wait_time_ms = ms(delays.swapin.delay_total);
+                // memory bound indicators
+                entry.page_wait_count = delays.freepages.count;
+                entry.page_wait_time_ms = ms(delays.freepages.delay_total);
+            }
+            entries.push(entry);
+        });
+        state.finish_taskstats_check(attempts, successes);
 
         // Successful scan: prune totals for exited (or reused) pids, then enforce the
-        // hard cap as a safety net.
-        finish_bounds_scan(&mut lock_state(net_wait), Some(&live), tracking_cap());
+        // hard cap as a safety net. A failed /proc listing prunes nothing.
+        let scanned = scan.starttimes.len();
+        let scan = listed.ok().map(|listed| {
+            scan.listed = listed;
+            scan
+        });
+        finish_bounds_scan(
+            &mut lock_state(net_wait),
+            scan.as_ref(),
+            &existed,
+            tracking_cap(),
+        );
 
-        (entries, live.len())
+        (entries, scanned)
     });
 
     if *debug {
@@ -400,26 +540,31 @@ pub async fn monitor_process_bounds(
         debug_scan_summary("bound", pid_filter, entries.len(), &summary, scan_start);
     }
 
+    let fields = state.fields();
     for e in entries {
+        let values = [
+            e.cpu_wait_count,
+            e.cpu_wait_time_ms,
+            e.voluntary_switches,
+            e.nonvoluntary_switches,
+            e.blkio_wait_count,
+            e.blkio_wait_time_ms,
+            e.swapin_wait_count,
+            e.swapin_wait_time_ms,
+            e.page_wait_count,
+            e.page_wait_time_ms,
+            e.network_wait_count,
+            e.network_wait_time_ms,
+        ];
         let plain_string = if needs_plain {
             format_bound_prose(
+                fields,
                 *verbose,
                 e.pid,
                 &e.comm,
                 e.ppid,
                 e.parent_comm.as_deref(),
-                e.cpu_wait_count,
-                e.cpu_wait_time_ms,
-                e.voluntary_switches,
-                e.nonvoluntary_switches,
-                e.blkio_wait_count,
-                e.blkio_wait_time_ms,
-                e.swapin_wait_count,
-                e.swapin_wait_time_ms,
-                e.page_wait_count,
-                e.page_wait_time_ms,
-                e.network_wait_count,
-                e.network_wait_time_ms,
+                values,
             )
         } else {
             String::new()
@@ -427,23 +572,13 @@ pub async fn monitor_process_bounds(
 
         let json_string = if needs_json {
             format_bound_json(
+                fields,
                 *verbose,
                 e.pid,
                 &e.comm,
                 e.ppid,
                 e.parent_comm.as_deref(),
-                e.cpu_wait_count,
-                e.cpu_wait_time_ms,
-                e.voluntary_switches,
-                e.nonvoluntary_switches,
-                e.blkio_wait_count,
-                e.blkio_wait_time_ms,
-                e.swapin_wait_count,
-                e.swapin_wait_time_ms,
-                e.page_wait_count,
-                e.page_wait_time_ms,
-                e.network_wait_count,
-                e.network_wait_time_ms,
+                values,
             )
         } else {
             String::new()

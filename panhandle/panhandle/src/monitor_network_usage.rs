@@ -104,6 +104,36 @@ pub fn apply_socket_stats_event(net_stats: &SharedNetStats, event: &SocketStatsE
     entry.packets_recv = entry.packets_recv.saturating_add(event.packets_recv_delta);
 }
 
+/// Copy every entry for a poll. The UDP flag is per interval: it's taken out of the map
+/// here, under the same lock, so a UDP event arriving during the poll counts for the
+/// next one instead of being lost.
+pub fn snapshot_net_stats(net_stats: &SharedNetStats) -> Vec<(u32, NetStats)> {
+    let mut map = lock_state(net_stats);
+    map.iter_mut()
+        .map(|(&pid, stats)| {
+            let snapshot = *stats;
+            stats.udp_sockets = 0;
+            (pid, snapshot)
+        })
+        .collect()
+}
+
+/// Remove `snapshot`'s totals from `stats` after a pid reuse: the snapshot belonged to
+/// the pid's previous holder, and anything added since the snapshot to the new one.
+pub fn subtract_net_snapshot(stats: &mut NetStats, snapshot: &NetStats) {
+    stats.tcp_established = stats
+        .tcp_established
+        .saturating_sub(snapshot.tcp_established);
+    stats.tcp_syn_recv = stats.tcp_syn_recv.saturating_sub(snapshot.tcp_syn_recv);
+    stats.tcp_close_wait = stats.tcp_close_wait.saturating_sub(snapshot.tcp_close_wait);
+    stats.tcp_time_wait = stats.tcp_time_wait.saturating_sub(snapshot.tcp_time_wait);
+    stats.tcp_fin_wait = stats.tcp_fin_wait.saturating_sub(snapshot.tcp_fin_wait);
+    stats.bytes_sent = stats.bytes_sent.saturating_sub(snapshot.bytes_sent);
+    stats.bytes_recv = stats.bytes_recv.saturating_sub(snapshot.bytes_recv);
+    stats.packets_sent = stats.packets_sent.saturating_sub(snapshot.packets_sent);
+    stats.packets_recv = stats.packets_recv.saturating_sub(snapshot.packets_recv);
+}
+
 // Fully-owned per-PID data gathered during the blocking scan phase, so the reporting
 // loop afterward only needs to do async formatting/output work.
 struct NetworkEntry {
@@ -368,18 +398,32 @@ impl NetnsTables {
     }
 }
 
+/// Interface name and address reported for a process whose sockets are bound to the
+/// wildcard address (0.0.0.0 / ::), i.e. listening on every interface.
+pub const ANY_INTERFACE: (&str, &str) = ("any", "*");
+
 /// First non-loopback local address among `owned_inodes` that belongs to a known
-/// interface.
+/// interface; failing that, `ANY_INTERFACE` if one of them is bound to the wildcard
+/// address.
 pub fn match_owned_sockets(
     owned_inodes: &[u64],
     table: &SocketTable,
     interfaces: &[NetworkInterface],
 ) -> Option<(String, String)> {
-    owned_inodes
+    let addrs: Vec<&IpAddr> = owned_inodes
         .iter()
         .filter_map(|inode| table.get(inode))
+        .collect();
+    addrs
+        .iter()
         .filter(|ip| !ip.is_loopback())
-        .find_map(|ip| ip_to_interface(*ip, interfaces))
+        .find_map(|ip| ip_to_interface(**ip, interfaces))
+        .or_else(|| {
+            addrs
+                .iter()
+                .any(|ip| ip.is_unspecified())
+                .then(|| (ANY_INTERFACE.0.to_string(), ANY_INTERFACE.1.to_string()))
+        })
 }
 
 /// Network monitoring main function
@@ -407,16 +451,13 @@ pub async fn monitor_network_usage(
         // scan below - the ring-buffer consumer task keeps folding new deltas into
         // this map concurrently, and we don't want to block it (or hold a lock across
         // blocking syscalls) for the whole scan.
-        let snapshot: Vec<(u32, NetStats)> = {
-            let map = lock_state(net_stats);
-            map.iter().map(|(&pid, &stats)| (pid, stats)).collect()
-        };
+        let snapshot = snapshot_net_stats(net_stats);
         let seq = next_poll_seq();
         let pid_set: Option<HashSet<u32>> = pid_list.as_ref().map(|p| p.iter().copied().collect());
         // Per-namespace socket tables, rebuilt each poll (see NetnsTables).
         let mut netns_tables = NetnsTables::default();
         // pids whose stats predate a pid reuse, reset below.
-        let mut reused_pids: Vec<u32> = Vec::new();
+        let mut reused_pids: Vec<(u32, NetStats)> = Vec::new();
 
         // Fetch the interface list once per poll cycle instead of once (or twice) per PID.
         let interfaces = NetworkInterface::show().unwrap_or_default();
@@ -462,7 +503,7 @@ pub async fn monitor_network_usage(
             };
             if reused == NetIdentityCheck::Reused {
                 // The stats belong to a previous holder of this pid.
-                reused_pids.push(pid);
+                reused_pids.push((pid, stats));
                 continue;
             }
 
@@ -530,9 +571,12 @@ pub async fn monitor_network_usage(
             let mut map = lock_state(net_stats);
             let mut identity = lock_state(&NET_IDENTITY);
             let identity = identity.get_or_insert_with(HashMap::new);
-            for pid in reused_pids {
-                // reset, keeping the new pinned identity so further deltas accumulate
-                map.insert(pid, NetStats::default());
+            for (pid, old) in reused_pids {
+                // drop the previous holder's totals but keep deltas that arrived since
+                // the snapshot, and the new pinned identity
+                if let Some(stats) = map.get_mut(&pid) {
+                    subtract_net_snapshot(stats, &old);
+                }
             }
             // identities whose stats are gone (pruned/evicted) are dropped too
             identity.retain(|pid, _| map.contains_key(pid));
@@ -737,29 +781,26 @@ fn network_info_from_connection(
     connection: Option<(String, String)>,
     interfaces: &[NetworkInterface],
 ) -> (String, String, String) {
-    // Try to match process connection to interface
-    if let Some((iface_name, ip)) = connection
-        && let Some(iface) = interfaces.iter().find(|i| i.name == iface_name)
-    {
-        let mac = iface
-            .mac_addr
-            .clone()
-            .unwrap_or_else(|| "00:00:00:00:00:00".to_string());
-        return (iface_name, ip, mac);
-    }
-
-    // Fallback: use default interface
-    for iface in interfaces {
-        if iface.name != "lo" && !iface.addr.is_empty() {
-            let ip = iface.addr[0].ip().to_string();
-            let mac = iface
-                .mac_addr
-                .clone()
-                .unwrap_or_else(|| "00:00:00:00:00:00".to_string());
-            return (iface.name.clone(), ip, mac);
+    match connection {
+        Some((iface_name, ip)) if (iface_name.as_str(), ip.as_str()) == ANY_INTERFACE => {
+            (iface_name, ip, "*".into())
         }
+        Some((iface_name, ip)) => match interfaces.iter().find(|i| i.name == iface_name) {
+            Some(iface) => {
+                let mac = iface
+                    .mac_addr
+                    .clone()
+                    .unwrap_or_else(|| "00:00:00:00:00:00".to_string());
+                (iface_name, ip, mac)
+            }
+            None => unknown_network_info(),
+        },
+        // No socket with a known local address: don't guess an interface.
+        None => unknown_network_info(),
     }
+}
 
+fn unknown_network_info() -> (String, String, String) {
     (
         "unknown".into(),
         "0.0.0.0".into(),

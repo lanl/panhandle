@@ -62,7 +62,11 @@ pub const MAX_CONSECUTIVE_READABLE_ERRORS: u32 = 50;
 
 /// Shared handling for a failed `readable_mut()` in the ring buffer consumers: log it,
 /// back off, and return `false` once the consumer should stop.
-async fn readable_error_backoff(name: &str, err: &std::io::Error, consecutive: &mut u32) -> bool {
+pub async fn readable_error_backoff(
+    name: &str,
+    err: &std::io::Error,
+    consecutive: &mut u32,
+) -> bool {
     *consecutive = consecutive.saturating_add(1);
     if *consecutive == 1 {
         error!("{} ring buffer poll failed: {}", name, err);

@@ -1629,8 +1629,8 @@ mod tests {
     }
 
     // test get_network_info's fallback chain: an all-unknown result when there's no
-    // matching connection and no usable non-loopback interface, then falling back to the
-    // first non-"lo" interface with an address once one is available
+    // matching connection, whether or not a non-loopback interface exists (the first
+    // such interface used to be guessed; it no longer is)
     #[test]
     fn test_get_network_info_fallback_and_unknown() {
         use std::net::Ipv4Addr;
@@ -1674,7 +1674,7 @@ mod tests {
             )
         );
 
-        // a non-"lo" interface with an address is used as the fallback default
+        // with no owned socket, a non-"lo" interface isn't guessed either
         let eth0 = NetworkInterface {
             name: "eth0".to_string(),
             addr: vec![Addr::V4(V4IfAddr {
@@ -1689,9 +1689,9 @@ mod tests {
         assert_eq!(
             get_network_info(nonexistent_pid, &[lo, eth0]),
             (
-                "eth0".to_string(),
-                "192.168.1.10".to_string(),
-                "11:22:33:44:55:66".to_string()
+                "unknown".to_string(),
+                "0.0.0.0".to_string(),
+                "00:00:00:00:00:00".to_string()
             )
         );
     }
@@ -1917,13 +1917,14 @@ mod tests {
             Some(0),
             Some("root"),
             0,
+            "GPU-1",
             25,
             10,
             5,
         );
         assert_eq!(
             verbose,
-            "Type: gpu, PID: 42, Comm: nvidia-smi, Parent PID: 1, Parent Comm: systemd, User ID: 0, User: root, GPU: 0, VRAM: 25%, Encoder: 10%, Decoder: 5%"
+            "Type: gpu, PID: 42, Comm: nvidia-smi, Parent PID: 1, Parent Comm: systemd, User ID: 0, User: root, GPU: 0, GPU UUID: GPU-1, VRAM: 25%, Encoder: 10%, Decoder: 5%"
         );
 
         let compact = format_gpu_prose(
@@ -1935,13 +1936,14 @@ mod tests {
             None,
             None,
             0,
+            "GPU-1",
             25,
             10,
             5,
         );
         assert_eq!(
             compact,
-            "Type: gpu, PID: 42, Comm: nvidia-smi, GPU: 0, VRAM: 25%, Encoder: 10%, Decoder: 5%"
+            "Type: gpu, PID: 42, Comm: nvidia-smi, GPU: 0, GPU UUID: GPU-1, VRAM: 25%, Encoder: 10%, Decoder: 5%"
         );
     }
 
@@ -1973,7 +1975,7 @@ mod tests {
             1024,
             512,
             12,
-            10,
+            UniqueInodes::Exact(10),
         );
         assert_eq!(
             verbose,
@@ -1981,7 +1983,20 @@ mod tests {
         );
 
         let compact = format_io_prose(
-            false, 42, "bash", None, None, None, None, None, 100, 50, 1024, 512, 12, 10,
+            false,
+            42,
+            "bash",
+            None,
+            None,
+            None,
+            None,
+            None,
+            100,
+            50,
+            1024,
+            512,
+            12,
+            UniqueInodes::Exact(10),
         );
         assert_eq!(
             compact,
@@ -2374,6 +2389,7 @@ mod tests {
             Some(0),
             Some("root"),
             0,
+            "GPU-1",
             25,
             10,
             5,
@@ -2386,8 +2402,9 @@ mod tests {
         assert_eq!(parsed_verbose["Username"], "root");
         assert_eq!(parsed_verbose["GPU_ID"], 0);
 
-        let compact =
-            format_gpu_process_json(false, 42, hostile, None, None, None, None, 0, 25, 10, 5);
+        let compact = format_gpu_process_json(
+            false, 42, hostile, None, None, None, None, 0, "GPU-1", 25, 10, 5,
+        );
         assert_valid_json(&compact);
         let parsed: serde_json::Value = serde_json::from_str(&compact).unwrap();
         assert_eq!(parsed["Comm"], hostile);
@@ -2420,7 +2437,7 @@ mod tests {
             1024,
             512,
             12,
-            10,
+            UniqueInodes::Exact(10),
         );
         assert_valid_json(&verbose);
         // verbose mode carries the owner and state fields with their values
@@ -2431,7 +2448,20 @@ mod tests {
         assert_eq!(parsed_verbose["Open_FDs"], 12);
 
         let compact = format_io_json(
-            false, 42, hostile, None, None, None, None, None, 100, 50, 1024, 512, 12, 10,
+            false,
+            42,
+            hostile,
+            None,
+            None,
+            None,
+            None,
+            None,
+            100,
+            50,
+            1024,
+            512,
+            12,
+            UniqueInodes::Exact(10),
         );
         assert_valid_json(&compact);
         let parsed: serde_json::Value = serde_json::from_str(&compact).unwrap();
@@ -2759,23 +2789,13 @@ mod tests {
     #[test]
     fn test_format_bound_prose() {
         let verbose = format_bound_prose(
+            BoundFields::All,
             true,
             42,
             "bash",
             Some(1),
             Some("systemd"),
-            10,
-            20,
-            30,
-            40,
-            50,
-            60,
-            70,
-            80,
-            90,
-            100,
-            110,
-            120,
+            [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120],
         );
         assert_eq!(
             verbose,
@@ -2788,7 +2808,13 @@ mod tests {
         );
 
         let compact = format_bound_prose(
-            false, 42, "bash", None, None, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120,
+            BoundFields::All,
+            false,
+            42,
+            "bash",
+            None,
+            None,
+            [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120],
         );
         assert_eq!(
             compact,
@@ -2804,23 +2830,13 @@ mod tests {
     #[test]
     fn test_format_bound_json() {
         let verbose = format_bound_json(
+            BoundFields::All,
             true,
             42,
             "bash",
             Some(1),
             Some("systemd"),
-            10,
-            20,
-            30,
-            40,
-            50,
-            60,
-            70,
-            80,
-            90,
-            100,
-            110,
-            120,
+            [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120],
         );
         assert_eq!(
             verbose,
@@ -2833,7 +2849,13 @@ mod tests {
         );
 
         let compact = format_bound_json(
-            false, 42, "bash", None, None, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120,
+            BoundFields::All,
+            false,
+            42,
+            "bash",
+            None,
+            None,
+            [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120],
         );
         assert_eq!(
             compact,
@@ -2846,9 +2868,7 @@ mod tests {
         );
 
         // comm containing characters that need JSON escaping must come through json_quoted
-        let escaped = format_bound_json(
-            false, 7, "a\"b", None, None, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        );
+        let escaped = format_bound_json(BoundFields::All, false, 7, "a\"b", None, None, [0; 12]);
         assert!(escaped.contains("\"Comm\": \"a\\\"b\""));
     }
 
@@ -3655,7 +3675,6 @@ mod monitor_fix_tests {
         time::{Duration, Instant},
     };
 
-    use machine_info::GraphicsProcessUtilization;
     use panhandle_common::{NetStats, NetWaitEvent, SocketStatsEvent};
 
     use crate::{
@@ -3829,8 +3848,11 @@ mod monitor_fix_tests {
         assert_eq!(net_wait_for(&mut map, ProcKey::new(7, 60), 2), (0, 0));
         assert_eq!(map[&7].starttime, Some(60));
         // and pruning against a live set where pid 7 has yet another starttime drops it
-        let live = HashMap::from([(7u32, 70u64)]);
-        prune_net_wait(&mut map, &live);
+        let scan = BoundsScan {
+            listed: HashSet::from([7]),
+            starttimes: HashMap::from([(7u32, 70u64)]),
+        };
+        prune_net_wait(&mut map, &scan, &HashSet::from([7]));
         assert!(map.is_empty());
     }
 
@@ -3870,11 +3892,16 @@ mod monitor_fix_tests {
     fn fault_state_stops_realerting_on_cumulative_count() {
         let mut state = FaultMonitorState::default();
         let k = ProcKey::new(1, 1);
-        assert_eq!(state.observe(k, 500, 0, 1), (500, 0)); // over a threshold of 100
+        state.begin_poll(Some(100));
+        // first poll: lifetime counts are only a baseline
+        assert_eq!(state.observe(k, 500, 0, 1), (0, 0));
+        state.begin_poll(Some(200));
         assert_eq!(state.observe(k, 500, 0, 2), (0, 0)); // no new faults: no re-alert
+        state.begin_poll(Some(300));
         assert_eq!(state.observe(k, 650, 0, 3), (150, 0));
-        // a reused pid starts from its own process-start baseline
-        assert_eq!(state.observe(ProcKey::new(1, 2), 20, 0, 4), (20, 0));
+        // a reused pid that started since the previous poll counts from process start
+        state.begin_poll(Some(400));
+        assert_eq!(state.observe(ProcKey::new(1, 350), 20, 0, 4), (20, 0));
     }
 
     // --- item 5: unique inodes from fdinfo ---
@@ -3950,9 +3977,9 @@ mod monitor_fix_tests {
 
     #[test]
     fn gpu_processes_are_deduped_by_pid() {
-        let p = |pid, gpu, memory, encoder, decoder| GraphicsProcessUtilization {
+        let p = |pid, gpu, memory, encoder, decoder| GpuProcessSample {
             pid,
-            gpu,
+            sm: gpu,
             memory,
             encoder,
             decoder,
@@ -3965,7 +3992,7 @@ mod monitor_fix_tests {
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].pid, 10);
         assert_eq!(
-            (out[0].gpu, out[0].memory, out[0].encoder, out[0].decoder),
+            (out[0].sm, out[0].memory, out[0].encoder, out[0].decoder),
             (5, 9, 2, 0)
         );
         assert_eq!(out[1].pid, 20);
@@ -4077,11 +4104,15 @@ mod monitor_fix_tests {
             apply_net_wait_event(&net_wait, &NetWaitEvent::new(pid, 1));
         }
         let mut map = net_wait.lock().unwrap();
-        finish_bounds_scan(&mut map, None, 1000);
+        let existed: HashSet<u32> = map.keys().copied().collect();
+        finish_bounds_scan(&mut map, None, &existed, 1000);
         assert_eq!(map.len(), 10, "failed scan must not prune");
 
-        let live: HashMap<u32, u64> = (0..4).map(|p| (p, 1)).collect();
-        finish_bounds_scan(&mut map, Some(&live), 1000);
+        let scan = BoundsScan {
+            listed: (0..4).collect(),
+            starttimes: (0..4).map(|p| (p, 1)).collect(),
+        };
+        finish_bounds_scan(&mut map, Some(&scan), &existed, 1000);
         assert_eq!(map.len(), 4);
 
         for pid in 100..400u32 {
@@ -4093,7 +4124,7 @@ mod monitor_fix_tests {
                 },
             );
         }
-        finish_bounds_scan(&mut map, None, 50);
+        finish_bounds_scan(&mut map, None, &HashSet::new(), 50);
         assert!(map.len() <= 50);
         assert!(map.contains_key(&399));
     }

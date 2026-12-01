@@ -24,7 +24,12 @@
   characters) and waits for panhandle to be ready instead of sleeping a fixed
   time. New checks run `--comm-allow` and `--comm-deny` against a scratch
   cgroup to verify `--cgroup` enforcement, and `--block-paths` is checked
-  through a symlink and a relative path.
+  through a symlink and a relative path. Further checks cover open blocking
+  not stopping exec, panhandle never blocking itself, exec paths over 511
+  bytes, renamed threads, symlinks and hard links to a denied program, the
+  255-byte `--block-paths` limit, Ctrl-D in bash, failed receives under
+  `--bound`, and per-interval `--memory-faults` with a helper that takes real
+  major faults.
 - The option matrix always stops panhandle, even when a case fails or panics,
   instead of leaving it running as root.
 - A unit test checks that the `linux_binprm` offsets read from kernel BTF are
@@ -38,8 +43,19 @@
   - Fixed: a program started through a file descriptor (`/dev/fd/N`,
     `fexecve`, a memfd) got around `--comm-deny`. The name of the file
     actually run is now checked too.
-  - Execve paths too long to find the program's name now fail closed in
-    both modes.
+  - Execve paths are read up to PATH_MAX (they used to fail closed past 511
+    bytes); a path that still can't be read fails closed in both modes. In
+    deny mode the caller and the file's own name are checked first, so a
+    listed program is denied even then.
+  - Fixed: open blocking with `--comm-deny` never matched. The process name
+    was compared with the stale bytes the kernel leaves after a renamed
+    task's NUL terminator; it's now read as a string.
+  - Open blocking in deny mode also matches the name of the binary a process
+    runs, so a symlink with another name doesn't get around it.
+  - `--cgroup` pointing at the cgroup root counts as system-wide for
+    `--comm-allow`. `execveat` is accepted in `--syscalls` as `execve`.
+  - With no `--comm-allow`/`--comm-deny` list, the LSM programs aren't
+    attached at all.
   - Processes are matched on their main thread's name, so io_uring workers
     and renamed threads match their process's entry.
   - The kernel's own open of a program being started no longer counts as an

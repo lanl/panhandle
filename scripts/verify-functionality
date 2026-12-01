@@ -21,9 +21,11 @@
 # input that must be rejected - each case triggering the activity it checks for. That
 # adds about 20 minutes; VERIFY_SKIP_MATRIX=1 skips it.
 #
-# The --syscalls (LSM-based process blocking) check additionally needs "bpf" in the
-# kernel's active LSM stack (/sys/kernel/security/lsm) and is skipped with a clear
-# message, not failed, if that's absent - true in some sandboxes/containers.
+# The --syscalls (LSM-based process blocking) enforcement checks additionally need "bpf"
+# in the kernel's active LSM stack (/sys/kernel/security/lsm). Without it they're
+# skipped, and a check that panhandle refuses to start --syscalls runs instead. Every
+# blocking check only targets disposable, uniquely-named test programs, and every
+# allow-list check is scoped to a scratch cgroup, so nothing else on the host is blocked.
 set -uo pipefail # not -e: run every check and report failures, don't bail on the first
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -131,6 +133,7 @@ test_validate_comm_too_long() {
 # an allow list without --cgroup would block every unlisted program machine-wide
 test_validate_system_wide_allow_refused() {
     local log="$WORKDIR/system_wide_allow.log"
+    # shellcheck disable=SC2024 # the log is ours (WORKDIR)
     ! sudo "$BIN" --syscalls execve --comm-allow true >"$log" 2>&1 \
         && grep -q "allow-system-wide" "$log"
 }
@@ -193,6 +196,20 @@ test_bash_attaches() {
     grep -q "attached eBPF uprobe 'readline'" "$log"
 }
 
+# readline returns NULL at end of input (Ctrl-D): the command typed before it is
+# reported, the EOF isn't (as an event with an empty entry).
+test_bash_eof_not_an_event() {
+    local log="$WORKDIR/bash_eof.log"
+    timeout 12 sudo "$BIN" --bash --json --debug >"$log" 2>&1 &
+    local ph_pid=$!
+    wait_monitoring "$log"
+    # no "exit": the shell ends on EOF, i.e. readline returning NULL
+    printf 'echo pnh_eof_marker\n' | script -qec "bash --norc --noprofile -i" /dev/null >/dev/null 2>&1
+    sleep 1
+    stop_panhandle "$ph_pid"
+    grep -q '"entry":"echo pnh_eof_marker"' "$log" && ! grep -q '"entry":""' "$log"
+}
+
 test_zsh_attaches() {
     local log="$WORKDIR/zsh.log"
     timeout 2 sudo "$BIN" --zsh --debug >"$log" 2>&1
@@ -231,19 +248,54 @@ test_gpu_runs_without_error() {
     ! grep -qi "^Error:" "$log"
 }
 
-# Regression test for: --memory-faults never accepted a pid_filter, despite --pid-list's
-# own help text listing memory_faults as one of the options it filters.
+# Start a process that takes major faults continuously, for $1 seconds: it writes a 64 MiB
+# file, then repeatedly drops it from the page cache and reads it back through mmap. The
+# file is in /var/tmp because tmpfs pages can't be dropped; it's unlinked straight away.
+# Prints the helper's pid.
+start_fault_helper() {
+    cat >"$WORKDIR/fault_helper.py" <<'EOF'
+import mmap, os, sys, tempfile, time
+fd, path = tempfile.mkstemp(dir=sys.argv[1], prefix="pnh_faults_")
+os.unlink(path)
+size = 64 << 20
+chunk = b"\xa5" * (1 << 20)
+for _ in range(size // len(chunk)):
+    os.write(fd, chunk)
+os.fsync(fd)
+deadline = time.monotonic() + float(sys.argv[2])
+while time.monotonic() < deadline:
+    os.posix_fadvise(fd, 0, size, os.POSIX_FADV_DONTNEED)
+    m = mmap.mmap(fd, size, prot=mmap.PROT_READ)
+    m.madvise(mmap.MADV_RANDOM)
+    total = 0
+    for off in range(0, size, mmap.PAGESIZE):
+        total += m[off]
+    m.close()
+    time.sleep(0.05)
+EOF
+    python3 "$WORKDIR/fault_helper.py" "${PANHANDLE_FAULT_DIR:-/var/tmp}" "$1" >/dev/null 2>&1 &
+    echo $!
+}
+
+# Faults are reported per interval: a process's first sighting is only a baseline, so the
+# helper must keep faulting across several polls. Also a regression test for
+# --memory-faults ignoring --pid-list, which its help text says it honours.
 test_memory_faults_pid_filter() {
     local log_all="$WORKDIR/mf_all.log"
     local log_filtered="$WORKDIR/mf_filtered.log"
-    timeout 2 sudo "$BIN" --memory-faults 0 --json >"$log_all" 2>&1
-    timeout 2 sudo "$BIN" --memory-faults 0 --pid-list 1 --json >"$log_filtered" 2>&1
-    local all_count filtered_count
-    all_count=$(grep -cE '"Type":[[:space:]]*"fault"' "$log_all")
-    filtered_count=$(grep -cE '"Type":[[:space:]]*"fault"' "$log_filtered")
-    # the unfiltered run should see more than just init, and the filtered run only PID 1
-    [ "$all_count" -gt 1 ] && [ "$filtered_count" -eq 1 ] \
-        && grep -qE '"PID":[[:space:]]*1,' "$log_filtered"
+    local helper
+    helper=$(start_fault_helper 30)
+    sleep 1 # let it write its file, so the polls below see faults rather than writes
+    timeout 5 sudo "$BIN" --memory-faults 0 --poll 1 --json >"$log_all" 2>&1
+    timeout 5 sudo "$BIN" --memory-faults 0 --poll 1 --pid-list "$helper" --json >"$log_filtered" 2>&1
+    kill "$helper" 2>/dev/null
+    wait "$helper" 2>/dev/null
+    # the unfiltered run reports the helper; the filtered run reports it and nothing else
+    local others
+    others=$(grep -E '"Type":[[:space:]]*"fault"' "$log_filtered" \
+        | grep -oE '"PID":[[:space:]]*[0-9]+' | grep -vE ":[[:space:]]*${helper}\$")
+    grep -qE "\"PID\":[[:space:]]*${helper}," "$log_all" \
+        && grep -qE "\"PID\":[[:space:]]*${helper}," "$log_filtered" && [ -z "$others" ]
 }
 
 ### --- Socket monitoring: BTF tracepoint + fentry/fexit --- ###
@@ -281,6 +333,37 @@ test_bound_network_wait() {
     [ -n "$target_line" ] || return 1
     count=$(echo "$target_line" | grep -oE '"Network_Wait_Count":[[:space:]]*[0-9]+' | grep -oE '[0-9]+$')
     [ -n "$count" ] && [ "$count" -gt 0 ]
+}
+
+# A receive that fails straight away (EAGAIN on a non-blocking socket polled in a loop)
+# waited for nothing, so it isn't counted: a process doing only that has no network waits.
+test_bound_failed_recv_not_a_wait() {
+    cat >"$WORKDIR/eagain.py" <<'EOF'
+import socket, sys, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("127.0.0.1", 0))
+s.setblocking(False)
+print(flush=True)
+deadline = time.monotonic() + float(sys.argv[1])
+while time.monotonic() < deadline:
+    try:
+        s.recv(64)
+    except BlockingIOError:
+        pass
+    time.sleep(0.001)
+EOF
+    python3 "$WORKDIR/eagain.py" 8 >/dev/null 2>&1 &
+    local target=$!
+    sleep 0.5
+    local log="$WORKDIR/bound_eagain.log"
+    timeout 4 sudo "$BIN" --bound --poll 1 --pid-list "$target" --json >"$log" 2>&1
+    kill "$target" 2>/dev/null
+    wait "$target" 2>/dev/null
+    local line count
+    line=$(grep -E "\"PID\":[[:space:]]*${target}," "$log" | tail -1)
+    [ -n "$line" ] || return 1
+    count=$(echo "$line" | grep -oE '"Network_Wait_Count":[[:space:]]*[0-9]+' | grep -oE '[0-9]+$')
+    [ "${count:-0}" -eq 0 ]
 }
 
 ### --- Config file loading: YAML, merge precedence, output-type merge --- ###
@@ -411,19 +494,22 @@ test_syscalls_block_execve() {
 
 ### --- On a kernel where "bpf" is absent from the active LSM list, the LSM program ###
 ### still loads and attaches without error (BPF_RAW_TRACEPOINT_OPEN doesn't check   ###
-### LSM registration), but the kernel never invokes the hook, so --syscalls silently ###
-### blocks nothing. panhandle must warn loudly about this instead of running quiet. ###
+### LSM registration), but the kernel never invokes the hook, so --syscalls would   ###
+### silently block nothing. panhandle must refuse to start instead.                 ###
 
-test_syscalls_warns_when_lsm_inactive() {
-    local log="$WORKDIR/syscalls_warn.log"
-    timeout 2 sudo "$BIN" --syscalls execve --comm-deny nonexistent_cmm --debug \
-        >"$log" 2>&1
-    grep -qi "bpf.*LSM, which is not in this kernel's active LSM list" "$log"
+test_syscalls_refuses_when_lsm_inactive() {
+    local log="$WORKDIR/syscalls_refuse.log"
+    local rc=0
+    timeout 5 sudo "$BIN" --syscalls execve --comm-deny nonexistent_cmm --debug \
+        >"$log" 2>&1 || rc=$?
+    # exits by itself with an error (124 would mean it kept running until the timeout)
+    [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ] \
+        && grep -qi "bpf.*LSM, which is not in this kernel's active LSM list" "$log"
 }
 
-### --- --cgroup: only checks that the LsmCgroup attach itself succeeds without error -  ###
-### same "bpf" LSM-active limitation as plain --syscalls applies (see above), so this   ###
-### can't verify actual enforcement on a host without "bpf" active either.             ###
+### --- --cgroup: checks the LsmCgroup attach itself succeeds. Deny lists only: the  ###
+### root cgroup is system-wide, which --comm-allow refuses without --allow-system-wide. ###
+### Enforcement is checked in a scratch cgroup further down.                          ###
 
 test_cgroup_blocking_attaches() {
     local log="$WORKDIR/cgroup.log"
@@ -554,8 +640,8 @@ test_cgroup_allow_execve() {
 test_cgroup_deny_execve() {
     ln -sf /bin/true "$WORKDIR/pnh_al_ok"
     local result="$WORKDIR/cg_deny.rc"
-    # shellcheck disable=SC2016 # expanded by the inner shell
     cp /bin/true "$WORKDIR/pnh_dn_real"
+    # shellcheck disable=SC2016 # expanded by the inner shell
     run_in_scratch_cgroup "$result" '
         "$W/pnh_al_ok"; echo denied=$?
         /bin/true; echo other=$?
@@ -564,6 +650,185 @@ test_cgroup_deny_execve() {
 
     grep -q "^denied=[1-9]" "$result" && grep -qx "other=0" "$result" \
         && grep -q "^via_fd=[1-9]" "$result" && grep -qx "outside_ok=0" "$result"
+}
+
+# Open blocking alone doesn't stop a denied program from starting: the kernel's own open
+# of the binary being exec'd is left to execve. ldconfig is static, so it runs without
+# opening any libraries; "-p" then opens /etc/ld.so.cache, which is denied.
+test_syscalls_open_block_allows_exec() {
+    local target="$WORKDIR/pnh_ob_exec"
+    ln -sf /usr/sbin/ldconfig "$target"
+    local log="$WORKDIR/open_exec.log"
+    timeout 15 sudo "$BIN" --syscalls openat --comm-deny "$(basename "$target")" --debug \
+        >"$log" 2>&1 &
+    local ph_pid=$!
+    wait_monitoring "$log"
+    local start_rc=0 open_rc=0
+    "$target" --version >/dev/null 2>&1 || start_rc=$?
+    "$target" -p >/dev/null 2>&1 || open_rc=$?
+    stop_panhandle "$ph_pid"
+    [ "$start_rc" -eq 0 ] && [ "$open_rc" -ne 0 ]
+}
+
+# panhandle never blocks itself: moved into a cgroup where an allow list (that doesn't
+# list it) blocks every open and exec, it keeps reading /proc and reporting.
+test_cgroup_allow_exempts_panhandle() {
+    local cg="/sys/fs/cgroup/pnh_verify_self_$$_$RANDOM"
+    local log="$WORKDIR/self_exempt.log"
+    sudo mkdir "$cg" || return 1
+    timeout 20 sudo "$BIN" --syscalls execve,openat --comm-allow pnh_self_only --cgroup "$cg" \
+        --cpu --poll 1 --json --debug >"$log" 2>&1 &
+    local ph_pid=$!
+    wait_monitoring "$log"
+    local pid="" moved=1 candidate
+    for candidate in $(pgrep -x panhandle); do
+        tr '\0' ' ' <"/proc/$candidate/cmdline" 2>/dev/null | grep -q -- "--cgroup $cg " && pid=$candidate
+    done
+    [ -n "$pid" ] && echo "$pid" | sudo tee "$cg/cgroup.procs" >/dev/null && moved=0
+    sleep 0.5
+    local before after
+    before=$(grep -cE '"Type":[[:space:]]*"cpu"' "$log")
+    sleep 4
+    after=$(grep -cE '"Type":[[:space:]]*"cpu"' "$log")
+    stop_panhandle "$ph_pid"
+    sudo rmdir "$cg"
+    [ "$moved" -eq 0 ] && [ "$after" -gt "$before" ] && ! grep -q "^Error:" "$log"
+}
+
+# A directory chain under $WORKDIR whose full path is about $1 bytes, created and printed.
+make_long_dir() {
+    local dir="$WORKDIR" part
+    part=$(printf 'd%.0s' $(seq 1 100))
+    while [ "${#dir}" -lt "$1" ]; do
+        dir="$dir/$part"
+    done
+    mkdir -p "$dir" && echo "$dir"
+}
+
+# The new program's name is the last component of the exec path, which is read in
+# 511-byte chunks up to PATH_MAX: a path several chunks long still resolves to its name,
+# in deny mode (system-wide) and in allow mode (in a scratch cgroup).
+test_long_exec_path() {
+    local dir
+    dir=$(make_long_dir 1500) || return 1
+    ln -sf /bin/true "$dir/pnh_long_deny"
+    ln -sf /bin/true "$dir/pnh_al_ok"
+    ln -sf /bin/true "$WORKDIR/pnh_al_ok"
+    echo "$dir/pnh_al_ok" >"$WORKDIR/longpath"
+
+    local log="$WORKDIR/long_deny.log"
+    timeout 15 sudo "$BIN" --syscalls execve --comm-deny pnh_long_deny --debug >"$log" 2>&1 &
+    local ph_pid=$!
+    wait_monitoring "$log"
+    local deny_rc=0 other_rc=0
+    "$dir/pnh_long_deny" >/dev/null 2>&1 || deny_rc=$?
+    "$WORKDIR/pnh_al_ok" >/dev/null 2>&1 || other_rc=$?
+    stop_panhandle "$ph_pid"
+
+    local result="$WORKDIR/long_allow.rc"
+    # shellcheck disable=SC2016 # expanded by the inner shell
+    run_in_scratch_cgroup "$result" '
+        read -r p <"$W/longpath"; "$p"; echo long_allowed=$?
+        /bin/true; echo unlisted=$?' \
+        --comm-allow pnh_al_ok
+
+    [ "$deny_rc" -ne 0 ] && [ "$other_rc" -eq 0 ] \
+        && grep -qx "long_allowed=0" "$result" && grep -q "^unlisted=[1-9]" "$result"
+}
+
+# A process is matched on its main thread's comm: a thread that renamed itself and then
+# execs is still the denied process. The process is started before panhandle (it couldn't
+# be started after), then waits for the go-ahead.
+test_renamed_thread_still_denied() {
+    cat >"$WORKDIR/thread_exec.py" <<'EOF'
+import os, sys, threading, time
+go = sys.argv[1]
+def worker():
+    with open(f"/proc/self/task/{threading.get_native_id()}/comm", "w") as f:
+        f.write("pnh_renamed")
+    while not os.path.exists(go):
+        time.sleep(0.05)
+    try:
+        os.execv("/bin/true", ["true"])
+    except OSError as e:
+        print(f"denied errno={e.errno}", flush=True)
+t = threading.Thread(target=worker)
+t.start()
+t.join()
+EOF
+    ln -sf "$(readlink -f /usr/bin/python3)" "$WORKDIR/pnh_thr_vrfy"
+    ln -sf "$(readlink -f /usr/bin/python3)" "$WORKDIR/pnh_thr_ctrl"
+    local go="$WORKDIR/thr_go"
+    rm -f "$go"
+    "$WORKDIR/pnh_thr_vrfy" "$WORKDIR/thread_exec.py" "$go" >"$WORKDIR/thr_denied.out" 2>&1 &
+    local denied_pid=$!
+    "$WORKDIR/pnh_thr_ctrl" "$WORKDIR/thread_exec.py" "$go" >"$WORKDIR/thr_ctrl.out" 2>&1 &
+    local ctrl_pid=$!
+    sleep 1 # both have renamed their worker thread
+
+    local log="$WORKDIR/thread_deny.log"
+    timeout 15 sudo "$BIN" --syscalls execve --comm-deny pnh_thr_vrfy --debug >"$log" 2>&1 &
+    local ph_pid=$!
+    wait_monitoring "$log"
+    : >"$go"
+    local ctrl_rc=0
+    wait "$denied_pid"
+    wait "$ctrl_pid" || ctrl_rc=$?
+    stop_panhandle "$ph_pid"
+    grep -q "^denied errno=1$" "$WORKDIR/thr_denied.out" \
+        && [ "$ctrl_rc" -eq 0 ] && [ ! -s "$WORKDIR/thr_ctrl.out" ]
+}
+
+# A symlink with another name to a denied binary is still denied (the file exec'd is the
+# denied one). A hard link under another name is a different name, so it runs: that's
+# the documented limit of matching by name.
+test_deny_via_links() {
+    cp /bin/true "$WORKDIR/pnh_dn_bin"
+    ln -sf "$WORKDIR/pnh_dn_bin" "$WORKDIR/pnh_dn_sym"
+    ln -f "$WORKDIR/pnh_dn_bin" "$WORKDIR/pnh_dn_hard"
+    local log="$WORKDIR/links_deny.log"
+    timeout 15 sudo "$BIN" --syscalls execve --comm-deny pnh_dn_bin --debug >"$log" 2>&1 &
+    local ph_pid=$!
+    wait_monitoring "$log"
+    local direct_rc=0 sym_rc=0 hard_rc=0
+    "$WORKDIR/pnh_dn_bin" >/dev/null 2>&1 || direct_rc=$?
+    "$WORKDIR/pnh_dn_sym" >/dev/null 2>&1 || sym_rc=$?
+    "$WORKDIR/pnh_dn_hard" >/dev/null 2>&1 || hard_rc=$?
+    stop_panhandle "$ph_pid"
+    [ "$direct_rc" -ne 0 ] && [ "$sym_rc" -ne 0 ] && [ "$hard_rc" -eq 0 ]
+}
+
+# --block-paths entries are limited to 255 bytes, as given and after symlinks are
+# resolved. Only startup validation runs here (the comm list matches nothing).
+test_block_paths_length_limit() {
+    local p255
+    p255="/tmp/$(printf 'p%.0s' $(seq 1 250))"
+    local p256="${p255}q"
+    local ok_log="$WORKDIR/bp255.log" long_log="$WORKDIR/bp256.log" link_log="$WORKDIR/bplink.log"
+    timeout 3 sudo "$BIN" --syscalls openat --comm-deny nonexistent_cmm --block-paths "$p255" \
+        --debug >"$ok_log" 2>&1
+
+    local long_rc=0
+    timeout 5 sudo "$BIN" --syscalls openat --comm-deny nonexistent_cmm --block-paths "$p256" \
+        >"$long_log" 2>&1 || long_rc=$?
+
+    # a short symlink to a file whose real path is 256 bytes
+    local dir file
+    dir="$(readlink -f "$WORKDIR")/$(printf 'r%.0s' $(seq 1 100))"
+    mkdir -p "$dir"
+    file="$dir/$(printf 'f%.0s' $(seq 1 $((255 - ${#dir}))))"
+    : >"$file"
+    ln -sf "$file" "$WORKDIR/bp_short"
+    local link_rc=0
+    timeout 5 sudo "$BIN" --syscalls openat --comm-deny nonexistent_cmm \
+        --block-paths "$WORKDIR/bp_short" >"$link_log" 2>&1 || link_rc=$?
+
+    [ "${#p255}" -eq 255 ] && [ "${#file}" -eq 256 ] \
+        && grep -q "monitoring for events" "$ok_log" && ! grep -q "^Error:" "$ok_log" \
+        && [ "$long_rc" -ne 0 ] && [ "$long_rc" -ne 124 ] \
+        && grep -q "Path exceeds maximum length of 255 bytes" "$long_log" \
+        && [ "$link_rc" -ne 0 ] && [ "$link_rc" -ne 124 ] \
+        && grep -q "longer than the 255-byte limit" "$link_log"
 }
 
 echo
@@ -589,6 +854,7 @@ check "default monitor captures execveat (fexecve) too" test_default_execveat_ca
 echo
 echo "=== Shell monitors ==="
 check "--bash readline uprobe attaches" test_bash_attaches
+check "--bash: Ctrl-D (readline returning NULL) is not reported as a command" test_bash_eof_not_an_event
 check "--zsh zlentry uprobe attaches" test_zsh_attaches
 
 echo
@@ -603,6 +869,7 @@ echo
 echo "=== Socket and process-bounds monitors ==="
 check "--socket BTF tracepoint attaches" test_socket_attaches
 check "--bound reports nonzero network wait" test_bound_network_wait
+check "--bound: receives that fail at once (EAGAIN) are not network waits" test_bound_failed_recv_not_a_wait
 
 echo
 echo "=== Config file loading ==="
@@ -626,17 +893,24 @@ if grep -q "bpf" /sys/kernel/security/lsm 2>/dev/null; then
 else
     skip "--syscalls execve blocking" "kernel's active LSM stack has no 'bpf' entry (/sys/kernel/security/lsm)"
     skip "--syscalls openat path blocking" "kernel's active LSM stack has no 'bpf' entry (/sys/kernel/security/lsm)"
-    check "--syscalls refuses to start when the bpf LSM is inactive" test_syscalls_warns_when_lsm_inactive
+    check "--syscalls refuses to start when the bpf LSM is inactive" test_syscalls_refuses_when_lsm_inactive
 fi
 check "--cgroup scoped LSM hook attaches without error" test_cgroup_blocking_attaches
 if grep -q "bpf" /sys/kernel/security/lsm 2>/dev/null; then
     check "--cgroup --comm-allow: only listed programs (and interpreters) start, inside the cgroup only" test_cgroup_allow_execve
     check "--cgroup --comm-deny: the denied program can't start inside the cgroup (also via /dev/fd), can outside" test_cgroup_deny_execve
+    check "--syscalls openat --comm-deny: the program still starts, only its opens are denied" test_syscalls_open_block_allows_exec
+    check "--cgroup --comm-allow never blocks panhandle itself" test_cgroup_allow_exempts_panhandle
+    check "exec paths longer than 511 bytes resolve to the program's name (deny, and allow in a cgroup)" test_long_exec_path
+    check "a thread that renamed itself is matched as its (denied) process" test_renamed_thread_still_denied
+    check "a symlink to a denied binary is denied; a hard link under another name is not" test_deny_via_links
 else
     skip "--cgroup execve enforcement" "kernel's active LSM stack has no 'bpf' entry (/sys/kernel/security/lsm)"
+    skip "further enforcement checks (open vs exec, self-exemption, long paths, threads, links)" "kernel's active LSM stack has no 'bpf' entry (/sys/kernel/security/lsm)"
 fi
 check "--syscalls open,openat,creat loads block_open once and runs" test_syscalls_open_variants_load
 check "--cgroup with open,openat,creat loads block_open_cgroup and runs" test_cgroup_open_variants_load
+check "--block-paths accepts 255 bytes, rejects 256 (as given or after resolving symlinks)" test_block_paths_length_limit
 
 ### --- Option matrix: one check per group; each group's case count and any failing --- ###
 ### cases are echoed (every case runs from the CLI and from YAML and JSON config).    ###

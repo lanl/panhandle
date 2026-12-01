@@ -5,7 +5,8 @@
 - Changed: `--syscalls execve` now also matches the program being started.
   `--comm-deny cat` stops `cat` from running at all (and scripts whose
   interpreter is listed), not just `cat` launching other programs.
-  `--comm-allow` only lets listed programs be started, whoever starts them.
+  `--comm-allow` only lets listed programs be started, whoever starts them,
+  and a script only if its interpreter is listed too.
 - Fixed: `--block-paths` never blocked anything. `bpf_d_path` leaves a stale
   copy of the path's tail after the NUL terminator, so the 256-byte lookup
   key never matched the zero-padded `BLOCKED_PATHS` entries. The bytes past
@@ -15,10 +16,18 @@
 - Docs: `--help` and the man page explain how process names (comm) are
   matched, including symlinked interpreters and directly-run scripts.
 - Clippy is clean with `-D warnings`: `too_many_arguments` is allowed in the
-  workspace `Cargo.toml` rather than on each command line.
+  workspace `Cargo.toml` rather than on each command line. CI, `scripts/lint`
+  and the pre-commit hook also lint the eBPF crate for its BPF target.
 - `scripts/verify-functionality` checks every side of execve blocking (the
-  caller, the program started, and a script's interpreter) and waits for
-  panhandle to be ready instead of sleeping a fixed time.
+  caller, the program started, a script's interpreter, and names over 15
+  characters) and waits for panhandle to be ready instead of sleeping a fixed
+  time. New checks run `--comm-allow` and `--comm-deny` against a scratch
+  cgroup to verify `--cgroup` enforcement, and `--block-paths` is checked
+  through a symlink and a relative path.
+- The option matrix always stops panhandle, even when a case fails or panics,
+  instead of leaving it running as root.
+- A unit test checks that the `linux_binprm` offsets read from kernel BTF are
+  plausible.
 - Dependencies updated to the latest releases (tokio 1.54, clap 4.6.10,
   reqwest 0.13.5, ...), and bpf-linker to 0.13.0.
 

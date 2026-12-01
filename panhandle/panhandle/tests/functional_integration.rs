@@ -239,7 +239,8 @@ fn spawn_and_collect(mut cmd: Command, trigger: impl FnOnce(), total: Duration) 
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn().expect("spawn panhandle");
+    let mut guard = ChildGuard(cmd.spawn().expect("spawn panhandle"));
+    let child = &mut guard.0;
     // drain both pipes concurrently so a chatty monitor can't block on a full pipe
     let drain = |mut r: Box<dyn Read + Send>| {
         thread::spawn(move || {
@@ -261,25 +262,44 @@ fn spawn_and_collect(mut cmd: Command, trigger: impl FnOnce(), total: Duration) 
         }
         thread::sleep(Duration::from_millis(50));
     };
-    let mut exited = exited_by(&mut child, ATTACH_WAIT.min(total));
+    let mut exited = exited_by(child, ATTACH_WAIT.min(total));
     if exited.is_none() {
         trigger();
-        exited = exited_by(&mut child, total);
+        exited = exited_by(child, total);
     }
     if exited.is_none() {
-        let _ = Command::new("kill")
-            .args(["-INT", &child.id().to_string()])
-            .status();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(50));
-        }
-        let _ = child.kill();
-        let _ = child.wait();
+        stop_child(child);
     }
+    drop(guard);
     let mut out = String::from_utf8_lossy(&out_t.join().unwrap()).to_string();
     out += &String::from_utf8_lossy(&err_t.join().unwrap());
     Run { out, exited }
+}
+
+/// SIGINT first so panhandle detaches cleanly, then SIGKILL if it hasn't exited in 3s.
+fn stop_child(child: &mut std::process::Child) {
+    if child.try_wait().ok().flatten().is_some() {
+        return;
+    }
+    let _ = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while child.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Stops panhandle when dropped, including when a trigger or assertion panics mid-run:
+/// otherwise a failed case leaves a root panhandle (and its probes) running after the
+/// test binary exits.
+struct ChildGuard(std::process::Child);
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        stop_child(&mut self.0);
+    }
 }
 
 fn prerequisites() {

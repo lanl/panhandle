@@ -161,7 +161,7 @@ pub struct RawArgs {
 
     /// Specify a comma separated list of process names (comm) that will be allowed to execute the syscalls specified in --syscalls.
     /// For execve, the name matched is the program being started (its file name, truncated to 15
-    /// characters), not the process starting it.
+    /// characters), not the process starting it; a script also needs its interpreter listed.
     /// Maximum 64 process names, 15 characters each.
     #[arg(long, value_parser = validate_comm_length, num_args = 1, value_delimiter = ',', global = true)]
     #[serde(default)]

@@ -93,7 +93,7 @@ it, and panhandle prints a startup warning instead of blocking silently.
 Specify a comma separated list of file paths to be blocked when blocking processes using --syscalls. Provide comm_allow or comm_deny to control which processes are blocked. Paths are matched on the file actually opened, so symlinks in a path (e.g. /bin -> /usr/bin) are resolved at startup; a path that does not exist yet is matched as written. Maximum 64 paths.
 .TP
 \fB--comm-allow\fI <COMMS>\fR
-Specify a comma separated list of process names (comm) that will be allowed to execute the syscalls specified in --syscalls. For execve, the name matched is the program being started (its file name, truncated to 15 characters), not the process starting it. Maximum 64 process names, 15 characters each.
+Specify a comma separated list of process names (comm) that will be allowed to execute the syscalls specified in --syscalls. For execve, the name matched is the program being started (its file name, truncated to 15 characters), not the process starting it; a script also needs its interpreter listed. Maximum 64 process names, 15 characters each.
 .TP
 \fB--comm-deny\fI <COMMS>\fR
 Specify a comma separated list of process names (comm) that will be denied from executing the syscalls specified in --syscalls. For execve, a listed name is blocked both from being started (matched on the program's file name, or a script's interpreter) and from starting other programs. Maximum 64 process names, 15 characters each.

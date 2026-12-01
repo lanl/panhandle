@@ -10,7 +10,9 @@ echo "=== Project root: $PROJECT_ROOT ==="
 
 echo "=== Rust linting ==="
 cd "$PROJECT_ROOT/panhandle"
-cargo clippy --fix --allow-dirty --all-targets --all-features -- -D warnings -A clippy::too_many_arguments
+cargo clippy --fix --allow-dirty --all-targets --all-features -- -D warnings
+# the eBPF crate only builds for the BPF target, which the line above doesn't cover
+cargo +nightly clippy -p panhandle-ebpf --target bpfel-unknown-none -Z build-std=core --release -- -D warnings
 cargo fmt --all
 
 echo "=== Security audit ==="

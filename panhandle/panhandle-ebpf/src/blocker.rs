@@ -176,8 +176,9 @@ fn should_block_open(ctx: LsmContext) -> bool {
 // to the interpreter - so all of these are checked:
 // - deny list: blocked if the caller, the new program, or its interpreter is listed
 //   (`--comm-deny cat` stops cat from running and from starting anything else)
-// - allow list: blocked unless the new program itself is listed; who starts it doesn't
-//   matter, otherwise every child of an allowed shell would also need listing
+// - allow list: blocked unless the new program itself, and for a script its interpreter,
+//   is listed; who starts it doesn't matter, otherwise every child of an allowed shell
+//   would also need listing
 #[lsm(hook = "bprm_check_security")]
 pub fn block_execve(ctx: LsmContext) -> i32 {
     mac_verdict(should_block_execve(ctx))
@@ -198,8 +199,17 @@ fn should_block_execve(ctx: LsmContext) -> bool {
 
     if get_list_mode() == ALLOW_LIST {
         // couldn't read the new program's name: fail closed, like a missing allow entry
-        return match new_comm {
-            Some(comm) => comm_list_value(&comm) != ALLOW_LIST,
+        let Some(comm) = new_comm else {
+            return true;
+        };
+        if comm_list_value(&comm) != ALLOW_LIST {
+            return true;
+        }
+        // a script is only allowed if its interpreter is too, so allowing job.py
+        // doesn't let it run under an interpreter that isn't itself allowed. For
+        // non-scripts interp is the program itself, already checked above.
+        return match exec_comm(bprm, interp_offset) {
+            Some(interp) => comm_list_value(&interp) != ALLOW_LIST,
             None => true,
         };
     }

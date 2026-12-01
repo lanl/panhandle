@@ -276,4 +276,25 @@ mod tests {
             "implausible f_path offset {off}"
         );
     }
+
+    // execve blocking reads these two `const char *` fields of struct linux_binprm. Both
+    // are pointers, so they must be 8-byte aligned, distinct, and within the struct (a
+    // few hundred bytes on every kernel since 5.x).
+    #[test]
+    fn kernel_linux_binprm_offsets_are_plausible() {
+        if !std::path::Path::new(KERNEL_BTF_PATH).exists() {
+            return;
+        }
+        let filename =
+            kernel_struct_member_offset("linux_binprm", "filename").expect("linux_binprm.filename");
+        let interp =
+            kernel_struct_member_offset("linux_binprm", "interp").expect("linux_binprm.interp");
+        for (name, off) in [("filename", filename), ("interp", interp)] {
+            assert!(
+                off.is_multiple_of(8) && off < 1024,
+                "implausible linux_binprm.{name} offset {off}"
+            );
+        }
+        assert_ne!(filename, interp);
+    }
 }

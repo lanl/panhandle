@@ -95,7 +95,11 @@ jobs:
       - name: Clippy
         run: |
           cd panhandle
-          cargo clippy --all-targets --all-features -- -D warnings -A clippy::too_many_arguments
+          cargo clippy --all-targets --all-features -- -D warnings
+      - name: Clippy (eBPF crate, BPF target)
+        run: |
+          cd panhandle
+          cargo +nightly clippy -p panhandle-ebpf --target bpfel-unknown-none -Z build-std=core --release -- -D warnings
 
   test:
     runs-on: ubuntu-latest

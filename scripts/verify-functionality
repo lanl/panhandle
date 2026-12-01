@@ -331,11 +331,24 @@ test_bash_zsh_shells_combined() {
 ### a bug here can't block anything else on the host. Skipped if the kernel's active ###
 ### LSM stack doesn't include "bpf".                                                 ###
 
+# Stop a backgrounded `timeout ... sudo panhandle`: timeout forwards the signal through
+# sudo to panhandle, which detaches its probes on SIGINT.
+stop_panhandle() {
+    kill -INT "$1" 2>/dev/null
+    local _
+    for _ in $(seq 1 20); do
+        kill -0 "$1" 2>/dev/null || break
+        sleep 0.25
+    done
+    kill "$1" 2>/dev/null
+    wait "$1" 2>/dev/null
+}
+
 # Wait (up to ~10s) until panhandle reports its probes are live, so enforcement checks
 # don't race the LSM attach.
 wait_monitoring() {
-    local i
-    for i in $(seq 1 40); do
+    local _
+    for _ in $(seq 1 40); do
         grep -q "monitoring for events\|^Error:" "$1" 2>/dev/null && return 0
         sleep 0.25
     done
@@ -348,29 +361,33 @@ test_syscalls_block_execve() {
     local target="$WORKDIR/pnhandle_vrfy" # <=15 chars: the kernel truncates comm there anyway
     local control="$WORKDIR/pnhandle_ctrl"
     local script="$WORKDIR/pnh_vrfy_script"
+    local long_name="$WORKDIR/pnh_long_name_0123456789" # 25 chars; comm is the first 15
     ln -sf /bin/sh "$target"
     ln -sf /bin/sh "$control"
+    ln -sf /bin/true "$long_name"
     printf '#!%s\nexit 0\n' "$target" >"$script"
     chmod +x "$script"
 
     local log="$WORKDIR/syscalls.log"
-    timeout 12 sudo "$BIN" --syscalls execve --comm-deny "$(basename "$target")" --debug \
+    timeout 15 sudo "$BIN" --syscalls execve \
+        --comm-deny "$(basename "$target"),$(basename "$long_name" | cut -c1-15)" --debug \
         >"$log" 2>&1 &
     local ph_pid=$!
     wait_monitoring "$log"
 
-    local caller_rc=0 started_rc=0 interp_rc=0 control_rc=0
+    local caller_rc=0 started_rc=0 interp_rc=0 control_rc=0 long_rc=0
     # started via the control shell, so only the deny-listed *caller* is in play
     "$control" -c "exec $target -c /bin/true" >/dev/null 2>&1 || caller_rc=$?
     "$control" -c "$target -c true" >/dev/null 2>&1 || started_rc=$?
     "$script" >/dev/null 2>&1 || interp_rc=$?
     "$control" -c /bin/true >/dev/null 2>&1 || control_rc=$?
+    # the kernel truncates comm to 15 chars, so the listed 15-char prefix blocks it
+    "$long_name" >/dev/null 2>&1 || long_rc=$?
 
-    sudo kill "$ph_pid" 2>/dev/null
-    wait "$ph_pid" 2>/dev/null
+    stop_panhandle "$ph_pid"
 
     [ "$caller_rc" -ne 0 ] && [ "$started_rc" -ne 0 ] && [ "$interp_rc" -ne 0 ] \
-        && [ "$control_rc" -eq 0 ]
+        && [ "$control_rc" -eq 0 ] && [ "$long_rc" -ne 0 ]
 }
 
 ### --- On a kernel where "bpf" is absent from the active LSM list, the LSM program ###
@@ -418,31 +435,115 @@ test_cgroup_open_variants_load() {
 }
 
 # Enforcement (needs "bpf" in the active LSM stack): the denied comm can't open the
-# --block-paths file, but can still open other files, and other comms can open it.
+# --block-paths files, but can still open other files, and other comms can open them.
+# Paths are matched on the file actually opened, so a path given through a symlink, or
+# relative to panhandle's working directory, must block the real file too.
 test_syscalls_block_open_path() {
     local target="$WORKDIR/pnhandle_cat"
     local secret="$WORKDIR/secret.txt"
     local other="$WORKDIR/other.txt"
+    local real="$WORKDIR/real.txt"
+    local relative="$WORKDIR/relative.txt"
     ln -sf /bin/cat "$target"
     echo secret >"$secret"
     echo other >"$other"
-    chmod 644 "$secret" "$other"
+    echo real >"$real"
+    echo relative >"$relative"
+    ln -sf "$real" "$WORKDIR/link.txt"
+    chmod 644 "$secret" "$other" "$real" "$relative"
 
     local log="$WORKDIR/open_block.log"
-    timeout 4 sudo "$BIN" --syscalls openat --comm-deny "$(basename "$target")" \
-        --block-paths "$secret" --debug >"$log" 2>&1 &
+    (cd "$WORKDIR" && exec timeout 15 sudo "$BIN" --syscalls openat --comm-deny "$(basename "$target")" \
+        --block-paths "$secret,$WORKDIR/link.txt,relative.txt" --debug >"$log" 2>&1) &
     local ph_pid=$!
-    sleep 1.5 # let the LSM hook attach
+    wait_monitoring "$log"
 
-    local blocked_rc=0 other_rc=0 control_rc=0
+    local blocked_rc=0 other_rc=0 control_rc=0 link_rc=0 relative_rc=0
     "$target" "$secret" >/dev/null 2>&1 || blocked_rc=$?
     "$target" "$other" >/dev/null 2>&1 || other_rc=$?
     /bin/cat "$secret" >/dev/null 2>&1 || control_rc=$?
+    "$target" "$real" >/dev/null 2>&1 || link_rc=$?
+    "$target" "$relative" >/dev/null 2>&1 || relative_rc=$?
 
-    kill "$ph_pid" 2>/dev/null
-    wait "$ph_pid" 2>/dev/null
+    stop_panhandle "$ph_pid"
 
-    [ "$blocked_rc" -ne 0 ] && [ "$other_rc" -eq 0 ] && [ "$control_rc" -eq 0 ]
+    [ "$blocked_rc" -ne 0 ] && [ "$other_rc" -eq 0 ] && [ "$control_rc" -eq 0 ] \
+        && [ "$link_rc" -ne 0 ] && [ "$relative_rc" -ne 0 ]
+}
+
+# Run the bash snippet $2 (builtins only: once panhandle is up, anything it execs is
+# subject to the rule under test) inside a fresh scratch cgroup while panhandle runs with
+# "--syscalls execve --cgroup <it>" plus the remaining args. The snippet starts after
+# panhandle is ready; its stdout is written to $1, followed by the exit codes of
+# $WORKDIR/pnh_al_ok and /bin/true run outside the cgroup (outside_ok=, outside_true=). Scoping to the cgroup is what makes
+# an allow list safe to test: everything outside it keeps running normally.
+run_in_scratch_cgroup() {
+    local result="$1" snippet="$2"
+    shift 2
+    local cg="/sys/fs/cgroup/pnh_verify_$$_$RANDOM"
+    local ready="$WORKDIR/cg_ready" fifo="$WORKDIR/cg_fifo"
+    rm -f "$ready" "$fifo" "$result"
+    mkfifo "$fifo"
+    sudo mkdir "$cg" || return 1
+
+    # waits with builtins (read -t on a fifo opened read-write never gets data), so
+    # nothing is exec'd between joining the cgroup and the snippet
+    W="$WORKDIR" bash -c 'until [[ -e $1 ]]; do read -r -t 0.1 -N 1 _ <>"$2"; done; eval "$3" >"$4"' \
+        _ "$ready" "$fifo" "$snippet" "$result" &
+    local inner=$!
+    echo "$inner" | sudo tee "$cg/cgroup.procs" >/dev/null
+
+    local log="$WORKDIR/cgroup_enforce.log"
+    timeout 15 sudo "$BIN" --syscalls execve --cgroup "$cg" "$@" --debug >"$log" 2>&1 &
+    local ph_pid=$!
+    wait_monitoring "$log"
+    : >"$ready"
+    wait "$inner"
+    # the same programs run outside the cgroup while panhandle is still enforcing
+    local rc
+    rc=0; "$WORKDIR/pnh_al_ok" || rc=$?; echo "outside_ok=$rc" >>"$result"
+    rc=0; /bin/true || rc=$?; echo "outside_true=$rc" >>"$result"
+
+    stop_panhandle "$ph_pid"
+    sudo rmdir "$cg"
+}
+
+# --comm-allow + --cgroup: inside the cgroup only listed programs can be started, and a
+# listed script only if its interpreter is listed too; outside the cgroup nothing changes.
+test_cgroup_allow_execve() {
+    local ok="$WORKDIR/pnh_al_ok"
+    ln -sf /bin/true "$ok"
+    printf '#!%s\n' "$ok" >"$WORKDIR/pnh_al_sgood" # interpreter is listed
+    printf '#!/bin/true\n' >"$WORKDIR/pnh_al_sbad"  # interpreter ("true") isn't
+    chmod +x "$WORKDIR/pnh_al_sgood" "$WORKDIR/pnh_al_sbad"
+
+    local result="$WORKDIR/cg_allow.rc"
+    # shellcheck disable=SC2016 # expanded by the inner shell
+    run_in_scratch_cgroup "$result" '
+        "$W/pnh_al_ok"; echo listed=$?
+        /bin/true; echo unlisted=$?
+        "$W/pnh_al_sgood"; echo script_ok_interp=$?
+        "$W/pnh_al_sbad"; echo script_bad_interp=$?' \
+        --comm-allow pnh_al_ok,pnh_al_sgood,pnh_al_sbad
+
+    grep -qx "listed=0" "$result" && grep -q "^unlisted=[1-9]" "$result" \
+        && grep -qx "script_ok_interp=0" "$result" && grep -q "^script_bad_interp=[1-9]" "$result" \
+        && grep -qx "outside_true=0" "$result"
+}
+
+# --comm-deny + --cgroup: the denied program can't start inside the cgroup, but can
+# outside it, and other programs inside it are unaffected.
+test_cgroup_deny_execve() {
+    ln -sf /bin/true "$WORKDIR/pnh_al_ok"
+    local result="$WORKDIR/cg_deny.rc"
+    # shellcheck disable=SC2016 # expanded by the inner shell
+    run_in_scratch_cgroup "$result" '
+        "$W/pnh_al_ok"; echo denied=$?
+        /bin/true; echo other=$?' \
+        --comm-deny pnh_al_ok
+
+    grep -q "^denied=[1-9]" "$result" && grep -qx "other=0" "$result" \
+        && grep -qx "outside_ok=0" "$result"
 }
 
 echo
@@ -499,13 +600,19 @@ echo
 echo "=== Syscall blocking (LSM) ==="
 if grep -q "bpf" /sys/kernel/security/lsm 2>/dev/null; then
     check "--syscalls execve --comm-deny stops only that comm from exec'ing" test_syscalls_block_execve
-    check "--syscalls openat --block-paths blocks only that path for the targeted comm" test_syscalls_block_open_path
+    check "--syscalls openat --block-paths blocks only those paths (incl. via symlink/relative) for the targeted comm" test_syscalls_block_open_path
 else
     skip "--syscalls execve blocking" "kernel's active LSM stack has no 'bpf' entry (/sys/kernel/security/lsm)"
     skip "--syscalls openat path blocking" "kernel's active LSM stack has no 'bpf' entry (/sys/kernel/security/lsm)"
     check "--syscalls warns that blocking is a silent no-op on this kernel" test_syscalls_warns_when_lsm_inactive
 fi
 check "--cgroup scoped LSM hook attaches without error" test_cgroup_blocking_attaches
+if grep -q "bpf" /sys/kernel/security/lsm 2>/dev/null; then
+    check "--cgroup --comm-allow: only listed programs (and interpreters) start, inside the cgroup only" test_cgroup_allow_execve
+    check "--cgroup --comm-deny: the denied program can't start inside the cgroup, can outside" test_cgroup_deny_execve
+else
+    skip "--cgroup execve enforcement" "kernel's active LSM stack has no 'bpf' entry (/sys/kernel/security/lsm)"
+fi
 check "--syscalls open,openat,creat loads block_open once and runs" test_syscalls_open_variants_load
 check "--cgroup with open,openat,creat loads block_open_cgroup and runs" test_cgroup_open_variants_load
 

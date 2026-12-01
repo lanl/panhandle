@@ -252,7 +252,11 @@ fn test_loaded_ebpf_struct() {
             return;
         }
     };
-    let loaded = common::LoadedEbpf { ebpf, btf: None };
+    let loaded = common::LoadedEbpf {
+        ebpf,
+        btf: None,
+        recvmsg_exits: None,
+    };
 
     // Verify struct can be created
     assert!(loaded.btf.is_none());

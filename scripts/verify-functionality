@@ -8,7 +8,7 @@
 # catch a real regression found by hand during manual testing.
 #
 # NOT run as part of CI and not wired into scripts/lint or scripts/update: it needs
-# CAP_SYS_ADMIN/root and a kernel with working eBPF (tracepoints/kprobes/uprobes/BTF
+# CAP_SYS_ADMIN/root and a kernel with working eBPF (tracepoints/fentry/fexit/uprobes/BTF
 # tracepoints), which most CI runners don't have. Run it by hand, as your normal user
 # (it builds as you and only reaches for sudo on the individual eBPF-loading checks),
 # before a release:
@@ -246,7 +246,7 @@ test_memory_faults_pid_filter() {
         && grep -qE '"PID":[[:space:]]*1,' "$log_filtered"
 }
 
-### --- Socket monitoring: BTF tracepoint + 4 kprobes --- ###
+### --- Socket monitoring: BTF tracepoint + fentry/fexit --- ###
 
 test_socket_attaches() {
     local log="$WORKDIR/socket.log"

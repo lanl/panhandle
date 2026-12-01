@@ -1,4 +1,4 @@
-// uses ebpf-based methods like tracepoints and kprobes to track per pid socket usage and states.
+// uses BTF tracepoints and fentry/fexit programs to track per pid socket usage and states.
 //
 // Deliberately stateless: every probe below builds a small SocketStatsEvent delta and
 // pushes it onto a ring buffer rather than doing a read-modify-write on a shared map.

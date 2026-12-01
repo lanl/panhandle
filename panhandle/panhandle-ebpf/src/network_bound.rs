@@ -50,10 +50,24 @@ fn record_recv_start(thread_id: u32) {
 // happen to run on the thread-group leader. TCP and UDP wait time both report under
 // the same pid, since "Network_Wait" is meant to be protocol-agnostic time spent
 // waiting on any socket read; userspace folds both into one accumulator per process.
-fn record_recv_elapsed(ctx: &FExitContext, thread_id: u32, tgid: u32) {
+// tcp_recvmsg and udp_recvmsg have 6 parameters before 5.19 and 5 after (`nonblock`
+// was dropped), and an fexit program finds the return value in the context slot after
+// the arguments. Reading it there instead of through bpf_get_func_ret keeps --bound
+// working before 5.17. Each exit program comes in one variant per parameter count,
+// since the verifier only accepts a constant context offset; userspace attaches the
+// one matching the running kernel's BTF, or the `_any` variant (which records every
+// wait, failed or not) if it can't tell. RET_SLOT 0 means "don't read it".
+#[inline(always)]
+fn record_recv_elapsed<const RET_SLOT: usize>(ctx: &FExitContext) {
+    let pid_tgid = bpf_get_current_pid_tgid();
+    let (thread_id, tgid) = (pid_tgid as u32, (pid_tgid >> 32) as u32);
     // a receive that failed straight away (EAGAIN on a non-blocking socket polled in a
     // loop) didn't wait for anything; only the start entry needs clearing
-    let received: i32 = ctx.ret().unwrap_or(-1);
+    let received = if RET_SLOT == 0 {
+        0
+    } else {
+        ctx.arg::<i64>(RET_SLOT) as i32
+    };
     unsafe {
         if received < 0 {
             START_TS.remove(&thread_id).ok();
@@ -86,12 +100,19 @@ pub fn tcp_recvmsg_entry(_ctx: FEntryContext) -> u32 {
     0
 }
 
-#[fexit(function = "tcp_recvmsg")]
-pub fn tcp_recvmsg_exit(ctx: FExitContext) -> u32 {
-    let pid_tgid = bpf_get_current_pid_tgid();
-    record_recv_elapsed(&ctx, pid_tgid as u32, (pid_tgid >> 32) as u32);
-    0
+macro_rules! recv_exit {
+    ($name:ident, $func:literal, $slot:literal) => {
+        #[fexit(function = $func)]
+        pub fn $name(ctx: FExitContext) -> u32 {
+            record_recv_elapsed::<$slot>(&ctx);
+            0
+        }
+    };
 }
+
+recv_exit!(tcp_recvmsg_exit_5, "tcp_recvmsg", 5);
+recv_exit!(tcp_recvmsg_exit_6, "tcp_recvmsg", 6);
+recv_exit!(tcp_recvmsg_exit_any, "tcp_recvmsg", 0);
 
 #[fentry(function = "udp_recvmsg")]
 pub fn udp_recvmsg_entry(_ctx: FEntryContext) -> u32 {
@@ -99,9 +120,6 @@ pub fn udp_recvmsg_entry(_ctx: FEntryContext) -> u32 {
     0
 }
 
-#[fexit(function = "udp_recvmsg")]
-pub fn udp_recvmsg_exit(ctx: FExitContext) -> u32 {
-    let pid_tgid = bpf_get_current_pid_tgid();
-    record_recv_elapsed(&ctx, pid_tgid as u32, (pid_tgid >> 32) as u32);
-    0
-}
+recv_exit!(udp_recvmsg_exit_5, "udp_recvmsg", 5);
+recv_exit!(udp_recvmsg_exit_6, "udp_recvmsg", 6);
+recv_exit!(udp_recvmsg_exit_any, "udp_recvmsg", 0);

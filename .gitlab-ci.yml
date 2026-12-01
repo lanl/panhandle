@@ -48,7 +48,8 @@ lint-test-job:
     - cargo binstall bpf-linker
     - cargo update
   script:
-    - cargo clippy --all-targets --all-features -- -D warnings -A clippy::too_many_arguments
+    - cargo clippy --all-targets --all-features -- -D warnings
+    - cargo +nightly clippy -p panhandle-ebpf --target bpfel-unknown-none -Z build-std=core --release -- -D warnings
 
 test-test-job:
   stage: test

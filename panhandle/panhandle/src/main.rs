@@ -446,6 +446,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let btf_needs = ebpf_loader::BtfNeeds {
         programs: args.socket || args.bound || args.syscalls.is_some(),
+        recvmsg_nargs: args.bound,
         file_f_path_offset: blocks(&["open", "openat", "creat"]),
         bprm_offsets: blocks(&["execve"]),
     };
@@ -461,6 +462,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ebpf_loader::load_ebpf(args.debug, &panhandle_uid_config, btf_needs, list_mode)?;
     let mut ebpf = loaded_ebpf.ebpf;
     let shared_btf = loaded_ebpf.btf;
+    let recvmsg_exits = loaded_ebpf.recvmsg_exits;
 
     // polling frequency variable for performance monitoring tasks
     let mut polling_freq_seconds: u32 = 30; // default interval is 30 seconds; if changed, be sure to reflect the change in input_config.rs
@@ -832,16 +834,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // Attach fexit on return from tcp_recvmsg to compute elapsed wait time and
         // fold it into NET_WAIT.
-        ebpf_loader::attach_fexit(&mut ebpf, "tcp_recvmsg_exit", "tcp_recvmsg", btf)?;
-        debug!("attached eBPF fexit 'tcp_recvmsg_exit' -> tcp_recvmsg");
+        // the variant reading the return value at this kernel's parameter count
+        let (tcp_exit, udp_exit) =
+            recvmsg_exits.unwrap_or(("tcp_recvmsg_exit_any", "udp_recvmsg_exit_any"));
+        ebpf_loader::attach_fexit(&mut ebpf, tcp_exit, "tcp_recvmsg", btf)?;
+        debug!("attached eBPF fexit '{tcp_exit}' -> tcp_recvmsg");
 
         // Same timing pair for UDP, folding into the same NET_WAIT entry per process -
         // "Network_Wait" is meant to cover time spent waiting on any socket read.
         ebpf_loader::attach_fentry(&mut ebpf, "udp_recvmsg_entry", "udp_recvmsg", btf)?;
         debug!("attached eBPF fentry 'udp_recvmsg_entry' -> udp_recvmsg");
 
-        ebpf_loader::attach_fexit(&mut ebpf, "udp_recvmsg_exit", "udp_recvmsg", btf)?;
-        debug!("attached eBPF fexit 'udp_recvmsg_exit' -> udp_recvmsg");
+        ebpf_loader::attach_fexit(&mut ebpf, udp_exit, "udp_recvmsg", btf)?;
+        debug!("attached eBPF fexit '{udp_exit}' -> udp_recvmsg");
 
         // Network-wait probes stream per-event deltas over a ring buffer rather than
         // maintaining shared aggregate state on the kernel side (see network_bound.rs

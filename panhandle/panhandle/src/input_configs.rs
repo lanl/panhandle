@@ -29,7 +29,7 @@ pub struct RawArgs {
     #[serde(default)]
     pub bash: bool,
 
-    /// Invalidates json option and returns output to help identify why the program might not pick up on desired events.
+    /// Debug logging: eBPF load/attach details, config-merge provenance and per-poll scan summaries. Events are logged locally in JSON form.
     #[arg(short, long, global = true)]
     #[serde(default)]
     pub debug: bool,
@@ -98,7 +98,7 @@ pub struct RawArgs {
     #[serde(default)]
     pub syscall_execve: bool,
 
-    /// Output execve syscall events only from the shells: bash, tcsh, & zsh. This does not effect the output of the bash or zsh options.
+    /// Output execve syscall events only from the shells: bash, tcsh, & zsh. This does not affect the output of the bash or zsh options.
     #[arg(long, global = true)]
     #[serde(default)]
     pub shells: bool,
@@ -134,7 +134,7 @@ pub struct RawArgs {
     #[serde(default)]
     pub io: bool,
 
-    /// Receive a report of what processes are bound by through per process delay counts and delay times. Includes memory, cpu, io, and network.
+    /// Receive a report of what processes are bound by through per process delay counts and delay times. Includes memory, cpu, io, and network. Requires kernel BTF; network wait times need fentry/fexit (5.5+).
     #[arg(long, global = true)]
     #[serde(default)]
     pub bound: bool,
@@ -149,6 +149,7 @@ pub struct RawArgs {
     pub poll: Option<u32>,
 
     /// Specify a comma separated list of syscalls to be blocked. Provide comm_allow or comm_deny to control which processes are blocked when executing these syscalls.
+    /// Supported values: open, openat, creat, execve (open, openat and creat share one hook, so any of them blocks all opens). Requires kernel BTF; open blocking needs 5.10+ (bpf_d_path).
     /// Requires "bpf" in the kernel's active LSM list (/sys/kernel/security/lsm); without it
     /// panhandle refuses to start, since the kernel would never invoke the blocking programs.
     /// panhandle itself and kernel threads are never blocked. Matching is by process name, so it
@@ -157,10 +158,11 @@ pub struct RawArgs {
     #[serde(default)]
     pub syscalls: Option<Vec<String>>,
 
-    /// Specify a comma separated list of file paths to be blocked when blocking processes using -syscalls.
+    /// Specify a comma separated list of file paths to be blocked when blocking processes using --syscalls.
     /// Provide comm_allow or comm_deny to control which processes are blocked. Paths are matched
     /// on the file actually opened, so symlinks in a path (e.g. /bin -> /usr/bin) are resolved at
-    /// startup; a path that does not exist yet is matched as written. Maximum 64 paths.
+    /// startup; a path that does not exist yet is matched as written. Maximum 64 paths, 255 bytes
+    /// each after symlinks are resolved.
     #[arg(long, value_parser = validate_path_length, num_args = 1, value_delimiter = ',', global = true)]
     #[serde(default)]
     pub block_paths: Option<Vec<String>>,
@@ -169,7 +171,7 @@ pub struct RawArgs {
     /// For execve, the name matched is the program being started (its file name, truncated to 15
     /// characters), not the process starting it; a script also needs its interpreter listed.
     /// Without --cgroup this applies machine-wide and needs --allow-system-wide.
-    /// Maximum 64 process names, 15 characters each.
+    /// Maximum 64 process names, 15 bytes each.
     #[arg(long, value_parser = validate_comm_length, num_args = 1, value_delimiter = ',', global = true)]
     #[serde(default)]
     pub comm_allow: Option<Vec<String>>,
@@ -177,15 +179,15 @@ pub struct RawArgs {
     /// Specify a comma separated list of process names (comm) that will be denied from executing the syscalls specified in --syscalls.
     /// For execve, a listed name is blocked both from being started (matched on the program's file
     /// name, or a script's interpreter) and from starting other programs, including through a
-    /// file descriptor (/dev/fd/N, fexecve). Maximum 64 process names, 15 characters each.
+    /// file descriptor (/dev/fd/N, fexecve). Maximum 64 process names, 15 bytes each.
     #[arg(long, value_parser = validate_comm_length, num_args = 1, value_delimiter = ',', global = true)]
     #[serde(default)]
     pub comm_deny: Option<Vec<String>>,
 
     /// Scope --syscalls blocking to a single cgroup v2 directory (e.g.
     /// /sys/fs/cgroup/myjob.slice) instead of blocking system-wide. Requires a kernel with
-    /// LsmCgroup support (6.0+) and, like --syscalls generally, "bpf" in the kernel's active
-    /// LSM list to actually enforce anything.
+    /// LsmCgroup support (6.0+), kernel BTF and, like --syscalls generally, "bpf" in the
+    /// kernel's active LSM list (panhandle refuses to start without it).
     #[arg(long, value_name = "PATH", global = true)]
     pub cgroup: Option<std::path::PathBuf>,
 
@@ -216,8 +218,8 @@ pub enum OutputCommand {
         #[arg(long, num_args(0..=1),
         long_help = r"Output events to syslog. Local or remote options are supported.
         Local example: --syslog /dev/log or --syslog unix or --syslog
-        Remote TCP example: --syslog hpcsyslog.lanl.gov:514/tcp
-        Remote UDP example: --syslog hpcsyslog.lanl.gov:514/udp",
+        Remote TCP example: --syslog syslog.example.com:514/tcp
+        Remote UDP example: --syslog syslog.example.com:514/udp",
         )]
         syslog: Option<Option<String>>,
     },

@@ -15,6 +15,8 @@ pub const KERNEL_BTF_PATH: &str = "/sys/kernel/btf/vmlinux";
 const BTF_MAGIC: u16 = 0xEB9F;
 const KIND_STRUCT: u32 = 4;
 const KIND_UNION: u32 = 5;
+const KIND_FUNC_PROTO: u32 = 13;
+const KIND_FUNC: u32 = 12;
 // Anonymous struct/union nesting is shallow in practice; this just bounds malformed input.
 const MAX_DEPTH: u32 = 16;
 
@@ -164,6 +166,25 @@ pub fn struct_member_offset(
     Err(format!("struct {struct_name} not found in BTF"))
 }
 
+/// Number of parameters of kernel function `func_name`, read from a raw BTF blob. An
+/// fexit program finds the function's return value in the context slot right after its
+/// arguments, so this locates it without bpf_get_func_ret (5.17+).
+pub fn func_param_count(btf: &[u8], func_name: &str) -> Result<u32, String> {
+    let btf = Btf::parse(btf)?;
+    for id in 1..=btf.headers.len() as u32 {
+        let (name_off, info, proto, _) = btf.header(id)?;
+        if (info >> 24) & 0x1f != KIND_FUNC || btf.name(name_off) != func_name.as_bytes() {
+            continue;
+        }
+        let (_, proto_info, _, _) = btf.header(proto)?;
+        if (proto_info >> 24) & 0x1f != KIND_FUNC_PROTO {
+            return Err(format!("function {func_name} has no prototype in BTF"));
+        }
+        return Ok(proto_info & 0xffff);
+    }
+    Err(format!("function {func_name} not found in BTF"))
+}
+
 /// Byte offset of `member_name` within `struct struct_name` on the running kernel.
 pub fn kernel_struct_member_offset(struct_name: &str, member_name: &str) -> Result<u32, String> {
     let btf = std::fs::read(KERNEL_BTF_PATH)
@@ -256,6 +277,52 @@ mod tests {
                 .unwrap_err()
                 .contains("not found")
         );
+    }
+
+    #[test]
+    fn counts_function_parameters() {
+        // strings: 1 "int", 5 "file" (used as the function name), 10 "f_lock"
+        let types = [
+            (1, 1 << 24, 4, vec![32]),                      // 1: INT
+            (0, (13 << 24) | 3, 1, vec![0, 1, 0, 1, 0, 1]), // 2: FUNC_PROTO, 3 params
+            (5, 12 << 24, 2, vec![]),                       // 3: FUNC "file" -> 2
+            (10, 1 << 24, 4, vec![32]),                     // 4: INT "f_lock", not a FUNC
+        ];
+        let blob = btf_blob(&types, STRINGS);
+        assert_eq!(func_param_count(&blob, "file"), Ok(3));
+        assert!(
+            func_param_count(&blob, "f_lock")
+                .unwrap_err()
+                .contains("not found")
+        );
+        assert!(
+            func_param_count(&blob, "nope")
+                .unwrap_err()
+                .contains("not found")
+        );
+    }
+
+    #[test]
+    fn function_without_prototype_is_an_error() {
+        let types = [(1, 1 << 24, 4, vec![32]), (5, 12 << 24, 1, vec![])];
+        let blob = btf_blob(&types, STRINGS);
+        assert!(
+            func_param_count(&blob, "file")
+                .unwrap_err()
+                .contains("prototype")
+        );
+    }
+
+    // tcp_recvmsg has had 5 or 6 parameters depending on the kernel
+    #[test]
+    fn kernel_recvmsg_param_counts_are_plausible() {
+        let Ok(btf) = std::fs::read(KERNEL_BTF_PATH) else {
+            return;
+        };
+        for func in ["tcp_recvmsg", "udp_recvmsg"] {
+            let n = func_param_count(&btf, func).expect(func);
+            assert!((5..=6).contains(&n), "{func} has {n} parameters");
+        }
     }
 
     #[test]

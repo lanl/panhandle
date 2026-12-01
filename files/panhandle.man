@@ -1,4 +1,4 @@
-.TH PANHANDLE 1 "1 December 2026"
+.TH PANHANDLE 1 "1 December 2026" "panhandle 1.0.26" "User Commands"
 .SH NAME
 panhandle - User activity monitoring
 .SH SYNOPSIS
@@ -20,7 +20,7 @@ On/off options (such as \fB--json\fP, \fB--quiet\fP, \fB--cpu\fP or \fB--bash\fP
 In a config file, \fBsyslog:\fP with no value (or an empty string) means local syslog (\fI/dev/log\fP), the same as a bare \fB--syslog\fP.
 .TP
 \fB-d, --debug\fP
-Invalidates json option and returns output to help identify why the program might not pick up on desired events.
+Debug logging: eBPF load/attach details, config-merge provenance and per-poll scan summaries. Events are logged locally in JSON form.
 .TP
 \fB-e, --executables\fI <EXECUTABLES>\fR
 Specify a comma separated list of absolute executable paths to exclusively monitor. Maximum limit is 20 paths as listed; the canonical form of each path (e.g. /usr/bin/ls for /bin/ls) is added automatically and does not count against the limit. Empty entries are rejected.
@@ -53,7 +53,7 @@ Output events as valid json strings separated by newlines.
 Monitor events from the execve syscall. This is the program default if no other arguments are selected.
 .TP
 \fB--shells\fP
-Output execve syscall events only from the shells: bash, tcsh, & zsh. This does not effect the output of the bash or zsh options.
+Output execve syscall events only from the shells: bash, tcsh, & zsh. This does not affect the output of the bash or zsh options.
 .TP
 \fB--socket\fP
 Report network and socket information, such as open TCP connections, states, and traffic. Specify information polling interval with --poll. Requires kernel 5.17+ (or a distro kernel with the bpf_get_func_ret helper backported) and kernel BTF. TCP state changes the kernel makes outside the process (in softirq, e.g. a connection completing or a peer closing it) are counted against whichever process was running on that CPU at the time, so per-process TCP state counts are approximate; byte and packet counts are attributed to the process that sent or received them.
@@ -71,10 +71,10 @@ Receive a report of per-PID memory usage over time, such as RSS and stack usage.
 Receive a report of per-PID I/O usage over time, such as disk reads/writes and inode creation. Filter by pid using --pid-list. Specify information polling interval with --poll.
 .TP
 \fB--bound\fP
-Receive a report of what processes are bound by through per process delay counts and delay times. Includes memory, cpu, io, and network.
+Receive a report of what processes are bound by through per process delay counts and delay times. Includes memory, cpu, io, and network. Requires kernel BTF; network wait times need fentry/fexit (5.5+).
 .TP
 \fB-v, --verbose\fP
-Verbose output.
+Verbose output: adds parent process (PPID/Parent_Comm), owner (UID/Username), and process state to the periodic cpu/gpu/io/memory/socket/fault reports. Also prints the effective arguments at startup.
 .TP
 \fB-V, --version\fP
 Print version
@@ -87,18 +87,20 @@ Polling interval in seconds that specifies the frequency of information returned
 .TP
 \fB--syscalls\fI <SYSCALLS>\fR
 Specify a comma separated list of syscalls to be blocked. Provide comm_allow or comm_deny to control which processes are blocked when executing these syscalls.
+Supported values: open, openat, creat, execve (open, openat and creat share one hook, so any of them blocks all opens). Requires kernel BTF; open blocking needs 5.10+ (bpf_d_path).
 Requires "bpf" in the kernel's active LSM list (/sys/kernel/security/lsm); without it the kernel
 would never invoke the blocking programs, so panhandle refuses to start (and says so separately
-if that list can't be read). panhandle itself and kernel threads are never blocked.
+if that list can't be read). panhandle itself and kernel threads are never blocked; root processes are not exempt.
+With no \fB--comm-allow\fP or \fB--comm-deny\fP, nothing is blocked (panhandle warns). With open blocking and no \fB--block-paths\fP, every open by a matched process is blocked.
 .TP
 \fB--block-paths\fI <FILEPATHS>\fR
-Specify a comma separated list of file paths to be blocked when blocking processes using --syscalls. Provide comm_allow or comm_deny to control which processes are blocked. Paths are matched on the file actually opened, so symlinks in a path (e.g. /bin -> /usr/bin) are resolved at startup; a path that does not exist yet is matched as written. Maximum 64 paths.
+Specify a comma separated list of file paths to be blocked when blocking processes using --syscalls. Provide comm_allow or comm_deny to control which processes are blocked. Paths are matched on the file actually opened, so symlinks in a path (e.g. /bin -> /usr/bin) are resolved at startup; a path that does not exist yet is matched as written. Maximum 64 paths, 255 bytes each; a path that resolves to more than 255 bytes is rejected.
 .TP
 \fB--comm-allow\fI <COMMS>\fR
-Specify a comma separated list of process names (comm) that will be allowed to execute the syscalls specified in --syscalls. For execve, the name matched is the program being started (its file name, truncated to 15 characters), not the process starting it; a script also needs its interpreter listed. Maximum 64 process names, 15 characters each.
+Specify a comma separated list of process names (comm) that will be allowed to execute the syscalls specified in --syscalls. For execve, the name matched is the program being started (its file name, truncated to 15 characters), not the process starting it; a script also needs its interpreter listed. Without \fB--cgroup\fP this applies machine-wide and needs \fB--allow-system-wide\fP. \fB--comm-allow\fP and \fB--comm-deny\fP cannot be used together. Maximum 64 process names, 15 bytes each.
 .TP
 \fB--comm-deny\fI <COMMS>\fR
-Specify a comma separated list of process names (comm) that will be denied from executing the syscalls specified in --syscalls. For execve, a listed name is blocked both from being started (matched on the program's file name, or a script's interpreter) and from starting other programs. Maximum 64 process names, 15 characters each.
+Specify a comma separated list of process names (comm) that will be denied from executing the syscalls specified in --syscalls. For execve, a listed name is blocked both from being started (matched on the program's file name, or a script's interpreter) and from starting other programs, including through a file descriptor (/dev/fd/N, fexecve). Maximum 64 process names, 15 bytes each.
 .IP
 The comm is the kernel's short process name: the file name the process was started from, truncated to 15 characters. It is not the target of a symlink, so \fB/usr/bin/python3\fP (a link to python3.9) runs with comm "python3" while \fB/usr/bin/python3.9\fP runs with comm "python3.9". A script started directly (e.g. \fB./job.py\fP with a \fB#!/usr/bin/python3\fP line) runs with the script's name as its comm, not the interpreter's. Check a running process's comm in \fB/proc/<PID>/comm\fP. A process is matched on its main thread's comm, so threads that rename themselves (e.g. io_uring workers) are still matched as their process.
 .IP
@@ -108,8 +110,9 @@ Matching is by name, not identity, and has limits: a process can rename itself (
 .TP
 \fB--cgroup\fI <PATH>\fR
 Scope --syscalls blocking to a single cgroup v2 directory (e.g. /sys/fs/cgroup/myjob.slice)
-instead of blocking system-wide. Requires a kernel with LsmCgroup support (6.0+) and, like
---syscalls generally, "bpf" in the kernel's active LSM list to actually enforce anything.
+instead of blocking system-wide. Requires a kernel with LsmCgroup support (6.0+), kernel BTF
+and, like --syscalls generally, "bpf" in the kernel's active LSM list (panhandle refuses to
+start without it).
 .TP
 \fB--allow-system-wide\fR
 Confirm that \fB--comm-allow\fP without \fB--cgroup\fP should apply to the whole machine. An allow list blocks every program not on it, including system services and login shells, so panhandle refuses to start one system-wide unless this is given.
@@ -125,21 +128,25 @@ is set). All three destinations below may be combined.
 Specify the absolute path to the desired log file. A new log file is created with mode 0600; the permissions of an existing file are left unchanged. The path must not be a symbolic link.
 .TP
 \fB--http\fI <URL>\fR
-Output events to the specified HTTP endpoint. Each event is sent as a POST (\fIapplication/json\fP with \fB--json\fP, otherwise \fItext/plain\fP); any non-2xx response counts as a failure, and connection errors, timeouts and 5xx responses are retried twice. Credentials in the URL are masked in \fB--verbose\fP output.
+Output events to the specified HTTP endpoint. Each event is sent as a POST (\fIapplication/json\fP with \fB--json\fP, otherwise \fItext/plain\fP); any non-2xx response counts as a failure, and requests time out after 3 seconds, and connection and request errors, timeouts and 5xx responses are retried twice (after 200 ms, then 400 ms). Credentials in the URL are masked in \fB--verbose\fP output.
 .TP
 \fB--syslog\fI [<SYSLOG>]\fR
 Output events to syslog. Local or remote options are supported.
 .nf
 Local example: --syslog /dev/log or --syslog unix or --syslog
-Remote TCP example: --syslog hpcsyslog.lanl.gov:514/tcp
-Remote UDP example: --syslog hpcsyslog.lanl.gov:514/udp
+Remote TCP example: --syslog syslog.example.com:514/tcp
+Remote UDP example: --syslog syslog.example.com:514/udp
 .fi
 .IP
-One connection to the syslog server is kept open and reused; after a failure it is reopened, waiting longer between attempts (1 second, doubling up to 1 minute) while the server stays unreachable. Over UDP, messages longer than 1800 bytes are cut and end with "...[truncated]"; execve events with many arguments or environment variables can exceed this, so use TCP to receive them in full.
+At startup a remote syslog host must resolve, and a TCP server must accept a connection within 3 seconds, or panhandle exits. One connection to the syslog server is kept open and reused; after a failure it is reopened, waiting longer between attempts (1 second, doubling up to 1 minute) while the server stays unreachable. Over UDP, messages longer than 1800 bytes are cut and end with "...[truncated]"; execve events with many arguments or environment variables can exceed this, so use TCP to receive them in full.
 .IP
 HTTP and syslog sends happen in the background through a queue of up to 1024 events, so a slow destination does not cause kernel events to be lost. If the queue fills up, new events are not sent to HTTP/syslog (they are still written to the terminal and \fB--file\fP), and a warning with the number of dropped events is logged at most every 10 seconds. On shutdown (\fBctrl-c\fP or SIGTERM, e.g. \fBsystemctl stop\fP) queued events are sent for up to 5 seconds.
 .IP
 Kernel events reach panhandle through fixed-size ring buffers (8 MiB for execve, 1 MiB for network waits, 256 KiB each for socket and shell events), shared by all CPUs. If panhandle falls behind and one fills, the kernel drops the events and counts them; a warning naming each ring and how many were dropped is logged at most every 10 seconds, and sent to HTTP/syslog when configured.
+.SH CONFIGURATION FILE
+The file given to \fB--config\fP is YAML (or JSON). Each key is a long option with "-" replaced by "_" (e.g. \fBcomm_deny\fP, \fBexclude_min_uid\fP, \fBallow_system_wide\fP); lists are YAML lists. Outputs go in an \fBoutput:\fP list, one entry per destination (\fBfile\fP, \fBhttp\fP, \fBsyslog\fP). \fBinclude_uid\fP entries may be numbers or numeric strings. Unknown keys are rejected. See \fI/opt/panhandle/panhandle.yaml\fP for every key.
+.SH EXIT STATUS
+0 after a clean shutdown (\fBctrl-c\fP or SIGTERM); non-zero for invalid arguments, when not run as root, when a requested feature isn't supported by the kernel, or when a monitor stops unexpectedly. Arguments are checked before the root check, so invalid input is reported without root.
 .SH FILES
 .TP
 \fC/opt/panhandle/panhandle.yaml\fR
@@ -152,7 +159,11 @@ The panhandle executable
 The panhandle systemd service file
 .TP
 \fC/var/log/panhandle/panhandle.log\fR
-The panhandle log directory and log file(s)
+The panhandle log file (the default config's \fBfile\fP output)
+.TP
+\fC/var/log/panhandle/panhandle_error.log\fR
+The systemd service's stderr
+.TP
 \fC/etc/logrotate.d/panhandle\fR
 The panhandle logrotate configuration file
 .SH "SEE ALSO"

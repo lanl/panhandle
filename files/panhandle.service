@@ -10,9 +10,12 @@ After=network-online.target
 [Service]
 Type=simple
 Restart=on-failure
-TimeoutSec=5
+TimeoutStartSec=5
+# shutdown waits up to 5 s for monitors and 5 s to flush queued HTTP/syslog events
+TimeoutStopSec=15
 ExecStart=/usr/sbin/panhandle --config /opt/panhandle/panhandle.yaml
-StandardOutput=append:/var/log/panhandle/panhandle.log
+# events go to the config's file output; stdout would duplicate them there
+StandardOutput=journal
 StandardError=append:/var/log/panhandle/panhandle_error.log
 
 # panhandle runs as full root: loading eBPF programs and LSM hooks, taskstats

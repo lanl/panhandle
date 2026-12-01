@@ -1,4 +1,4 @@
-use crate::btf_offsets::{KERNEL_BTF_PATH, struct_member_offset};
+use crate::btf_offsets::{KERNEL_BTF_PATH, func_param_count, struct_member_offset};
 use crate::config::PanhandleConfig;
 use crate::error::{PanhandleError, Result};
 use aya::{
@@ -20,6 +20,8 @@ use tokio::io::{Interest, unix::AsyncFd};
 pub struct BtfNeeds {
     /// BTF-based programs will be attached: --socket, --bound, --syscalls
     pub programs: bool,
+    /// --bound reads tcp_recvmsg's/udp_recvmsg's return value at their parameter count
+    pub recvmsg_nargs: bool,
     /// open/openat/creat blocking needs struct file's f_path offset
     pub file_f_path_offset: bool,
     /// execve blocking needs struct linux_binprm's filename/interp/file offsets and the
@@ -38,6 +40,32 @@ impl BtfNeeds {
 pub struct LoadedEbpf {
     pub ebpf: aya::Ebpf,
     pub btf: Option<Btf>,
+    /// --bound's fexit programs for tcp_recvmsg and udp_recvmsg matching this kernel
+    pub recvmsg_exits: Option<(&'static str, &'static str)>,
+}
+
+/// The fexit program variant for `func` (tcp_recvmsg/udp_recvmsg) with `nargs`
+/// parameters: the return value follows the arguments in the context. Falls back, with
+/// a warning, to the `_any` variant, which can't skip failed receives.
+pub fn recvmsg_exit_variant(func: &str, nargs: std::result::Result<u32, String>) -> &'static str {
+    match (func, nargs) {
+        ("tcp_recvmsg", Ok(5)) => "tcp_recvmsg_exit_5",
+        ("tcp_recvmsg", Ok(6)) => "tcp_recvmsg_exit_6",
+        ("udp_recvmsg", Ok(5)) => "udp_recvmsg_exit_5",
+        ("udp_recvmsg", Ok(6)) => "udp_recvmsg_exit_6",
+        (func, result) => {
+            let why = match result {
+                Ok(n) => format!("{func} has {n} parameters, expected 5 or 6"),
+                Err(e) => e,
+            };
+            log::warn!("--bound: {why}; failed {func} calls will be counted as waits");
+            if func == "udp_recvmsg" {
+                "udp_recvmsg_exit_any"
+            } else {
+                "tcp_recvmsg_exit_any"
+            }
+        }
+    }
 }
 
 /// Load the eBPF program and populate the UID-filtering maps of the execve,
@@ -131,6 +159,18 @@ pub fn load_ebpf(
     {
         *slot = kernel_offset(btf_needs.blocking(), "task_struct", member, blocking)?;
     }
+    let recvmsg_exits = if btf_needs.recvmsg_nargs {
+        let exit = |func: &str| {
+            let n = btf_bytes
+                .as_deref()
+                .ok_or_else(|| format!("could not read kernel BTF at {KERNEL_BTF_PATH}"))
+                .and_then(|bytes| func_param_count(bytes, func));
+            recvmsg_exit_variant(func, n)
+        };
+        Some((exit("tcp_recvmsg"), exit("udp_recvmsg")))
+    } else {
+        None
+    };
     let btf = if btf_needs.programs {
         btf_bytes
             .as_deref()
@@ -198,7 +238,11 @@ pub fn load_ebpf(
         }
     }
 
-    Ok(LoadedEbpf { ebpf, btf })
+    Ok(LoadedEbpf {
+        ebpf,
+        btf,
+        recvmsg_exits,
+    })
 }
 
 /// Populate a `uid_options`/`uid_include_list`-shaped pair of maps.

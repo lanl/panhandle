@@ -13,8 +13,9 @@
   the path are now cleared before the lookup.
 - `--block-paths` resolves symlinks at startup (e.g. `/bin/su` also blocks
   `/usr/bin/su`), since the kernel reports the resolved path of the file opened.
-- Docs: `--help` and the man page explain how process names (comm) are
-  matched, including symlinked interpreters and directly-run scripts.
+- Docs: the man page explains how process names (comm) are matched,
+  including symlinked interpreters and directly-run scripts; `--help`
+  summarises it.
 - Clippy is clean with `-D warnings`: `too_many_arguments` is allowed in the
   workspace `Cargo.toml` rather than on each command line. CI, `scripts/lint`
   and the pre-commit hook also lint the eBPF crate for its BPF target.
@@ -51,14 +52,22 @@
     `--allow-system-wide` flag.
   - A `--block-paths` entry whose resolved path is over 255 bytes is
     rejected instead of being silently cut.
-  - The man page documents what name-based matching can't catch.
+  - The man page documents what name-based matching can't catch, the
+    accepted `--syscalls` values, the config file format and exit status.
+- Packaging: `files/config.yaml` lists every option (commented out) and no
+  longer sends to a LANL-only syslog server by default, which stopped the
+  service starting elsewhere. The service sends stdout to the journal
+  (events were written twice to the log file) and allows 15 seconds to
+  stop, so queued events are flushed.
 - Monitoring:
   - The default execve monitor also captures `execveat` (and `fexecve`).
   - The execve ring buffer grew from 1 MiB to 8 MiB. Every ring buffer now
     counts events dropped because it was full, and panhandle reports new
     drops at most every 10 seconds.
   - Failed UDP sends, failed receives and empty (Ctrl-D) shell lines no
-    longer produce events.
+    longer produce events. `--bound` reads the receive's return value from
+    its context slot (found from BTF), so it still runs on kernels before
+    5.17.
   - Socket and network-wait events have explicit, zeroed padding.
 - Output:
   - Text output stops at the first NUL in each field, and invalid UTF-8 no
@@ -70,7 +79,7 @@
   - Syslog keeps one connection open and reconnects with backoff. UDP
     messages are cut at 1800 bytes.
   - HTTP treats any non-2xx response as a failure, and retries connection
-    errors, timeouts and 5xx twice.
+    and request errors, timeouts and 5xx twice.
   - Usernames are cached (4096 entries, 5-minute expiry).
   - SIGTERM (`systemctl stop`) shuts down cleanly. panhandle exits with an
     error if any monitor or consumer task stops unexpectedly.

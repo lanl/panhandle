@@ -15,7 +15,7 @@ further reporting and/or analysis.
 Monitor events from the bash shell using the readline function.
 .TP
 \fB-c, --config\fP
-Pass arguments from a config file in YAML or JSON, the default config file is located at \fI/opt/panhandle/panhandle.yaml\fP. Arguments provided in the command line will overwrite those given in the config file.
+Pass arguments from a config file in YAML or JSON, the default config file is located at \fI/opt/panhandle/panhandle.yaml\fP. Options given a value on the command line replace those in the config file; on/off options are enabled if either the command line or the config file enables them. Empty lists (e.g. \fBsyscalls: []\fP) are treated as not set.
 On/off options (such as \fB--json\fP, \fB--quiet\fP, \fB--cpu\fP or \fB--bash\fP) are combined instead: an option enabled in the config file stays enabled and cannot be turned off from the command line; edit the config file to disable it.
 In a config file, \fBsyslog:\fP with no value (or an empty string) means local syslog (\fI/dev/log\fP), the same as a bare \fB--syslog\fP.
 .TP
@@ -23,7 +23,7 @@ In a config file, \fBsyslog:\fP with no value (or an empty string) means local s
 Debug logging: eBPF load/attach details, config-merge provenance and per-poll scan summaries. Events are logged locally in JSON form.
 .TP
 \fB-e, --executables\fI <EXECUTABLES>\fR
-Specify a comma separated list of absolute executable paths to exclusively monitor. Maximum limit is 20 paths as listed; the canonical form of each path (e.g. /usr/bin/ls for /bin/ls) is added automatically and does not count against the limit. Empty entries are rejected.
+Specify a comma separated list of absolute executable paths to exclusively monitor. Maximum limit is 20 paths as listed; the canonical form of each path (e.g. /usr/bin/ls for /bin/ls) is added automatically and does not count against the limit. Empty entries are rejected. Applies to execve events only; \fB--bash\fP and \fB--zsh\fP shell lines are always reported.
 .TP
 \fB--pid-list\fI <PIDS>\fR
 Specify a list of PIDs to track when using the following metric collection options: CPU, GPU, memory, memory_faults, socket, io, bound. Leaving empty defaults to showing global (all PIDs) usage.
@@ -53,7 +53,7 @@ Output events as valid json strings separated by newlines.
 Monitor events from the execve syscall. This is the program default if no other arguments are selected.
 .TP
 \fB--shells\fP
-Output execve syscall events only from the shells: bash, tcsh, & zsh. This does not affect the output of the bash or zsh options.
+Output execve syscall events only from the shells: sh, bash, csh, tcsh, & zsh. This does not affect the output of the bash or zsh options.
 .TP
 \fB--socket\fP
 Report network and socket information, such as open TCP connections, states, and traffic. Specify information polling interval with --poll. Requires kernel 5.17+ (or a distro kernel with the bpf_get_func_ret helper backported) and kernel BTF. TCP state changes the kernel makes outside the process (in softirq, e.g. a connection completing or a peer closing it) are counted against whichever process was running on that CPU at the time, so per-process TCP state counts are approximate; byte and packet counts are attributed to the process that sent or received them.
@@ -125,10 +125,10 @@ With no \fBoutput\fP subcommand given, events are only written to stdout (unless
 is set). All three destinations below may be combined.
 .TP
 \fB--file\fI <FILE>\fR
-Specify the absolute path to the desired log file. A new log file is created with mode 0600; the permissions of an existing file are left unchanged. The path must not be a symbolic link.
+Specify the absolute path to the desired log file. A new log file is created with mode 0600; an existing file readable or writable by group or others is changed to 0600 (with a warning). The path must not be a symbolic link. Log timestamps (terminal and file) are in UTC.
 .TP
 \fB--http\fI <URL>\fR
-Output events to the specified HTTP endpoint. Each event is sent as a POST (\fIapplication/json\fP with \fB--json\fP, otherwise \fItext/plain\fP); any non-2xx response counts as a failure, and requests time out after 3 seconds, and connection and request errors, timeouts and 5xx responses are retried twice (after 200 ms, then 400 ms). Credentials in the URL are masked in \fB--verbose\fP output.
+Output events to the specified HTTP endpoint. Each event is sent as a POST (\fIapplication/json\fP with \fB--json\fP, otherwise \fItext/plain\fP); any non-2xx response counts as a failure, and requests time out after 3 seconds, and connection and request errors, timeouts and 5xx responses are retried twice (after 200 ms, then 400 ms). Only http:// and https:// URLs are accepted. Credentials and query-string values in the URL are masked in \fB--verbose\fP output and never logged; HTTP errors are logged at most every 10 seconds. After 3 failed events in a row the endpoint is considered down and events are not sent to it (they count as dropped) for 1 second, doubling up to 1 minute while it stays down.
 .TP
 \fB--syslog\fI [<SYSLOG>]\fR
 Output events to syslog. Local or remote options are supported.
@@ -138,15 +138,15 @@ Remote TCP example: --syslog syslog.example.com:514/tcp
 Remote UDP example: --syslog syslog.example.com:514/udp
 .fi
 .IP
-At startup a remote syslog host must resolve, and a TCP server must accept a connection within 3 seconds, or panhandle exits. One connection to the syslog server is kept open and reused; after a failure it is reopened, waiting longer between attempts (1 second, doubling up to 1 minute) while the server stays unreachable. Over UDP, messages longer than 1800 bytes are cut and end with "...[truncated]"; execve events with many arguments or environment variables can exceed this, so use TCP to receive them in full.
+At startup a warning is logged if a remote syslog host does not resolve, or a TCP server does not accept a connection within 3 seconds; panhandle still starts and keeps trying to connect. A TCP connect, or the write of one message, times out after 3 seconds. One connection to the syslog server is kept open and reused; after a failure it is reopened, waiting longer between attempts (1 second, doubling up to 1 minute) while the server stays unreachable. Over UDP, messages longer than 1800 bytes are cut and end with "...[truncated]"; execve events with many arguments or environment variables can exceed this, so use TCP to receive them in full.
 .IP
-HTTP and syslog sends happen in the background through a queue of up to 1024 events, so a slow destination does not cause kernel events to be lost. If the queue fills up, new events are not sent to HTTP/syslog (they are still written to the terminal and \fB--file\fP), and a warning with the number of dropped events is logged at most every 10 seconds. On shutdown (\fBctrl-c\fP or SIGTERM, e.g. \fBsystemctl stop\fP) queued events are sent for up to 5 seconds.
+HTTP and syslog sends happen in the background through a queue of up to 1024 events, so a slow destination does not cause kernel events to be lost. If the queue fills up, new events are not sent to HTTP/syslog (they are still written to the terminal and \fB--file\fP), and a warning with the number of dropped events is logged at most every 10 seconds. Periodic monitor reports go through the same queue. Text output escapes control characters in event fields (a newline as \e\en, others as \e\exNN), so a field can't start a new line. On shutdown (\fBctrl-c\fP, SIGTERM, e.g. \fBsystemctl stop\fP, or SIGHUP) queued events are sent for up to 5 seconds; stopping the monitors and the flush together take at most 8 seconds.
 .IP
 Kernel events reach panhandle through fixed-size ring buffers (8 MiB for execve, 1 MiB for network waits, 256 KiB each for socket and shell events), shared by all CPUs. If panhandle falls behind and one fills, the kernel drops the events and counts them; a warning naming each ring and how many were dropped is logged at most every 10 seconds, and sent to HTTP/syslog when configured.
 .SH CONFIGURATION FILE
 The file given to \fB--config\fP is YAML (or JSON). Each key is a long option with "-" replaced by "_" (e.g. \fBcomm_deny\fP, \fBexclude_min_uid\fP, \fBallow_system_wide\fP); lists are YAML lists. Outputs go in an \fBoutput:\fP list, one entry per destination (\fBfile\fP, \fBhttp\fP, \fBsyslog\fP). \fBinclude_uid\fP entries may be numbers or numeric strings. Unknown keys are rejected. See \fI/opt/panhandle/panhandle.yaml\fP for every key.
 .SH EXIT STATUS
-0 after a clean shutdown (\fBctrl-c\fP or SIGTERM); non-zero for invalid arguments, when not run as root, when a requested feature isn't supported by the kernel, or when a monitor stops unexpectedly. Arguments are checked before the root check, so invalid input is reported without root.
+0 after a clean shutdown (\fBctrl-c\fP, SIGTERM or SIGHUP); non-zero for invalid arguments, when not run as root, when a requested feature isn't supported by the kernel, or when a monitor stops unexpectedly. Arguments are checked before the root check, so invalid input is reported without root.
 .SH FILES
 .TP
 \fC/opt/panhandle/panhandle.yaml\fR

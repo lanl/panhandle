@@ -29,6 +29,6 @@ json: true
 # allow_system_wide: false           # required for comm_allow without cgroup
 output:
   - file: /var/log/panhandle/panhandle.log
-  # - syslog: syslog.example.com:514/tcp   # a TCP server must be reachable at startup
+  # - syslog: syslog.example.com:514/tcp   # a warning is logged if unreachable at startup
   # - syslog:                              # empty: local syslog (/dev/log)
   # - http: https://collector.example.com/ingest

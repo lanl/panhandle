@@ -69,7 +69,7 @@ pub struct RawArgs {
     #[serde(default)]
     pub socket: bool,
 
-    /// Report the processes with memory faults greater than the specified threshold value. Specify information polling interval with --poll.
+    /// Report the processes with more major faults than the specified threshold during a polling interval. Faults from before a process was first seen (e.g. before panhandle started) are only a baseline. Kernel threads are skipped unless listed in --pid-list. Specify information polling interval with --poll.
     #[arg(short, long, value_parser(clap::value_parser!(u64)), global = true)]
     pub memory_faults: Option<u64>,
 
@@ -114,12 +114,12 @@ pub struct RawArgs {
     #[serde(default)]
     pub zsh: bool,
 
-    /// Receive a report of CPU usage over time. Filter by pid using --pid-list. Specify information polling interval with --poll.
+    /// Receive a report of CPU usage over time. Nothing is reported on the first poll, and a new process is reported from its second sample on. Kernel threads are skipped unless listed in --pid-list. Filter by pid using --pid-list. Specify information polling interval with --poll.
     #[arg(long, global = true)]
     #[serde(default)]
     pub cpu: bool,
 
-    /// Receive a report of GPU usage over time. Filter by pid using --pid-list. Specify information polling interval with --poll.
+    /// Receive a report of NVIDIA GPU usage over time, via NVML (the NVIDIA driver). Without a driver a warning is logged and nothing is reported. Fields a GPU doesn't support (e.g. encoder/decoder on A100/H100) are 0. Filter by pid using --pid-list. Specify information polling interval with --poll.
     #[arg(long, global = true)]
     #[serde(default)]
     pub gpu: bool,
@@ -129,12 +129,12 @@ pub struct RawArgs {
     #[serde(default)]
     pub memory: bool,
 
-    /// Receive a report of per-PID I/O usage over time, such as disk reads/writes and inode creation. Filter by pid using --pid-list. Specify information polling interval with --poll.
+    /// Receive a report of per-PID I/O usage over time, such as disk reads/writes, open fds and unique inodes. Processes with no I/O and no open fds, and kernel threads, are skipped. Unique inodes need kernel 5.14+ (n/a otherwise) and are counted over at most 4096 fds per process; past that the count is a lower bound. Filter by pid using --pid-list. Specify information polling interval with --poll.
     #[arg(long, global = true)]
     #[serde(default)]
     pub io: bool,
 
-    /// Receive a report of what processes are bound by through per process delay counts and delay times. Includes memory, cpu, io, and network. Requires kernel BTF; network wait times need fentry/fexit (5.5+).
+    /// Receive a report of what processes are bound by through per process delay counts and delay times. Includes memory, cpu, io, and network. Requires kernel BTF; network wait times need fentry/fexit (5.5+). Block I/O, swap-in and page waits need delay accounting (kernel.task_delayacct=1 or the delayacct boot option) and are n/a without it. If taskstats doesn't work on the kernel, only network waits are reported.
     #[arg(long, global = true)]
     #[serde(default)]
     pub bound: bool,

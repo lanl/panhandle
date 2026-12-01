@@ -35,7 +35,7 @@ Exclude a range of uids from monitoring, specify the MINIMUM uid of the range. D
 Exclude a range of uids from monitoring, specify the MAXIMUM uid of the range. Defaults to 999. Checked before --include-uid, so a uid inside this range is still excluded even if it's also listed in --include-uid.
 .TP
 \fB-m, --memory-faults <MEMORY_FAULTS>\fP
-Report the processes with memory faults greater than the specified threshold value. Specify information polling interval with --poll.
+Report the processes with more major faults than the specified threshold during a polling interval. Faults from before a process was first seen (e.g. before panhandle started) are only a baseline. Kernel threads are skipped unless listed in --pid-list. Specify information polling interval with --poll.
 .TP
 \fB-h, --help\fP
 Print help
@@ -59,19 +59,19 @@ Output execve syscall events only from the shells: bash, tcsh, & zsh. This does 
 Report network and socket information, such as open TCP connections, states, and traffic. Specify information polling interval with --poll. Requires kernel 5.17+ (or a distro kernel with the bpf_get_func_ret helper backported) and kernel BTF. TCP state changes the kernel makes outside the process (in softirq, e.g. a connection completing or a peer closing it) are counted against whichever process was running on that CPU at the time, so per-process TCP state counts are approximate; byte and packet counts are attributed to the process that sent or received them.
 .TP
 \fB--cpu\fP
-Receive a report of CPU usage over time. Filter by pid using --pid-list. Specify information polling interval with --poll.
+Receive a report of CPU usage over time. Nothing is reported on the first poll, and a new process is reported from its second sample on. Kernel threads are skipped unless listed in --pid-list. Filter by pid using --pid-list. Specify information polling interval with --poll.
 .TP
 \fB--gpu\fP
-Receive a report of GPU usage over time. Filter by pid using --pid-list. Specify information polling interval with --poll.
+Receive a report of NVIDIA GPU usage over time, via NVML (the NVIDIA driver). Without a driver a warning is logged and nothing is reported. Fields a GPU doesn't support (e.g. encoder/decoder on A100/H100) are 0. Filter by pid using --pid-list. Specify information polling interval with --poll.
 .TP
 \fB--memory\fP
 Receive a report of per-PID memory usage over time, such as RSS and stack usage. Filter by pid using --pid-list. Specify information polling interval with --poll.
 .TP
 \fB--io\fP
-Receive a report of per-PID I/O usage over time, such as disk reads/writes and inode creation. Filter by pid using --pid-list. Specify information polling interval with --poll.
+Receive a report of per-PID I/O usage over time, such as disk reads/writes, open fds and unique inodes. Processes with no I/O and no open fds, and kernel threads, are skipped. Unique inodes need kernel 5.14+ (n/a otherwise) and are counted over at most 4096 fds per process; past that the count is a lower bound. Filter by pid using --pid-list. Specify information polling interval with --poll.
 .TP
 \fB--bound\fP
-Receive a report of what processes are bound by through per process delay counts and delay times. Includes memory, cpu, io, and network. Requires kernel BTF; network wait times need fentry/fexit (5.5+).
+Receive a report of what processes are bound by through per process delay counts and delay times. Includes memory, cpu, io, and network. Requires kernel BTF; network wait times need fentry/fexit (5.5+). Block I/O, swap-in and page waits need delay accounting (kernel.task_delayacct=1 or the delayacct boot option) and are n/a without it. If taskstats doesn't work on the kernel, only network waits are reported.
 .TP
 \fB-v, --verbose\fP
 Verbose output: adds parent process (PPID/Parent_Comm), owner (UID/Username), and process state to the periodic cpu/gpu/io/memory/socket/fault reports. Also prints the effective arguments at startup.

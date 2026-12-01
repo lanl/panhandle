@@ -606,18 +606,32 @@ fn repo_file(rel: &str) -> PathBuf {
 }
 
 /// Run with `--config <path>` as a normal user: a config that passes every check stops at
-/// the root check, which comes after argument validation.
+/// the root check, which comes after argument validation. Never as root: cargo runs these
+/// tests through `sudo -E`, and as root panhandle would start enforcing whatever blocking
+/// the config sets up, machine-wide. So under root the binary runs as `nobody`, and the
+/// check is skipped if `nobody` can't execute it (e.g. a home directory it can't enter).
 fn assert_config_valid(path: &std::path::Path) {
-    let output = panhandle_bin()
-        .args(["--config", path.to_str().unwrap()])
-        .output()
-        .expect("Failed to execute panhandle");
+    use std::os::unix::process::CommandExt;
+    let mut cmd = panhandle_bin();
+    cmd.args(["--config", path.to_str().unwrap()]);
+    if is_root() {
+        cmd.uid(NOBODY).gid(NOBODY);
+    }
+    let output = match cmd.output() {
+        Ok(output) => output,
+        Err(e) if is_root() => {
+            eprintln!("skipping: can't run panhandle as nobody: {e}");
+            return;
+        }
+        Err(e) => panic!("Failed to execute panhandle: {e}"),
+    };
     let all = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    if nix_is_root() {
+    if is_root() && (all.contains("ermission denied") || output.status.code() == Some(126)) {
+        eprintln!("skipping: nobody can't execute panhandle: {all}");
         return;
     }
     assert!(
@@ -627,7 +641,9 @@ fn assert_config_valid(path: &std::path::Path) {
     );
 }
 
-fn nix_is_root() -> bool {
+const NOBODY: u32 = 65534;
+
+fn is_root() -> bool {
     // SAFETY: geteuid has no preconditions
     unsafe { libc::geteuid() == 0 }
 }

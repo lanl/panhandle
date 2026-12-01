@@ -331,32 +331,46 @@ test_bash_zsh_shells_combined() {
 ### a bug here can't block anything else on the host. Skipped if the kernel's active ###
 ### LSM stack doesn't include "bpf".                                                 ###
 
-# --comm-deny blocks a process with that comm from *calling* execve: the
-# bprm_check_security hook runs before the kernel switches comm to the new program's
-# name, so the comm it sees is the caller's. So the deny-listed name here is a shell,
-# and the check is that it can't exec anything, while an identical shell under another
-# name can.
+# Wait (up to ~10s) until panhandle reports its probes are live, so enforcement checks
+# don't race the LSM attach.
+wait_monitoring() {
+    local i
+    for i in $(seq 1 40); do
+        grep -q "monitoring for events\|^Error:" "$1" 2>/dev/null && return 0
+        sleep 0.25
+    done
+}
+
+# --comm-deny with execve matches both sides of the exec: a deny-listed comm can't
+# start anything, and a program whose name (or a script whose interpreter) is
+# deny-listed can't be started. Identical binaries under another name run normally.
 test_syscalls_block_execve() {
     local target="$WORKDIR/pnhandle_vrfy" # <=15 chars: the kernel truncates comm there anyway
     local control="$WORKDIR/pnhandle_ctrl"
+    local script="$WORKDIR/pnh_vrfy_script"
     ln -sf /bin/sh "$target"
     ln -sf /bin/sh "$control"
+    printf '#!%s\nexit 0\n' "$target" >"$script"
+    chmod +x "$script"
 
     local log="$WORKDIR/syscalls.log"
-    timeout 4 sudo "$BIN" --syscalls execve --comm-deny "$(basename "$target")" --debug \
+    timeout 12 sudo "$BIN" --syscalls execve --comm-deny "$(basename "$target")" --debug \
         >"$log" 2>&1 &
     local ph_pid=$!
-    sleep 1.5 # let the LSM hook attach
+    wait_monitoring "$log"
 
-    local blocked_rc=0 allowed_rc=0
-    "$target" -c /bin/true >/dev/null 2>&1 || blocked_rc=$?
-    "$control" -c /bin/true >/dev/null 2>&1 || allowed_rc=$?
+    local caller_rc=0 started_rc=0 interp_rc=0 control_rc=0
+    # started via the control shell, so only the deny-listed *caller* is in play
+    "$control" -c "exec $target -c /bin/true" >/dev/null 2>&1 || caller_rc=$?
+    "$control" -c "$target -c true" >/dev/null 2>&1 || started_rc=$?
+    "$script" >/dev/null 2>&1 || interp_rc=$?
+    "$control" -c /bin/true >/dev/null 2>&1 || control_rc=$?
 
-    kill "$ph_pid" 2>/dev/null
+    sudo kill "$ph_pid" 2>/dev/null
     wait "$ph_pid" 2>/dev/null
 
-    # the deny-listed shell must fail to exec /bin/true; the other must succeed
-    [ "$blocked_rc" -ne 0 ] && [ "$allowed_rc" -eq 0 ]
+    [ "$caller_rc" -ne 0 ] && [ "$started_rc" -ne 0 ] && [ "$interp_rc" -ne 0 ] \
+        && [ "$control_rc" -eq 0 ]
 }
 
 ### --- On a kernel where "bpf" is absent from the active LSM list, the LSM program ###

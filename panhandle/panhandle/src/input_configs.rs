@@ -152,20 +152,24 @@ pub struct RawArgs {
     pub syscalls: Option<Vec<String>>,
 
     /// Specify a comma separated list of file paths to be blocked when blocking processes using -syscalls.
-    /// Provide comm_allow or comm_deny to control which processes are blocked. Maximum paths defined by MAX_BLOCKED_PATHS.
+    /// Provide comm_allow or comm_deny to control which processes are blocked. Paths are matched
+    /// on the file actually opened, so symlinks in a path (e.g. /bin -> /usr/bin) are resolved at
+    /// startup; a path that does not exist yet is matched as written. Maximum 64 paths.
     #[arg(long, value_parser = validate_path_length, num_args = 1, value_delimiter = ',', global = true)]
     #[serde(default)]
     pub block_paths: Option<Vec<String>>,
 
     /// Specify a comma separated list of process names (comm) that will be allowed to execute the syscalls specified in --syscalls.
+    /// For execve, the name matched is the program being started (its file name, truncated to 15
+    /// characters), not the process starting it.
     /// Maximum 64 process names, 15 characters each.
     #[arg(long, value_parser = validate_comm_length, num_args = 1, value_delimiter = ',', global = true)]
     #[serde(default)]
     pub comm_allow: Option<Vec<String>>,
 
     /// Specify a comma separated list of process names (comm) that will be denied from executing the syscalls specified in --syscalls.
-    /// The name matched is the process making the call: for execve, --comm-deny bash stops bash
-    /// from starting programs; it does not stop programs named bash from being started.
+    /// For execve, a listed name is blocked both from being started (matched on the program's file
+    /// name, or a script's interpreter) and from starting other programs.
     /// Maximum 64 process names, 15 characters each.
     #[arg(long, value_parser = validate_comm_length, num_args = 1, value_delimiter = ',', global = true)]
     #[serde(default)]

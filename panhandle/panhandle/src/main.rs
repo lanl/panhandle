@@ -357,16 +357,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // load the built ebpf program and populate the uid_options/uid_include_list maps
     // for the execve, readline, and zlentry programs
     // this looks like a failure until the ebpf build runs
-    // open/openat/creat blocking needs struct file's f_path offset for this kernel; only
-    // look it up (and only fail on a missing BTF) when that blocking is requested
-    let blocks_opens = args.syscalls.as_ref().is_some_and(|syscalls| {
-        syscalls
-            .iter()
-            .any(|s| matches!(s.as_str(), "open" | "openat" | "creat"))
-    });
+    // open/openat/creat blocking needs struct file's f_path offset for this kernel, and
+    // execve blocking linux_binprm's filename/interp offsets; only look them up (and
+    // only fail on a missing BTF) when that blocking is requested
+    let blocks = |names: &[&str]| {
+        args.syscalls
+            .as_ref()
+            .is_some_and(|syscalls| syscalls.iter().any(|s| names.contains(&s.as_str())))
+    };
     let btf_needs = ebpf_loader::BtfNeeds {
         programs: args.socket || args.bound || args.syscalls.is_some(),
-        file_f_path_offset: blocks_opens,
+        file_f_path_offset: blocks(&["open", "openat", "creat"]),
+        bprm_offsets: blocks(&["execve"]),
     };
 
     let loaded_ebpf = ebpf_loader::load_ebpf(args.debug, &panhandle_uid_config, btf_needs)?;

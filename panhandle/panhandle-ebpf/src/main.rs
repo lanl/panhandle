@@ -116,6 +116,7 @@ fn try_panhandle(ctx: TracePointContext) -> Result<u32, i64> {
         let timestamp: u64 = unsafe { bpf_ktime_get_boot_ns() };
 
         // Read envp with explicit bound-reassurance for the verifier
+        #[allow(clippy::needless_range_loop)]
         for env in 0..ENV_COUNT {
             let env_ptr = match unsafe { bpf_probe_read_user(envp_ptr.add(env)) } {
                 Ok(ptr) => ptr,
@@ -135,6 +136,7 @@ fn try_panhandle(ctx: TracePointContext) -> Result<u32, i64> {
         }
 
         // Read argv with explicit bound-reassurance for the verifier
+        #[allow(clippy::needless_range_loop)]
         for i in 0..ARG_COUNT {
             let arg_ptr = match unsafe { bpf_probe_read_user(argv_ptr.add(i)) } {
                 Ok(ptr) => ptr,
@@ -193,10 +195,7 @@ pub fn get_include_uid_array(map_to_get: &HashMap<u32, [u32; UID_COUNT]>) -> [u3
 pub fn exclude_uid(uid: u32, hash_map: &HashMap<u32, u32>) -> bool {
     let min = get_uid(UID_OPT_EXCLUDE_MIN, hash_map);
     let max = get_uid(UID_OPT_EXCLUDE_MAX, hash_map);
-    if (uid >= min) && (uid <= max) {
-        return true;
-    }
-    false
+    (min..=max).contains(&uid)
 }
 
 /// check the command against the list of valid shells we want to monitor, requires byte comparison to avoid string comparisons in ebpf-land

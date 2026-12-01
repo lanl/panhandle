@@ -7,6 +7,9 @@ license = "MIT"
 [features]
 default = []
 
+[lints]
+workspace = true
+
 [dependencies]
 
 [lib]

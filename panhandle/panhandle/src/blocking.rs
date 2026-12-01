@@ -74,13 +74,22 @@ pub fn setup_syscall_blocking(
             .map_err(PanhandleError::EbpfMap)?;
     } else {
         for path_str in &config.block_paths {
-            let mut path = [0u8; 256];
-            let bytes = path_str.as_bytes();
-            let len = bytes.len().min(255);
-            path[..len].copy_from_slice(&bytes[..len]);
-            path_map
-                .insert(&path, &1u8, 0)
-                .map_err(PanhandleError::EbpfMap)?;
+            // the kernel reports an opened file by its resolved path, so a path given
+            // through a symlink (e.g. /bin -> /usr/bin) or relative to the cwd would never
+            // match as written; store the resolved form as well when it exists
+            let resolved = std::fs::canonicalize(path_str)
+                .ok()
+                .and_then(|p| p.to_str().map(str::to_owned))
+                .filter(|p| p != path_str);
+            for candidate in std::iter::once(path_str.as_str()).chain(resolved.as_deref()) {
+                let mut path = [0u8; 256];
+                let bytes = candidate.as_bytes();
+                let len = bytes.len().min(255);
+                path[..len].copy_from_slice(&bytes[..len]);
+                path_map
+                    .insert(&path, &1u8, 0)
+                    .map_err(PanhandleError::EbpfMap)?;
+            }
         }
     }
 

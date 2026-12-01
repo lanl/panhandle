@@ -1,4 +1,4 @@
-.TH PANHANDLE 1 "5 May 2025"
+.TH PANHANDLE 1 "1 December 2026"
 .SH NAME
 panhandle - User activity monitoring
 .SH SYNOPSIS
@@ -90,13 +90,15 @@ anything; otherwise the program loads and attaches without error but the kernel 
 it, and panhandle prints a startup warning instead of blocking silently.
 .TP
 \fB--block-paths\fI <FILEPATHS>\fR
-Specify a comma separated list of file paths to be blocked when blocking processes using --syscalls. Provide comm_allow or comm_deny to control which processes are blocked.
+Specify a comma separated list of file paths to be blocked when blocking processes using --syscalls. Provide comm_allow or comm_deny to control which processes are blocked. Paths are matched on the file actually opened, so symlinks in a path (e.g. /bin -> /usr/bin) are resolved at startup; a path that does not exist yet is matched as written. Maximum 64 paths.
 .TP
 \fB--comm-allow\fI <COMMS>\fR
-Specify a comma separated list of process names (comm) that will be allowed to execute the syscalls specified in --syscalls. Maximum 64 process names, 15 characters each.
+Specify a comma separated list of process names (comm) that will be allowed to execute the syscalls specified in --syscalls. For execve, the name matched is the program being started (its file name, truncated to 15 characters), not the process starting it. Maximum 64 process names, 15 characters each.
 .TP
 \fB--comm-deny\fI <COMMS>\fR
-Specify a comma separated list of process names (comm) that will be denied from executing the syscalls specified in --syscalls. Maximum 64 process names, 15 characters each. The name matched is the process making the call: for execve, --comm-deny bash stops bash from starting programs; it does not stop programs named bash from being started.
+Specify a comma separated list of process names (comm) that will be denied from executing the syscalls specified in --syscalls. For execve, a listed name is blocked both from being started (matched on the program's file name, or a script's interpreter) and from starting other programs. Maximum 64 process names, 15 characters each.
+.IP
+The comm is the kernel's short process name: the file name the process was started from, truncated to 15 characters. It is not the target of a symlink, so \fB/usr/bin/python3\fP (a link to python3.9) runs with comm "python3" while \fB/usr/bin/python3.9\fP runs with comm "python3.9". A script started directly (e.g. \fB./job.py\fP with a \fB#!/usr/bin/python3\fP line) runs with the script's name as its comm, not the interpreter's. Check a running process's comm in \fB/proc/<PID>/comm\fP.
 .TP
 \fB--cgroup\fI <PATH>\fR
 Scope --syscalls blocking to a single cgroup v2 directory (e.g. /sys/fs/cgroup/myjob.slice)

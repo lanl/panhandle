@@ -396,7 +396,12 @@ fn current_comm() -> Option<[u8; COMM_SIZE]> {
     let leader_offset = unsafe { core::ptr::read_volatile(&TASK_GROUP_LEADER_OFFSET) } as usize;
     let comm_offset = unsafe { core::ptr::read_volatile(&TASK_COMM_OFFSET) } as usize;
     let leader = read_kernel_ptr(task, leader_offset)?;
-    unsafe { bpf_probe_read_kernel(leader.add(comm_offset) as *const [u8; COMM_SIZE]) }.ok()
+    // read as a string, into a zeroed buffer: the kernel only keeps comm NUL-terminated,
+    // and renaming a task (exec, prctl) can leave the old name's tail after the NUL
+    // ("cat\0dle_cat"), which would never match the zero-padded COMMS keys
+    let mut comm = [0u8; COMM_SIZE];
+    unsafe { bpf_probe_read_kernel_str_bytes(leader.add(comm_offset), &mut comm) }.ok()?;
+    Some(comm)
 }
 
 // The file name of the binary the current process is running (current->mm->exe_file).

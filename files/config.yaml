@@ -23,7 +23,7 @@ json: true
 # pid_list: [1234]
 # poll: 30                           # seconds, minimum 1
 # syscalls: [open, openat, creat, execve]
-# comm_deny: [python3]               # or comm_allow, not both; max 64, 15 bytes each
+# comm_deny: [python3]               # or comm_allow: [...], not both; max 64, 15 bytes each
 # block_paths: [/usr/bin/su]         # max 64, 255 bytes each
 # cgroup: /sys/fs/cgroup/myjob.slice
 # allow_system_wide: false           # required for comm_allow without cgroup

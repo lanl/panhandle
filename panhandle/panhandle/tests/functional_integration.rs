@@ -299,6 +299,11 @@ struct ChildGuard(std::process::Child);
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         stop_child(&mut self.0);
+        // and any fault helper a trigger started for this run
+        FAULT_HELPERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 }
 
@@ -393,6 +398,74 @@ fn tcp_exchange() {
         }
     }
     let _ = server.join();
+}
+
+/// Generates major page faults until dropped: maps a 64 MiB file whose pages were just
+/// dropped from the page cache and touches every page (readahead off, so each touch is
+/// a major fault), over and over. The file is unlinked as soon as it's created. The
+/// helper also stops on its own after `FAULT_HELPER_MAX`, or once its parent is gone.
+/// Needs a disk-backed directory (tmpfs pages can't be dropped): /var/tmp, or
+/// $PANHANDLE_FAULT_DIR.
+struct FaultHelper(std::process::Child);
+
+const FAULT_HELPER_MAX: Duration = Duration::from_secs(60);
+const FAULT_HELPER_PY: &str = r#"
+import mmap, os, sys, tempfile, time
+fd, path = tempfile.mkstemp(dir=sys.argv[1], prefix="pnh_faults_")
+os.unlink(path)
+size = 64 << 20
+chunk = b"\xa5" * (1 << 20)
+for _ in range(size // len(chunk)):
+    os.write(fd, chunk)
+os.fsync(fd)
+parent = os.getppid()
+deadline = time.monotonic() + float(sys.argv[2])
+while time.monotonic() < deadline and os.getppid() == parent:
+    os.posix_fadvise(fd, 0, size, os.POSIX_FADV_DONTNEED)
+    m = mmap.mmap(fd, size, prot=mmap.PROT_READ)
+    m.madvise(mmap.MADV_RANDOM)
+    total = 0
+    for off in range(0, size, mmap.PAGESIZE):
+        total += m[off]
+    m.close()
+    time.sleep(0.05)
+"#;
+
+impl FaultHelper {
+    fn spawn() -> Self {
+        let dir = std::env::var("PANHANDLE_FAULT_DIR").unwrap_or_else(|_| "/var/tmp".into());
+        let child = Command::new("python3")
+            .args(["-c", FAULT_HELPER_PY, &dir])
+            .arg(FAULT_HELPER_MAX.as_secs().to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("spawn the python3 major-fault helper");
+        Self(child)
+    }
+
+    fn pid(&self) -> i64 {
+        self.0.id() as i64
+    }
+}
+
+impl Drop for FaultHelper {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Fault helpers started by a monitor trigger, which has to return while the helper
+/// keeps faulting across polls; dropped (killed) by `ChildGuard` when the run ends.
+static FAULT_HELPERS: Mutex<Vec<FaultHelper>> = Mutex::new(Vec::new());
+
+fn start_fault_helper() {
+    let helper = FaultHelper::spawn();
+    FAULT_HELPERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(helper);
 }
 
 // ---------------------------------------------------------------- output checks
@@ -494,9 +567,11 @@ fn monitors() -> Vec<Monitor> {
             check: |r, _| expect(has_type(r, "io"), "no io report"),
         },
         Monitor {
+            // faults are reported per interval, and a process's first sighting is only a
+            // baseline, so a helper keeps faulting across polls
             name: "memory_faults",
             opts: || vec![num("memory_faults", 0)],
-            trigger: |_| {},
+            trigger: |_| start_fault_helper(),
             check: |r, _| expect(has_type(r, "fault"), "no memory-faults report"),
         },
         Monitor {
@@ -884,7 +959,8 @@ fn matrix_pid_list_filters_each_resource_monitor() {
         ("cpu", flag("cpu"), "cpu", 1, None),
         ("memory", flag("memory"), "mem", 1, None),
         ("io", flag("io"), "io", 1, None),
-        ("memory_faults", num("memory_faults", 0), "fault", 1, None),
+        // pid 0: list a fault helper's pid instead (pid 1 rarely faults per interval)
+        ("memory_faults", num("memory_faults", 0), "fault", 0, None),
         ("bound", flag("bound"), "bound", 1, None),
         (
             "socket",
@@ -895,6 +971,8 @@ fn matrix_pid_list_filters_each_resource_monitor() {
         ),
     ] {
         for mode in ALL_MODES {
+            let helper = (pid == 0).then(FaultHelper::spawn);
+            let pid = helper.as_ref().map_or(pid, FaultHelper::pid);
             let opts = vec![opt.clone(), num("poll", 1), nums("pid_list", &[pid])];
             let r = run(
                 &opts,
@@ -919,6 +997,7 @@ fn matrix_pid_list_filters_each_resource_monitor() {
                     None => Ok(()),
                 }
             });
+            drop(helper);
             f.check(
                 &format!("--pid-list with {name} [{mode:?}]"),
                 result,
@@ -1146,15 +1225,18 @@ fn matrix_cli_overrides_config() {
     f.assert_none();
 }
 
-/// An empty cgroup to scope blocking to, so these load checks can't block anything.
+/// A fresh, empty cgroup to scope blocking to, so these load checks can't block
+/// anything. Removed when dropped.
 struct ScratchCgroup(PathBuf);
+static CGROUP_SEQ: AtomicU32 = AtomicU32::new(0);
 impl ScratchCgroup {
     fn new() -> Self {
         let path = PathBuf::from(format!(
-            "/sys/fs/cgroup/panhandle_matrix_{}",
-            std::process::id()
+            "/sys/fs/cgroup/panhandle_matrix_{}_{}",
+            std::process::id(),
+            CGROUP_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
-        fs::create_dir_all(&path).expect("create scratch cgroup");
+        fs::create_dir(&path).expect("create scratch cgroup");
         Self(path)
     }
 }
@@ -1364,11 +1446,6 @@ fn matrix_rejected_inputs() {
             vec!["Invalid URL 'notaurl'"],
         ),
         (
-            "unreachable syslog tcp port",
-            vec![flag("cpu"), Opt::Syslog("127.0.0.1:1/tcp".into())],
-            vec!["not reachable"],
-        ),
-        (
             "malformed syslog address",
             vec![flag("cpu"), Opt::Syslog("bogus_format".into())],
             vec!["Invalid syslog argument"],
@@ -1468,5 +1545,226 @@ fn matrix_rejected_inputs() {
         ),
         Some(&r),
     );
+    f.assert_none();
+}
+
+/// --allow-system-wide only matters for an allow list that isn't scoped below the
+/// cgroup root. Allow lists here only ever run scoped to a fresh, empty cgroup (the
+/// refusals of an unscoped or root-cgroup allow list are covered by the
+/// validate_system_wide_allow unit tests and matrix_rejected_inputs), so nothing on the
+/// host can be blocked.
+#[test]
+#[ignore]
+fn matrix_allow_system_wide() {
+    prerequisites();
+    let mut f = Failures::default();
+    let cg = ScratchCgroup::new();
+    let cg_path = cg.0.display().to_string();
+    assert_eq!(
+        fs::read_to_string(cg.0.join("cgroup.procs"))
+            .unwrap()
+            .trim(),
+        "",
+        "scratch cgroup isn't empty"
+    );
+    let cases: Vec<(&str, Vec<Opt>)> = vec![
+        (
+            "allow, scratch cgroup",
+            vec![
+                texts("comm_allow", &["pnh_nobody_cmd"]),
+                text("cgroup", &cg_path),
+            ],
+        ),
+        (
+            "allow, scratch cgroup, --allow-system-wide",
+            vec![
+                texts("comm_allow", &["pnh_nobody_cmd"]),
+                text("cgroup", &cg_path),
+                flag("allow_system_wide"),
+            ],
+        ),
+        (
+            "deny, system-wide",
+            vec![texts("comm_deny", &["pnh_nobody_cmd"])],
+        ),
+        (
+            "deny, system-wide, --allow-system-wide",
+            vec![
+                texts("comm_deny", &["pnh_nobody_cmd"]),
+                flag("allow_system_wide"),
+            ],
+        ),
+    ];
+    for (case, extra) in &cases {
+        for mode in ALL_MODES {
+            let mut opts = vec![texts("syscalls", &["execve"]), flag("debug")];
+            opts.extend(extra.iter().cloned());
+            let r = run(&opts, mode, || {}, Duration::from_millis(3500));
+            let result = alive(&r)
+                .and_then(|()| {
+                    expect(
+                        !r.has("pass --allow-system-wide to confirm"),
+                        "refused as system-wide",
+                    )
+                })
+                .and_then(|()| {
+                    expect(
+                        r.has("monitoring for events"),
+                        "never reached the event loop",
+                    )
+                });
+            f.check(&format!("{case} [{mode:?}]"), result, Some(&r));
+        }
+    }
+    let path = cg.0.clone();
+    drop(cg);
+    f.check(
+        "scratch cgroup removed",
+        expect(!path.exists(), format!("{} still exists", path.display())),
+        None,
+    );
+    f.assert_none();
+}
+
+/// Without the "bpf" LSM active, blocking would load but never be invoked, so
+/// --syscalls must refuse to start. Skipped on hosts where it is active.
+#[test]
+#[ignore]
+fn startup_refuses_syscalls_without_bpf_lsm() {
+    prerequisites();
+    let lsms = fs::read_to_string("/sys/kernel/security/lsm").unwrap_or_default();
+    if lsms.trim().split(',').any(|lsm| lsm == "bpf") {
+        eprintln!("skipping: the bpf LSM is active ({})", lsms.trim());
+        return;
+    }
+    let mut f = Failures::default();
+    for mode in ALL_MODES {
+        let opts = vec![
+            texts("syscalls", &["execve"]),
+            texts("comm_deny", &["pnh_nobody_cmd"]),
+        ];
+        let r = run(&opts, mode, || {}, Duration::from_secs(5));
+        let result = match r.exited {
+            Some(0) => Err("exited 0".to_string()),
+            None => Err("started without the bpf LSM".to_string()),
+            Some(_) => expect(
+                r.has("not in this kernel's active LSM list"),
+                "refused without the bpf LSM message",
+            ),
+        };
+        f.check(&format!("refuses --syscalls [{mode:?}]"), result, Some(&r));
+    }
+    f.assert_none();
+}
+
+/// SIGTERM (systemctl stop) shuts down cleanly with exit code 0.
+#[test]
+#[ignore]
+fn sigterm_clean_shutdown() {
+    prerequisites();
+    let mut cmd = Command::new(BIN);
+    cmd.args(render_cli(&include_root()))
+        .arg("--debug")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut guard = ChildGuard(cmd.spawn().expect("spawn panhandle"));
+    let child = &mut guard.0;
+    thread::sleep(ATTACH_WAIT * 2);
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "panhandle exited before SIGTERM"
+    );
+    let _ = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "no exit within 10s of SIGTERM");
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(status.code(), Some(0), "SIGTERM exit status: {status}");
+}
+
+/// The --file log is created mode 0600, and an existing, more permissive one is
+/// restricted to 0600 with a warning.
+#[test]
+#[ignore]
+fn log_file_mode_0600() {
+    use std::os::unix::fs::PermissionsExt;
+    prerequisites();
+    let mut f = Failures::default();
+    let mode_of = |p: &Path| fs::metadata(p).map(|m| m.permissions().mode() & 0o7777);
+    for mode in ALL_MODES {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("panhandle.log");
+        let mut opts = include_root();
+        opts.push(Opt::File(file.clone()));
+        let r = run(&opts, mode, || {}, Duration::from_secs(3));
+        let result = alive(&r).and_then(|()| match mode_of(&file) {
+            Ok(0o600) => Ok(()),
+            Ok(m) => Err(format!("created with mode {m:04o}")),
+            Err(e) => Err(format!("log file not created: {e}")),
+        });
+        f.check(
+            &format!("new log file is 0600 [{mode:?}]"),
+            result,
+            Some(&r),
+        );
+
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        let r = run(&opts, mode, || {}, Duration::from_secs(3));
+        let result = alive(&r)
+            .and_then(|()| match mode_of(&file) {
+                Ok(0o600) => Ok(()),
+                Ok(m) => Err(format!("left at mode {m:04o}")),
+                Err(e) => Err(e.to_string()),
+            })
+            .and_then(|()| {
+                expect(
+                    r.has("was mode 0644, restricted to 0600"),
+                    "no warning about the restricted mode",
+                )
+            });
+        f.check(
+            &format!("existing 0644 log file restricted to 0600 [{mode:?}]"),
+            result,
+            Some(&r),
+        );
+    }
+    f.assert_none();
+}
+
+/// An unreachable TCP syslog server at startup is only a warning
+/// (helpers::syslog_startup_warning): panhandle starts and keeps reporting.
+#[test]
+#[ignore]
+fn syslog_unreachable_tcp_is_a_warning() {
+    prerequisites();
+    let mut f = Failures::default();
+    // a port nothing listens on: bind one, then free it
+    let addr = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let syslog = format!("{addr}/tcp");
+    let warning = format!("SYSLOG: TCP server {addr} is not reachable; events are sent once it is");
+    for mode in ALL_MODES {
+        let mk = marker("unreach");
+        let mut opts = include_root();
+        opts.push(Opt::Syslog(syslog.clone()));
+        let r = run(&opts, mode, || exec_echo(&mk), RUN);
+        let result = alive(&r)
+            .and_then(|()| expect(r.has(&warning), format!("no warning '{warning}'")))
+            .and_then(|()| expect(r.has(&mk), "no execve event on the terminal"));
+        f.check(
+            &format!("unreachable TCP syslog warns and runs [{mode:?}]"),
+            result,
+            Some(&r),
+        );
+    }
     f.assert_none();
 }

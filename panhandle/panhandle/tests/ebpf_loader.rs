@@ -1,5 +1,9 @@
 //! Tests for eBPF loading/attachment (ebpf_loader.rs)
 
+use std::collections::HashSet;
+
+use panhandle::ebpf_loader::{BLOCKING_OFFSET_GLOBALS, BLOCKING_OFFSETS, recvmsg_exit_variant};
+
 mod common {
     pub use aya::{Btf, EbpfLoader, VerifierLogLevel};
     pub use panhandle::config::{PanhandleConfig, PanhandleConfig as ConfigPanhandleConfig};
@@ -343,23 +347,89 @@ fn test_get_hash_map_with_valid_map() {
 
 #[test]
 fn test_load_ebpf_integration() {
-    // This test requires the actual eBPF bytecode to be embedded
-    // It will only work when the project has been built with the eBPF program
-    // We test the function signature and error handling
+    // creating the eBPF maps needs root
+    if unsafe { libc::geteuid() } != 0 {
+        eprintln!("skipping: loading the eBPF object needs root");
+        return;
+    }
+    // no BTF needs: nothing is read from kernel BTF, so none is returned
+    let loaded = common::load_ebpf(
+        false,
+        &common::PanhandleConfig::default(),
+        common::BtfNeeds::default(),
+        common::BlockingGlobals::default(),
+    )
+    .expect("load_ebpf with defaults");
+    assert!(loaded.btf.is_none());
+    assert!(loaded.recvmsg_exits.is_none());
+    let mut ebpf = loaded.ebpf;
+    // the UID filter maps were populated from the config
+    for map in ["uid_options", "readline_uid_options", "zlentry_uid_options"] {
+        let options: aya::maps::HashMap<_, u32, u32> =
+            common::get_hash_map_mut(&mut ebpf, map).unwrap();
+        assert_eq!(options.keys().count(), 4, "{map}");
+    }
 
-    // Note: In a real test environment with the eBPF bytecode available,
-    // we would test:
-    // let result = common::load_ebpf(false, &common::PanhandleConfig::default(), common::BtfNeeds::default(), common::BlockingGlobals::default());
-    // assert!(result.is_ok());
+    // --bound's recvmsg parameter counts are read from BTF, and BTF-based programs get
+    // the parsed BTF back
+    if !std::path::Path::new("/sys/kernel/btf/vmlinux").exists() {
+        return;
+    }
+    let loaded = common::load_ebpf(
+        false,
+        &common::PanhandleConfig::default(),
+        common::BtfNeeds {
+            programs: true,
+            recvmsg_nargs: true,
+            ..Default::default()
+        },
+        common::BlockingGlobals::default(),
+    )
+    .expect("load_ebpf with BTF");
+    assert!(loaded.btf.is_some());
+    let (tcp, udp) = loaded.recvmsg_exits.expect("recvmsg variants");
+    assert!(tcp.starts_with("tcp_recvmsg_exit_"), "{tcp}");
+    assert!(udp.starts_with("udp_recvmsg_exit_"), "{udp}");
+    assert!(loaded.ebpf.program(tcp).is_some());
+    assert!(loaded.ebpf.program(udp).is_some());
+}
 
-    // For unit tests without the bytecode, we just verify the function exists
-    // and the types are correct
-    let _load_fn: fn(
-        bool,
-        &common::PanhandleConfig,
-        common::BtfNeeds,
-        common::BlockingGlobals,
-    ) -> Result<common::LoadedEbpf, common::PanhandleError> = common::load_ebpf;
+#[test]
+fn test_blocking_offsets_match_globals() {
+    assert_eq!(BLOCKING_OFFSETS.len(), BLOCKING_OFFSET_GLOBALS.len());
+    let offsets: HashSet<_> = BLOCKING_OFFSETS.iter().collect();
+    assert_eq!(offsets.len(), BLOCKING_OFFSETS.len(), "duplicate offset");
+    let globals: HashSet<_> = BLOCKING_OFFSET_GLOBALS.iter().collect();
+    assert_eq!(
+        globals.len(),
+        BLOCKING_OFFSET_GLOBALS.len(),
+        "duplicate global"
+    );
+    // each global is named after its member, e.g. (file, f_path) -> FILE_F_PATH_OFFSET
+    for ((_, member), global) in BLOCKING_OFFSETS.iter().zip(BLOCKING_OFFSET_GLOBALS) {
+        assert!(
+            global.ends_with(&format!("{}_OFFSET", member.to_uppercase())),
+            "{global} doesn't match member {member}"
+        );
+    }
+}
+
+#[test]
+fn test_recvmsg_exit_variant() {
+    for func in ["tcp_recvmsg", "udp_recvmsg"] {
+        assert_eq!(recvmsg_exit_variant(func, Ok(5)), format!("{func}_exit_5"));
+        assert_eq!(recvmsg_exit_variant(func, Ok(6)), format!("{func}_exit_6"));
+        for n in [0, 4, 7] {
+            assert_eq!(
+                recvmsg_exit_variant(func, Ok(n)),
+                format!("{func}_exit_any")
+            );
+        }
+        assert_eq!(
+            recvmsg_exit_variant(func, Err("no BTF".to_string())),
+            format!("{func}_exit_any")
+        );
+    }
 }
 
 #[test]

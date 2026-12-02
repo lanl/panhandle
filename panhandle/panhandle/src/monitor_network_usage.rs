@@ -95,27 +95,19 @@ pub fn apply_socket_stats_event(net_stats: &SharedNetStats, event: &SocketStatsE
     entry.tcp_fin_wait = entry
         .tcp_fin_wait
         .saturating_add_signed(event.tcp_fin_wait_delta);
-    if event.udp_sockets_set != 0 {
-        entry.udp_sockets = entry.udp_sockets.max(1);
-    }
+    entry.udp_sockets = entry
+        .udp_sockets
+        .saturating_add_signed(event.udp_sockets_delta);
     entry.bytes_sent = entry.bytes_sent.saturating_add(event.bytes_sent_delta);
     entry.bytes_recv = entry.bytes_recv.saturating_add(event.bytes_recv_delta);
     entry.packets_sent = entry.packets_sent.saturating_add(event.packets_sent_delta);
     entry.packets_recv = entry.packets_recv.saturating_add(event.packets_recv_delta);
 }
 
-/// Copy every entry for a poll. The UDP flag is per interval: it's taken out of the map
-/// here, under the same lock, so a UDP event arriving during the poll counts for the
-/// next one instead of being lost.
+/// Copy every entry for a poll.
 pub fn snapshot_net_stats(net_stats: &SharedNetStats) -> Vec<(u32, NetStats)> {
-    let mut map = lock_state(net_stats);
-    map.iter_mut()
-        .map(|(&pid, stats)| {
-            let snapshot = *stats;
-            stats.udp_sockets = 0;
-            (pid, snapshot)
-        })
-        .collect()
+    let map = lock_state(net_stats);
+    map.iter().map(|(&pid, stats)| (pid, *stats)).collect()
 }
 
 /// Remove `snapshot`'s totals from `stats` after a pid reuse: the snapshot belonged to
@@ -128,6 +120,7 @@ pub fn subtract_net_snapshot(stats: &mut NetStats, snapshot: &NetStats) {
     stats.tcp_close_wait = stats.tcp_close_wait.saturating_sub(snapshot.tcp_close_wait);
     stats.tcp_time_wait = stats.tcp_time_wait.saturating_sub(snapshot.tcp_time_wait);
     stats.tcp_fin_wait = stats.tcp_fin_wait.saturating_sub(snapshot.tcp_fin_wait);
+    stats.udp_sockets = stats.udp_sockets.saturating_sub(snapshot.udp_sockets);
     stats.bytes_sent = stats.bytes_sent.saturating_sub(snapshot.bytes_sent);
     stats.bytes_recv = stats.bytes_recv.saturating_sub(snapshot.bytes_recv);
     stats.packets_sent = stats.packets_sent.saturating_sub(snapshot.packets_sent);

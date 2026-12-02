@@ -1466,8 +1466,8 @@ mod tests {
     // test that apply_socket_stats_event folds deltas from the socket_events ring
     // buffer into the shared per-pid accumulator correctly: repeated events for the
     // same pid accumulate, a decrement below zero saturates at 0 instead of
-    // underflowing/panicking, udp_sockets_set behaves as OR (sticky) rather than an
-    // overwrite, and different pids get independent entries
+    // underflowing/panicking, UDP sockets are counted up and down like the TCP states,
+    // and different pids get independent entries
     #[test]
     fn test_apply_socket_stats_event_accumulates() {
         use std::{
@@ -1485,13 +1485,13 @@ mod tests {
         apply_socket_stats_event(&net_stats, &e1);
 
         // second event, same pid: another established connection, more bytes, and a
-        // UDP socket seen for the first time
+        // UDP socket opened
         let mut e2 = SocketStatsEvent::new(100);
         e2.tcp_established_delta = 1;
         e2.bytes_sent_delta = 500;
         e2.bytes_recv_delta = 2000;
         e2.packets_recv_delta = 3;
-        e2.udp_sockets_set = 1;
+        e2.udp_sockets_delta = 1;
         apply_socket_stats_event(&net_stats, &e2);
 
         {
@@ -1520,11 +1520,15 @@ mod tests {
         apply_socket_stats_event(&net_stats, &e4);
         assert_eq!(net_stats.lock().unwrap()[&100].tcp_established, 0);
 
-        // udp_sockets_set is sticky: an event that doesn't set it shouldn't clear it
-        // back to 0 once it's been observed
+        // an event without a UDP delta leaves the count alone; closing the socket
+        // takes it back down
         let e5 = SocketStatsEvent::new(100);
         apply_socket_stats_event(&net_stats, &e5);
         assert_eq!(net_stats.lock().unwrap()[&100].udp_sockets, 1);
+        let mut e5 = SocketStatsEvent::new(100);
+        e5.udp_sockets_delta = -1;
+        apply_socket_stats_event(&net_stats, &e5);
+        assert_eq!(net_stats.lock().unwrap()[&100].udp_sockets, 0);
 
         // a different pid gets its own independent entry, untouched by pid 100's events
         let mut e6 = SocketStatsEvent::new(200);
@@ -5320,18 +5324,19 @@ mod monitor_review_tests {
         assert!(state.is_empty());
     }
 
-    // --- network: UDP flag per interval, socket reset on pid reuse, wildcard binds ---
+    // --- network: UDP socket count across polls, socket reset on pid reuse, wildcard binds ---
 
     #[test]
-    fn udp_flag_is_cleared_after_each_report() {
+    fn udp_count_persists_across_reports() {
         let net_stats: SharedNetStats = Arc::new(Mutex::new(HashMap::new()));
         let mut e = SocketStatsEvent::new(5);
-        e.udp_sockets_set = 1;
+        e.udp_sockets_delta = 1;
         apply_socket_stats_event(&net_stats, &e);
-        let snap = snapshot_net_stats(&net_stats);
-        assert_eq!(snap[0].1.udp_sockets, 1);
-        assert_eq!(snapshot_net_stats(&net_stats)[0].1.udp_sockets, 0);
-        // a UDP event during the next interval sets it again
+        apply_socket_stats_event(&net_stats, &e);
+        assert_eq!(snapshot_net_stats(&net_stats)[0].1.udp_sockets, 2);
+        // a poll doesn't reset it: the sockets are still open
+        assert_eq!(snapshot_net_stats(&net_stats)[0].1.udp_sockets, 2);
+        e.udp_sockets_delta = -1;
         apply_socket_stats_event(&net_stats, &e);
         assert_eq!(snapshot_net_stats(&net_stats)[0].1.udp_sockets, 1);
     }
@@ -5621,7 +5626,7 @@ mod monitor_review_tests {
         let net_stats: SharedNetStats = Arc::new(Mutex::new(HashMap::new()));
         let mut e = SocketStatsEvent::new(std::process::id());
         e.bytes_sent_delta = 1;
-        e.udp_sockets_set = 1;
+        e.udp_sockets_delta = 1;
         apply_socket_stats_event(&net_stats, &e);
         monitor_network_usage(
             &net_stats, &false, &false, &false, &false, &false, &s, &s, &s, &client, &mine,
@@ -5631,8 +5636,8 @@ mod monitor_review_tests {
         let map = net_stats.lock().unwrap();
         assert_eq!(
             map[&std::process::id()].udp_sockets,
-            0,
-            "flag reset by the poll"
+            1,
+            "an open socket's count survives the poll"
         );
     }
 }

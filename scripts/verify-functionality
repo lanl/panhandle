@@ -303,7 +303,9 @@ test_memory_faults_pid_filter() {
 test_socket_attaches() {
     local log="$WORKDIR/socket.log"
     timeout 2 sudo "$BIN" --socket --poll 1 --debug >"$log" 2>&1
-    grep -q "attached eBPF BTF tracepoint 'inet_sock_set_state'" "$log"
+    grep -q "attached eBPF BTF tracepoint 'inet_sock_set_state'" "$log" &&
+        grep -q "attached eBPF FExit 'sock_tcp_recvmsg_[56]' -> tcp_recvmsg" "$log" &&
+        grep -q "attached eBPF FExit 'sock_twsk_alloc' -> inet_twsk_alloc" "$log"
 }
 
 ### --- Process-bounds monitoring (--bound): regression test for the network_bound.rs ###
@@ -867,7 +869,7 @@ check "--memory-faults + --pid-list filters correctly" test_memory_faults_pid_fi
 
 echo
 echo "=== Socket and process-bounds monitors ==="
-check "--socket BTF tracepoint attaches" test_socket_attaches
+check "--socket probes attach" test_socket_attaches
 check "--bound reports nonzero network wait" test_bound_network_wait
 check "--bound: receives that fail at once (EAGAIN) are not network waits" test_bound_failed_recv_not_a_wait
 

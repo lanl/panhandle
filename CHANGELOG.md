@@ -16,6 +16,18 @@
 - Docs: the man page explains how process names (comm) are matched,
   including symlinked interpreters and directly-run scripts; `--help`
   summarises it.
+- Fixed: `--socket` counts were wrong in several ways, and it needed kernel
+  5.17+ (it now runs on 5.8+, e.g. RHEL 9's 5.14):
+  - TCP state changes made in softirq (a handshake completing, the peer
+    closing) were charged to whichever process happened to be running. Each
+    socket's state now counts for the process that owns it, SYN_RECV for the
+    listener's process and TIME_WAIT for the process that closed the
+    connection.
+  - Received TCP bytes could be counted twice per read.
+  - IPv6 UDP traffic was missed, and `sendfile()`/`splice()` over TCP before
+    6.5 was not counted.
+  - `UDP` is now the number of open UDP sockets (IPv4 and IPv6), not a flag
+    for a UDP send during the poll.
 - Clippy is clean with `-D warnings`: `too_many_arguments` is allowed in the
   workspace `Cargo.toml` rather than on each command line. CI, `scripts/lint`
   and the pre-commit hook also lint the eBPF crate for its BPF target.
@@ -226,8 +238,7 @@
     `Unique Inodes: n/a` (omitted from JSON) on kernels before 5.14, and
     reads at most 4096 fds per process; past that the count is a lower
     bound (`4096+`, `Unique_Inodes_Lower_Bound`).
-  - `--socket`: the UDP flag means a UDP send this poll. Socket counts are
-    no longer lost when a PID is reused. Sockets bound to every interface
+  - `--socket`: socket counts are no longer lost when a PID is reused. Sockets bound to every interface
     report `any`/`*` instead of guessing the first one.
 - Monitor reports have their own output queue, so a burst of reports can't
   crowd out events. Queued events are sent first, and dropped events and

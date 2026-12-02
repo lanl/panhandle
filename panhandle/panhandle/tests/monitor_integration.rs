@@ -708,7 +708,7 @@ fn test_network_apply_socket_stats_event() {
     e2.bytes_sent_delta = 500;
     e2.bytes_recv_delta = 2000;
     e2.packets_recv_delta = 3;
-    e2.udp_sockets_set = 1;
+    e2.udp_sockets_delta = 1;
     common::apply_socket_stats_event(&net_stats, &e2);
 
     {
@@ -728,7 +728,7 @@ fn test_network_apply_socket_stats_event() {
     common::apply_socket_stats_event(&net_stats, &e3);
     assert_eq!(net_stats.lock().unwrap()[&100].tcp_established, 0);
 
-    // udp_sockets_set is sticky
+    // an event without a UDP delta leaves the open-socket count alone
     let e4 = panhandle_common::SocketStatsEvent::new(100);
     common::apply_socket_stats_event(&net_stats, &e4);
     assert_eq!(net_stats.lock().unwrap()[&100].udp_sockets, 1);

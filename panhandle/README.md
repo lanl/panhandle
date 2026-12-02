@@ -112,9 +112,8 @@ features need more:
   5.10+ for `open`/`openat`/`creat` (`bpf_d_path`).
 - `--cgroup` (cgroup-scoped LSM blocking): kernel 6.0+
   ([`LsmCgroup`](https://docs.rs/aya/latest/aya/programs/lsm_cgroup/struct.LsmCgroup.html)).
-- `--socket`: kernel 5.17+ (its fexit programs read return values with the
-  `bpf_get_func_ret` helper, added in 5.17 - some distro kernels backport it),
-  and `CONFIG_DEBUG_INFO_BTF=y`. On older kernels it fails at startup.
+- `--socket` (fentry/fexit programs): kernel 5.8+, and
+  `CONFIG_DEBUG_INFO_BTF=y`.
 - `--bound` (fentry/fexit programs): kernel 5.5+, and
   `CONFIG_DEBUG_INFO_BTF=y`.
 - `--syscalls`/`--cgroup` additionally require `CONFIG_BPF_LSM=y`, kernel

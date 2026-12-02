@@ -67,14 +67,12 @@ fn test_readline_layout() {
 
 #[test]
 fn test_socket_stats_event_layout() {
-    // Not a plain field-size sum: udp_sockets_set (u8) sits between i32 deltas and
-    // u64 deltas, so #[repr(C)] inserts 7 bytes of padding after it to satisfy the
-    // u64 fields' 8-byte alignment. If this ever fails after a genuine field change,
+    // pid and six i32 deltas are 28 bytes, so an explicit u32 pads the u64 deltas to
+    // their 8-byte alignment. If this ever fails after a genuine field change,
     // recompute by hand (or print size_of/align_of) rather than just updating the
-    // number to match, since silently accepting a new padding layout defeats the
-    // point of this guard.
+    // number to match: implicit padding would be copied into the ring uninitialized.
     assert_eq!(size_of::<SocketStatsEvent>(), 64);
-    assert_eq!(offset_of!(SocketStatsEvent, _pad), 25);
+    assert_eq!(offset_of!(SocketStatsEvent, _pad), 28);
     assert_eq!(offset_of!(SocketStatsEvent, bytes_sent_delta), 32);
 }
 

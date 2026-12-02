@@ -22,6 +22,9 @@ pub struct BtfNeeds {
     pub programs: bool,
     /// --bound reads tcp_recvmsg's/udp_recvmsg's return value at their parameter count
     pub recvmsg_nargs: bool,
+    /// --socket: its probe variants follow the kernel's parameter counts, and it reads
+    /// the struct members in SOCKET_OFFSETS
+    pub socket: bool,
     /// open/openat/creat blocking (the file_open LSM program) will be attached
     pub file_f_path_offset: bool,
     /// execve blocking (the bprm_check_security LSM program) will be attached
@@ -70,6 +73,154 @@ pub const BLOCKING_OFFSET_GLOBALS: [&str; 13] = [
     "MM_EXE_FILE_OFFSET",
 ];
 
+/// The struct members --socket reads, with the load-time global each is injected as.
+pub const SOCKET_OFFSETS: [(&str, &str, &str); 3] = [
+    ("sock_common", "skc_state", "SKC_STATE_OFFSET"),
+    ("sock_common", "skc_family", "SKC_FAMILY_OFFSET"),
+    ("inet_timewait_sock", "tw_substate", "TW_SUBSTATE_OFFSET"),
+];
+
+/// How a --socket program attaches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeKind {
+    BtfTracePoint,
+    FEntry,
+    FExit,
+}
+
+/// One --socket program to attach to `function` (a kernel function, or the BTF
+/// tracepoint's name).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SocketProbe {
+    pub program: &'static str,
+    pub function: &'static str,
+    pub kind: ProbeKind,
+    /// a function some kernels don't have (or have only in a module, e.g. IPv6): failing
+    /// to attach it only loses what it counts, with a warning
+    pub optional: bool,
+}
+
+/// The --socket programs for a kernel, given each function's parameter count from its
+/// BTF (`Err` if it's not in it), and whether udpv6_sendmsg is among them (then
+/// udp_sendmsg skips IPv6 sockets, which udpv6_sendmsg counts; see socket.rs).
+///
+/// Every function --socket probes is here, so a kernel missing one is visible: the
+/// functions present on every kernel since 5.8 are required, the others optional and
+/// left out if absent. Exit programs reading a return value come in one variant per
+/// parameter count; with an unexpected count that probe is left out with a warning.
+pub fn socket_probes(
+    param_count: impl Fn(&str) -> std::result::Result<u32, String>,
+) -> (Vec<SocketProbe>, bool) {
+    use ProbeKind::*;
+    let probe = |program, function, kind, optional| SocketProbe {
+        program,
+        function,
+        kind,
+        optional,
+    };
+    let mut probes = vec![
+        probe(
+            "inet_sock_set_state",
+            "inet_sock_set_state",
+            BtfTracePoint,
+            false,
+        ),
+        probe("sock_tcp_v4_connect", "tcp_v4_connect", FEntry, false),
+        probe("sock_listen_start", "inet_csk_listen_start", FEntry, false),
+        probe("sock_clone_lock", "inet_csk_clone_lock", FExit, false),
+        probe(
+            "sock_reqsk_hash_add",
+            "inet_csk_reqsk_queue_hash_add",
+            FEntry,
+            false,
+        ),
+        probe(
+            "sock_reqsk_drop",
+            "inet_csk_reqsk_queue_drop",
+            FEntry,
+            false,
+        ),
+        probe("sock_twsk_alloc", "inet_twsk_alloc", FExit, false),
+        probe(
+            "sock_twsk_process",
+            "tcp_timewait_state_process",
+            FExit,
+            false,
+        ),
+        probe("sock_twsk_free", "inet_twsk_free", FEntry, false),
+        probe("sock_udp_init", "udp_init_sock", FEntry, false),
+        probe("sock_udp_destroy", "udp_destroy_sock", FEntry, false),
+        probe("sock_tcp_sendmsg", "tcp_sendmsg", FExit, false),
+        probe("sock_udp_sendmsg", "udp_sendmsg", FExit, false),
+        probe("sock_tcp_read_sock", "tcp_read_sock", FExit, false),
+    ];
+    // optional: IPv6 (built in on most distros, a module on some), timer-expired
+    // handshakes from 6.0, IPv6 UDP's own init from 6.0, sendpage before 6.5
+    for (program, function) in [
+        ("sock_tcp_v6_connect", "tcp_v6_connect"),
+        ("sock_reqsk_drop_inner", "__inet_csk_reqsk_queue_drop"),
+        ("sock_udpv6_init", "udpv6_init_sock"),
+        ("sock_udpv6_destroy", "udpv6_destroy_sock"),
+    ] {
+        if param_count(function).is_ok() {
+            probes.push(probe(program, function, FEntry, true));
+        }
+    }
+    if param_count("tcp_sendpage").is_ok() {
+        probes.push(probe("sock_tcp_sendpage", "tcp_sendpage", FExit, true));
+    }
+    let udpv6_sendmsg = param_count("udpv6_sendmsg").is_ok();
+    if udpv6_sendmsg {
+        probes.push(probe("sock_udpv6_sendmsg", "udpv6_sendmsg", FExit, true));
+    }
+
+    // (function, optional, program for each parameter count)
+    type Variants = (&'static str, bool, &'static [(u32, &'static str)]);
+    let variants: [Variants; 4] = [
+        (
+            "inet_csk_accept",
+            false,
+            &[(2, "sock_accept_2"), (4, "sock_accept_4")],
+        ),
+        (
+            "tcp_recvmsg",
+            false,
+            &[(5, "sock_tcp_recvmsg_5"), (6, "sock_tcp_recvmsg_6")],
+        ),
+        (
+            "udp_recvmsg",
+            false,
+            &[(5, "sock_udp_recvmsg_5"), (6, "sock_udp_recvmsg_6")],
+        ),
+        (
+            "udpv6_recvmsg",
+            true,
+            &[(5, "sock_udpv6_recvmsg_5"), (6, "sock_udpv6_recvmsg_6")],
+        ),
+    ];
+    for (function, optional, by_count) in variants {
+        match param_count(function) {
+            Ok(n) => match by_count.iter().find(|(count, _)| *count == n) {
+                Some((_, program)) => probes.push(probe(program, function, FExit, optional)),
+                None => log::warn!(
+                    "--socket: {function} has {n} parameters, which this build doesn't \
+                     support; not probing it"
+                ),
+            },
+            Err(e) if !optional => log::warn!("--socket: not probing {function}: {e}"),
+            Err(_) => {}
+        }
+    }
+    (probes, udpv6_sendmsg)
+}
+
+/// SOCK_INFO size for --socket: one entry per open TCP/UDP socket, timewait socket and
+/// pending handshake, at least the compiled-in 65536 and 512 per possible CPU on bigger
+/// nodes.
+pub fn sock_info_entries(nr_cpus: u32) -> u32 {
+    nr_cpus.saturating_mul(512).max(65536)
+}
+
 /// Load-time settings for the blocking programs, frozen into their .rodata.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BlockingGlobals {
@@ -85,6 +236,8 @@ pub struct LoadedEbpf {
     pub btf: Option<Btf>,
     /// --bound's fexit programs for tcp_recvmsg and udp_recvmsg matching this kernel
     pub recvmsg_exits: Option<(&'static str, &'static str)>,
+    /// --socket's programs for this kernel (empty without --socket)
+    pub socket_probes: Vec<SocketProbe>,
 }
 
 /// The fexit program variant for `func` (tcp_recvmsg/udp_recvmsg) with `nargs`
@@ -160,7 +313,11 @@ pub fn load_ebpf(
 ) -> Result<LoadedEbpf> {
     let ebpf_bytes = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/panhandle"));
 
-    let btf_bytes = if btf_needs.programs || btf_needs.blocking() || btf_needs.recvmsg_nargs {
+    let btf_bytes = if btf_needs.programs
+        || btf_needs.blocking()
+        || btf_needs.recvmsg_nargs
+        || btf_needs.socket
+    {
         Some(
             std::fs::read(KERNEL_BTF_PATH)
                 .map_err(|e| format!("could not read kernel BTF at {KERNEL_BTF_PATH}: {e}")),
@@ -169,7 +326,7 @@ pub fn load_ebpf(
         None
     };
     // ParsedBtf borrows the bytes, so the lookups happen in this scope
-    let (blocking_offsets, recvmsg_exits) = {
+    let (blocking_offsets, recvmsg_exits, socket_offsets, socket_probes, udp_skip_inet6) = {
         let parsed_btf = match &btf_bytes {
             Some(Ok(bytes)) => ParsedBtf::parse(bytes),
             Some(Err(e)) => Err(e.clone()),
@@ -202,7 +359,31 @@ pub fn load_ebpf(
         } else {
             None
         };
-        (offsets, recvmsg_exits)
+        let mut socket_offsets = [0u32; SOCKET_OFFSETS.len()];
+        let (socket_probes, udp_skip_inet6) = if btf_needs.socket {
+            let btf = parsed_btf.as_ref().map_err(|e| {
+                log::error!("--socket needs kernel BTF: {e}");
+                PanhandleError::BtfUnavailable(e.clone())
+            })?;
+            for (slot, (strukt, member, _)) in socket_offsets.iter_mut().zip(SOCKET_OFFSETS) {
+                *slot = btf.member_offset(strukt, member).map_err(|e| {
+                    log::error!(
+                        "--socket needs kernel BTF to locate struct {strukt}'s {member}: {e}"
+                    );
+                    PanhandleError::BtfUnavailable(e)
+                })?;
+            }
+            socket_probes(|func| btf.param_count(func))
+        } else {
+            (Vec::new(), false)
+        };
+        (
+            offsets,
+            recvmsg_exits,
+            socket_offsets,
+            socket_probes,
+            udp_skip_inet6 as u8,
+        )
     };
     let btf = match (&btf_bytes, btf_needs.programs) {
         (Some(Ok(bytes)), true) => match Btf::parse(bytes, Endianness::default()) {
@@ -227,6 +408,10 @@ pub fn load_ebpf(
         for (global, offset) in BLOCKING_OFFSET_GLOBALS.iter().zip(&blocking_offsets) {
             loader.override_global(global, offset, true);
         }
+        for ((_, _, global), offset) in SOCKET_OFFSETS.iter().zip(&socket_offsets) {
+            loader.override_global(global, offset, true);
+        }
+        loader.override_global("UDP_SKIP_INET6", &udp_skip_inet6, true);
         loader.override_global("PANHANDLE_TGID", &panhandle_tgid, true);
         loader.override_global("PANHANDLE_PIDNS_DEV", &pidns_dev, true);
         loader.override_global("PANHANDLE_PIDNS_INO", &pidns_ino, true);
@@ -241,8 +426,11 @@ pub fn load_ebpf(
         match aya::util::nr_cpus() {
             Ok(n) => {
                 loader.map_max_entries("START_TS", start_ts_entries(n.get()));
+                loader.map_max_entries("SOCK_INFO", sock_info_entries(n.get()));
             }
-            Err((what, e)) => log::warn!("{what}: {e}; START_TS keeps 16384 entries"),
+            Err((what, e)) => {
+                log::warn!("{what}: {e}; START_TS and SOCK_INFO keep their compiled-in sizes")
+            }
         }
         // The verifier log level is left at aya's default (on failure, aya retries with
         // the log to report it). A higher level would also log every successful load,
@@ -289,6 +477,7 @@ pub fn load_ebpf(
         ebpf,
         btf,
         recvmsg_exits,
+        socket_probes,
     })
 }
 
@@ -446,6 +635,96 @@ pub fn attach_fexit(
         .attach()
         .map_err(|e| attach_failed(program_name, e))?;
 
+    Ok(())
+}
+
+/// Attach --socket's programs (from `socket_probes`). An optional one that fails only
+/// logs a warning.
+///
+/// Each fentry/fexit attach waits out an RCU grace period in the kernel (about 0.1 s),
+/// so the programs are attached from one thread each rather than one after another.
+pub fn attach_socket_probes(ebpf: &mut aya::Ebpf, probes: &[SocketProbe], btf: &Btf) -> Result<()> {
+    let mut programs: Vec<(&SocketProbe, &mut aya::programs::Program)> = Vec::new();
+    let mut by_name: std::collections::HashMap<&str, &mut aya::programs::Program> =
+        ebpf.programs_mut().collect();
+    for probe in probes {
+        let program = by_name
+            .remove(probe.program)
+            .ok_or_else(|| PanhandleError::MissingProgram(probe.program.to_string()))?;
+        programs.push((probe, program));
+    }
+    let results: Vec<(&SocketProbe, Result<()>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = programs
+            .into_iter()
+            .map(|(probe, program)| {
+                (
+                    probe,
+                    scope.spawn(move || attach_socket_probe(program, probe, btf)),
+                )
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|(probe, handle)| {
+                let result = handle.join().unwrap_or_else(|_| {
+                    Err(PanhandleError::Config(format!(
+                        "attaching '{}' panicked",
+                        probe.program
+                    )))
+                });
+                (probe, result)
+            })
+            .collect()
+    });
+    for (probe, attached) in results {
+        match attached {
+            Ok(()) => log::debug!(
+                "attached eBPF {:?} '{}' -> {}",
+                probe.kind,
+                probe.program,
+                probe.function
+            ),
+            Err(e) if probe.optional => log::warn!(
+                "--socket: could not attach '{}' to {} ({e}); its counts are missing",
+                probe.program,
+                probe.function
+            ),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn attach_socket_probe(
+    program: &mut aya::programs::Program,
+    probe: &SocketProbe,
+    btf: &Btf,
+) -> Result<()> {
+    let name = probe.program;
+    match probe.kind {
+        ProbeKind::BtfTracePoint => {
+            let program: &mut BtfTracePoint =
+                program.try_into().map_err(|e| attach_failed(name, e))?;
+            program
+                .load(probe.function, btf)
+                .map_err(|e| attach_failed(name, e))?;
+            program.attach().map_err(|e| attach_failed(name, e))?;
+        }
+        ProbeKind::FEntry => {
+            let program: &mut FEntry = program.try_into().map_err(|e| attach_failed(name, e))?;
+            program
+                .load(probe.function, btf)
+                .map_err(|e| attach_failed(name, e))?;
+            program.attach().map_err(|e| attach_failed(name, e))?;
+        }
+        ProbeKind::FExit => {
+            let program: &mut FExit = program.try_into().map_err(|e| attach_failed(name, e))?;
+            program
+                .load(probe.function, btf)
+                .map_err(|e| attach_failed(name, e))?;
+            program.attach().map_err(|e| attach_failed(name, e))?;
+        }
+    }
     Ok(())
 }
 

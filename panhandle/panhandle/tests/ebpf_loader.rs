@@ -2,7 +2,10 @@
 
 use std::collections::HashSet;
 
-use panhandle::ebpf_loader::{BLOCKING_OFFSET_GLOBALS, BLOCKING_OFFSETS, recvmsg_exit_variant};
+use panhandle::ebpf_loader::{
+    BLOCKING_OFFSET_GLOBALS, BLOCKING_OFFSETS, ProbeKind, SOCKET_OFFSETS, recvmsg_exit_variant,
+    sock_info_entries, socket_probes,
+};
 
 mod common {
     pub use aya::{Btf, EbpfLoader, VerifierLogLevel};
@@ -260,6 +263,7 @@ fn test_loaded_ebpf_struct() {
         ebpf,
         btf: None,
         recvmsg_exits: None,
+        socket_probes: Vec::new(),
     };
 
     // Verify struct can be created
@@ -381,6 +385,7 @@ fn test_load_ebpf_integration() {
         common::BtfNeeds {
             programs: true,
             recvmsg_nargs: true,
+            socket: true,
             ..Default::default()
         },
         common::BlockingGlobals::default(),
@@ -392,6 +397,15 @@ fn test_load_ebpf_integration() {
     assert!(udp.starts_with("udp_recvmsg_exit_"), "{udp}");
     assert!(loaded.ebpf.program(tcp).is_some());
     assert!(loaded.ebpf.program(udp).is_some());
+    // every --socket program chosen for this kernel exists in the object
+    assert!(!loaded.socket_probes.is_empty());
+    for probe in &loaded.socket_probes {
+        assert!(
+            loaded.ebpf.program(probe.program).is_some(),
+            "{}",
+            probe.program
+        );
+    }
 }
 
 #[test]
@@ -430,6 +444,87 @@ fn test_recvmsg_exit_variant() {
             format!("{func}_exit_any")
         );
     }
+}
+
+/// Parameter counts of a 5.14 kernel (RHEL 9) and of 6.12, for the functions
+/// socket_probes looks up.
+fn kernel_params(modern: bool) -> impl Fn(&str) -> Result<u32, String> {
+    move |func| {
+        let n = match func {
+            "inet_csk_accept" => Some(if modern { 2 } else { 4 }),
+            "tcp_recvmsg" | "udp_recvmsg" | "udpv6_recvmsg" => Some(if modern { 5 } else { 6 }),
+            "tcp_sendpage" => (!modern).then_some(5),
+            "udpv6_init_sock" | "__inet_csk_reqsk_queue_drop" => modern.then_some(1),
+            "udpv6_sendmsg" | "udpv6_destroy_sock" | "tcp_v6_connect" => Some(3),
+            _ => Some(1),
+        };
+        n.ok_or_else(|| format!("function {func} not found in BTF"))
+    }
+}
+
+#[test]
+fn test_socket_probes_follow_kernel() {
+    for modern in [false, true] {
+        let (probes, udp_skip_inet6) = socket_probes(kernel_params(modern));
+        let programs: Vec<_> = probes.iter().map(|p| p.program).collect();
+        let suffix = if modern { "5" } else { "6" };
+        for recv in ["tcp_recvmsg", "udp_recvmsg", "udpv6_recvmsg"] {
+            assert!(
+                programs.contains(&format!("sock_{recv}_{suffix}").as_str()),
+                "{programs:?}"
+            );
+        }
+        let accept = if modern {
+            "sock_accept_2"
+        } else {
+            "sock_accept_4"
+        };
+        assert!(programs.contains(&accept));
+        assert_eq!(programs.contains(&"sock_tcp_sendpage"), !modern);
+        assert_eq!(programs.contains(&"sock_udpv6_init"), modern);
+        assert_eq!(programs.contains(&"sock_reqsk_drop_inner"), modern);
+        assert!(programs.contains(&"sock_udpv6_sendmsg"));
+        assert!(udp_skip_inet6);
+        // no program attaches twice, and the tracepoint is first
+        let unique: HashSet<_> = programs.iter().collect();
+        assert_eq!(unique.len(), programs.len());
+        assert_eq!(probes[0].kind, ProbeKind::BtfTracePoint);
+        // only the functions every kernel has are required
+        for p in &probes {
+            let optional = p.function.contains("6")
+                || p.function == "tcp_sendpage"
+                || p.function == "__inet_csk_reqsk_queue_drop";
+            assert_eq!(p.optional, optional, "{}", p.function);
+        }
+    }
+}
+
+#[test]
+fn test_socket_probes_without_ipv6_or_known_counts() {
+    // IPv6 missing: no v6 programs, and udp_sendmsg counts IPv6 sockets itself
+    let (probes, udp_skip_inet6) = socket_probes(|func| {
+        if func.contains("v6") {
+            Err("not found".into())
+        } else if func == "tcp_recvmsg" {
+            Ok(7)
+        } else {
+            Ok(6)
+        }
+    });
+    assert!(!udp_skip_inet6);
+    assert!(probes.iter().all(|p| !p.function.contains("v6")));
+    // an unexpected parameter count leaves that probe out instead of misreading it
+    assert!(probes.iter().all(|p| p.function != "tcp_recvmsg"));
+    assert!(probes.iter().all(|p| p.function != "inet_csk_accept"));
+}
+
+#[test]
+fn test_socket_offsets_and_sizes() {
+    let globals: HashSet<_> = SOCKET_OFFSETS.iter().map(|(_, _, g)| g).collect();
+    assert_eq!(globals.len(), SOCKET_OFFSETS.len());
+    assert_eq!(sock_info_entries(1), 65536);
+    assert_eq!(sock_info_entries(256), 131072);
+    assert_eq!(sock_info_entries(u32::MAX), u32::MAX);
 }
 
 #[test]

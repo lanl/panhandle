@@ -63,9 +63,8 @@ pub struct RawArgs {
     pub executables: Option<Vec<String>>,
 
     /// Report network and socket information, such as open TCP connections, states, and traffic. Specify information polling interval with --poll.
-    /// Requires kernel 5.17+ (or a distro kernel with the bpf_get_func_ret helper backported) and kernel BTF.
-    /// Per-process TCP state counts are approximate: state changes made in softirq are counted
-    /// against whichever process was running at the time.
+    /// Requires kernel 5.8+ and kernel BTF. TCP states and open UDP sockets are counted for the
+    /// process that owns each socket.
     #[arg(long, global = true)]
     #[serde(default)]
     pub socket: bool,

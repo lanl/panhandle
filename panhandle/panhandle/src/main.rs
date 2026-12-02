@@ -591,6 +591,7 @@ async fn run(signals: StopSignals) -> Result<(), Box<dyn std::error::Error>> {
     let btf_needs = ebpf_loader::BtfNeeds {
         programs: args.socket || args.bound || list_mode != NO_LIST,
         recvmsg_nargs: args.bound,
+        socket: args.socket,
         file_f_path_offset: blocks(&["open", "openat", "creat"]),
         bprm_offsets: blocks(&["execve", "execveat"]),
     };
@@ -607,6 +608,7 @@ async fn run(signals: StopSignals) -> Result<(), Box<dyn std::error::Error>> {
     let mut ebpf = loaded_ebpf.ebpf;
     let shared_btf = loaded_ebpf.btf;
     let recvmsg_exits = loaded_ebpf.recvmsg_exits;
+    let socket_probes = loaded_ebpf.socket_probes;
 
     // polling frequency variable for performance monitoring tasks
     let mut polling_freq_seconds: u32 = 30; // default interval is 30 seconds; if changed, be sure to reflect the change in input_config.rs
@@ -800,23 +802,9 @@ async fn run(signals: StopSignals) -> Result<(), Box<dyn std::error::Error>> {
             .as_ref()
             .ok_or("BTF not available on this system - socket monitoring requires it")?;
 
-        // Attach all network monitoring programs
-        ebpf_loader::attach_btf_tracepoint(
-            &mut ebpf,
-            "inet_sock_set_state",
-            "inet_sock_set_state",
-            btf,
-        )?;
+        // the probe set matching this kernel (see ebpf_loader::socket_probes)
+        ebpf_loader::attach_socket_probes(&mut ebpf, &socket_probes, btf)?;
         debug!("attached eBPF BTF tracepoint 'inet_sock_set_state'");
-
-        // Attach fentry/fexit for data transfer tracking - fexit is required for
-        // tcp_sendmsg/udp_sendmsg/udp_recvmsg, which need the real return value (see
-        // socket.rs); tcp_cleanup_rbuf only needs fentry since its argument is already
-        // accurate at entry.
-        ebpf_loader::attach_fexit(&mut ebpf, "tcp_sendmsg", "tcp_sendmsg", btf)?;
-        ebpf_loader::attach_fentry(&mut ebpf, "tcp_cleanup_rbuf", "tcp_cleanup_rbuf", btf)?;
-        ebpf_loader::attach_fexit(&mut ebpf, "udp_sendmsg", "udp_sendmsg", btf)?;
-        ebpf_loader::attach_fexit(&mut ebpf, "udp_recvmsg", "udp_recvmsg", btf)?;
 
         // Socket probes stream per-event deltas over a ring buffer rather than
         // maintaining shared aggregate state on the kernel side (see socket.rs for

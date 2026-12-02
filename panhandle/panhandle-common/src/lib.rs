@@ -149,7 +149,7 @@ pub struct NetStats {
     pub tcp_fin_wait: u32,
 
     // UDP
-    pub udp_sockets: u32, // treated as a flag variable for if a udp message has been sent from the socket
+    pub udp_sockets: u32, // open UDP sockets (IPv4 and IPv6) owned by this PID
 
     // Network I/O counters
     pub bytes_sent: u64,   // total bytes sent through this socket
@@ -226,12 +226,12 @@ impl Default for NetStats {
     }
 }
 
-/// A single delta reported by one of the socket kprobes/tracepoints for one PID.
-/// Sent over a ring buffer rather than accumulated in a kernel-side map: each probe
-/// invocation is stateless (no read-modify-write of shared map state, so no cross-CPU
-/// race), and userspace folds these deltas into its own per-PID `NetStats` accumulator.
-/// Most fields are zero on any given event; only the field(s) relevant to whichever
-/// probe fired are set.
+/// A single delta reported by one of the socket probes for one PID. Sent over a ring
+/// buffer rather than accumulated in a kernel-side per-PID map (no read-modify-write of
+/// shared totals, so no cross-CPU race); userspace folds these deltas into its own
+/// per-PID `NetStats` accumulator. Socket counts (TCP states, open UDP sockets) are
+/// +1/-1 as sockets owned by the PID change state; most fields are zero on any given
+/// event.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct SocketStatsEvent {
@@ -241,12 +241,10 @@ pub struct SocketStatsEvent {
     pub tcp_close_wait_delta: i32,
     pub tcp_time_wait_delta: i32,
     pub tcp_fin_wait_delta: i32,
-    // Not a delta: UDP is connectionless, so this is a one-way "seen a UDP socket for
-    // this pid" flag (1) applied via max(), mirroring NetStats::udp_sockets.
-    pub udp_sockets_set: u8,
+    pub udp_sockets_delta: i32,
     // explicit, zeroed padding (what #[repr(C)] would insert anyway before the u64s), so
     // no uninitialized bytes are copied into the ring buffer
-    pub _pad: [u8; 7],
+    pub _pad: u32,
     pub bytes_sent_delta: u64,
     pub bytes_recv_delta: u64,
     pub packets_sent_delta: u64,
@@ -274,8 +272,8 @@ impl SocketStatsEvent {
             tcp_close_wait_delta: 0,
             tcp_time_wait_delta: 0,
             tcp_fin_wait_delta: 0,
-            udp_sockets_set: 0,
-            _pad: [0; 7],
+            udp_sockets_delta: 0,
+            _pad: 0,
             bytes_sent_delta: 0,
             bytes_recv_delta: 0,
             packets_sent_delta: 0,

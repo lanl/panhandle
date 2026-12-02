@@ -9,7 +9,7 @@ source "$HOME/.cargo/env"
 
 echo "=== Installing required Rust toolchains ==="
 rustup toolchain install stable
-rustup toolchain install nightly --component rust-src
+rustup toolchain install nightly --component rust-src --component clippy
 
 echo "=== Installing bpf-linker (using pre-built binary) ==="
 cargo install cargo-binstall

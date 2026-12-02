@@ -40,7 +40,8 @@ lint-test-job:
     - apt-get install -y --no-install-recommends clang libclang-dev linux-libc-dev pkg-config libssl-dev
     - cd panhandle/
     - rustup toolchain install stable
-    - rustup toolchain install nightly --component rust-src
+    # clippy on nightly too: the eBPF crate is linted with it
+    - rustup toolchain install nightly --component rust-src --component clippy
     - rustup component add clippy
     - rustup update
     - cargo install cargo-binstall

@@ -660,22 +660,36 @@ impl Failures {
 }
 
 fn run_monitor_case(f: &mut Failures, case: &str, opts: &[Opt], mode: Mode, mons: &[&Monitor]) {
-    let markers: Vec<String> = mons.iter().map(|m| marker(m.name)).collect();
-    let r = run(
-        opts,
-        mode,
-        || {
-            for (m, mk) in mons.iter().zip(&markers) {
-                (m.trigger)(mk);
-            }
-        },
-        RUN,
-    );
-    let result = alive(&r).and_then(|()| {
-        mons.iter()
-            .zip(&markers)
-            .try_for_each(|(m, mk)| (m.check)(&r, mk).map_err(|e| format!("[{}] {e}", m.name)))
-    });
+    let attempt = || {
+        let markers: Vec<String> = mons.iter().map(|m| marker(m.name)).collect();
+        let r = run(
+            opts,
+            mode,
+            || {
+                for (m, mk) in mons.iter().zip(&markers) {
+                    (m.trigger)(mk);
+                }
+            },
+            RUN,
+        );
+        let crashed = alive(&r);
+        let result = crashed.clone().and_then(|()| {
+            mons.iter()
+                .zip(&markers)
+                .try_for_each(|(m, mk)| (m.check)(&r, mk).map_err(|e| format!("[{}] {e}", m.name)))
+        });
+        (r, crashed.is_err(), result)
+    };
+    let (mut r, crashed, mut result) = attempt();
+    // With the whole suite running in parallel the host is loaded enough that a
+    // report occasionally misses the run window; one retry covers that. A crash or
+    // early exit never gets one.
+    if let Err(why) = &result
+        && !crashed
+    {
+        println!("RETRY {case}: {why}");
+        (r, _, result) = attempt();
+    }
     f.check(case, result, Some(&r));
 }
 

@@ -94,6 +94,14 @@ jobs:
                   clang clang-devel kernel-headers
           fi
           if command -v zypper &> /dev/null; then
+              # SUSE mirrors briefly serve mismatched repomd.xml signatures while syncing.
+              ok=0
+              for i in 1 2 3 4 5; do
+                  if zypper -n refresh; then ok=1; break; fi
+                  echo "zypper refresh failed (attempt $i), retrying"
+                  sleep $((i * 30))
+              done
+              [ "$ok" = 1 ]
               zypper install -y libopenssl-3-devel openssl pkg-config bash \
                   tar xz gzip curl linux-glibc-devel
           fi

@@ -3,28 +3,65 @@
 # this service file is distributed by the panhandle rpm
 [Unit]
 Description=Run the panhandle binary via systemd
-Documentation=https://github.com/lanl/panhandle
-Requires=network-online.target
+Documentation=https://github.com/lanl/panhandle man:panhandle(1)
+# HTTP/syslog outputs want the network, but file-only output shouldn't depend on it
+Wants=network-online.target
 After=network-online.target
+# with RestartSec below, allow 10 starts in 5 minutes before giving up
+StartLimitIntervalSec=300
+StartLimitBurst=10
 
 [Service]
 Type=simple
-Restart=on-failure
-TimeoutSec=5
+# also restart after a clean exit (e.g. a stray SIGHUP/SIGTERM not sent by systemd)
+Restart=always
+RestartSec=5s
+TimeoutStartSec=5
+# shutdown (monitors stopping, then flushing queued HTTP/syslog events) takes at
+# most 8 s
+TimeoutStopSec=15
 ExecStart=/usr/sbin/panhandle --config /opt/panhandle/panhandle.yaml
-StandardOutput=append:/var/log/panhandle/panhandle.log
+# events printed to stdout also go to the journal (readable by the adm and
+# systemd-journal groups), alongside any --file output; set quiet: true in the
+# config to keep them out of the journal
+StandardOutput=journal
+# systemd creates /var/log/panhandle (mode 0700) before opening the error log, so a
+# missing directory (tmpfs /var/log on diskless nodes) can't stop the service
+LogsDirectory=panhandle
+LogsDirectoryMode=0700
 StandardError=append:/var/log/panhandle/panhandle_error.log
+# files panhandle creates (log files) are owner-only
+UMask=0077
+# the /proc scans and output connections need more fds than the default 1024 on a
+# busy node (panhandle also raises its soft limit to the hard limit at startup)
+LimitNOFILE=65536
+# keep the monitor (and any blocking) alive under memory pressure
+OOMScoreAdjust=-500
 
 # panhandle runs as full root: loading eBPF programs and LSM hooks, taskstats
 # netlink queries, and reading every process's /proc entries haven't been narrowed
-# down to a minimal CAP_BPF/CAP_PERFMON/CAP_SYS_ADMIN set across every RHEL9/10 and
-# SLE15 target this is packaged for, so capabilities aren't restricted here. These
-# three directives are still safe to set unconditionally:
-# panhandle never execs another binary, never touches /home, and never writes to
-# /tmp, so none of them can affect its actual behavior.
+# down to a minimal CAP_BPF/CAP_PERFMON/CAP_SYS_ADMIN set across every RHEL/SLES
+# target this is packaged for, so capabilities aren't restricted here. The
+# directives below don't affect what panhandle does: it never execs another
+# binary, loads kernel modules or sets the hostname, and only writes its log
+# and output files (which therefore can't be under /usr, /boot, /etc or /home).
+# Not set on purpose: ProtectKernelTunables (legacy kprobe/uprobe setup writes to
+# tracefs), PrivateDevices (NVML needs /dev/nvidia*), ProtectProc (the monitors
+# read every process), MemoryDenyWriteExecute (vendor GPU libraries), ProtectClock
+# (it implies a DeviceAllow= list, which would block /dev/nvidia*).
 NoNewPrivileges=true
-ProtectHome=true
+# read-only rather than hidden, so --executables and --block-paths under /home
+# still resolve their symlinks at startup
+ProtectHome=read-only
 PrivateTmp=true
+ProtectSystem=full
+ProtectKernelModules=true
+ProtectHostname=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 
 [Install]
 WantedBy=multi-user.target

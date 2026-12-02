@@ -48,9 +48,14 @@ fn test_ebpf_loads_without_stack_spilling() {
     // These are the programs defined in panhandle-ebpf/src/main.rs and shell_entry.rs
     let expected_programs = [
         "panhandle",           // tracepoint for sys_enter_execve
+        "panhandle_execveat",  // tracepoint for sys_enter_execveat
         "readline",            // uretprobe for bash readline
         "zlentry",             // uretprobe for zsh zleentry
         "inet_sock_set_state", // BTF tracepoint for network
+        "block_open",          // LSM file_open, system-wide
+        "block_open_cgroup",   // LSM file_open, cgroup-scoped
+        "block_execve",        // LSM bprm_check_security, system-wide
+        "block_execve_cgroup", // LSM bprm_check_security, cgroup-scoped
     ];
 
     for prog_name in expected_programs {
@@ -80,6 +85,7 @@ fn test_ebpf_loads_without_stack_spilling() {
         "readline_uid_include_list",
         "zlentry_uid_options",
         "zlentry_uid_include_list",
+        "ring_drops",
     ];
 
     for map_name in expected_maps {
@@ -89,6 +95,19 @@ fn test_ebpf_loads_without_stack_spilling() {
             map_name
         );
     }
+
+    // the execve ring is sized for bursts of large events (ExecveEvent is ~10 KiB)
+    let info = match ebpf.map("panhandle_execve_events").unwrap() {
+        aya::maps::Map::RingBuf(data) => data.info().unwrap(),
+        _ => panic!("panhandle_execve_events should be a ring buffer"),
+    };
+    assert_eq!(info.max_entries(), 8 << 20, "execve ring should be 8 MiB");
+
+    let info = match ebpf.map("ring_drops").unwrap() {
+        aya::maps::Map::PerCpuArray(data) => data.info().unwrap(),
+        _ => panic!("ring_drops should be a per-CPU array"),
+    };
+    assert_eq!(info.max_entries(), panhandle_common::DROP_COUNTERS);
 }
 
 /// Test that each program's actual eBPF program type matches the concrete type
@@ -101,7 +120,7 @@ fn test_ebpf_loads_without_stack_spilling() {
 /// tracepoints can't target a per-syscall name like `sys_enter_execve`).
 #[test]
 fn test_programs_have_expected_types() {
-    use aya::programs::{BtfTracePoint, TracePoint, UProbe};
+    use aya::programs::{BtfTracePoint, Lsm, LsmCgroup, TracePoint, UProbe};
 
     let ebpf_bytes = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/panhandle"));
     let mut ebpf = match Ebpf::load(ebpf_bytes) {
@@ -138,6 +157,27 @@ fn test_programs_have_expected_types() {
         .expect("program 'inet_sock_set_state' should exist in embedded bytecode")
         .try_into()
         .expect("'inet_sock_set_state' should load as a BtfTracePoint, matching main.rs's cast");
+
+    let _: &mut TracePoint = ebpf
+        .program_mut("panhandle_execveat")
+        .expect("program 'panhandle_execveat' should exist in embedded bytecode")
+        .try_into()
+        .expect("'panhandle_execveat' should load as a TracePoint");
+
+    for name in ["block_open", "block_execve"] {
+        let _: &mut Lsm = ebpf
+            .program_mut(name)
+            .unwrap_or_else(|| panic!("program '{name}' should exist in embedded bytecode"))
+            .try_into()
+            .unwrap_or_else(|e| panic!("'{name}' should be an Lsm program: {e}"));
+    }
+    for name in ["block_open_cgroup", "block_execve_cgroup"] {
+        let _: &mut LsmCgroup = ebpf
+            .program_mut(name)
+            .unwrap_or_else(|| panic!("program '{name}' should exist in embedded bytecode"))
+            .try_into()
+            .unwrap_or_else(|e| panic!("'{name}' should be an LsmCgroup program: {e}"));
+    }
 }
 
 /// Test that the binary exists and can be executed (smoke test)

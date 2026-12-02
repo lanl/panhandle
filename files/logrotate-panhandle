@@ -1,11 +1,13 @@
 /var/log/panhandle/*.log {
     daily
+    maxsize 200M
     missingok
     notifempty
-    size 200M
     rotate 3
     compress
-    postrotate
-        /usr/bin/systemctl -q is-active panhandle.service && /usr/bin/systemctl restart panhandle.service 2> /dev/null || true
-    endscript
+    delaycompress
+    # panhandle and systemd keep the logs open with O_APPEND, so copy and truncate
+    # in place instead of restarting the service (which would pause monitoring and
+    # any blocking while it reloads)
+    copytruncate
 }

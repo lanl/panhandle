@@ -66,10 +66,16 @@ fi
 MAN_PAGE="$PROJECT_ROOT/files/panhandle.man"
 TODAY=$(date "+%d %B %Y")
 if [[ "$DRY_RUN" == "--dry-run" ]]; then
-    echo "[DRY RUN] Would update man page date to $TODAY"
+    echo "[DRY RUN] Would update man page date to $TODAY and version to $VERSION"
 else
-    sed -i "s/^\.TH PANHANDLE 1 \".*\"/.TH PANHANDLE 1 \"$TODAY\"/" "$MAN_PAGE"
-    echo "Updated man page date to $TODAY"
+    # [^"]* keeps each quoted field separate, so the version field is updated too
+    # rather than swallowed by a greedy match
+    sed -i "s/^\.TH PANHANDLE 1 \"[^\"]*\" \"panhandle [^\"]*\"/.TH PANHANDLE 1 \"$TODAY\" \"panhandle $VERSION\"/" "$MAN_PAGE"
+    grep -q "^\.TH PANHANDLE 1 \"$TODAY\" \"panhandle $VERSION\"" "$MAN_PAGE" || {
+        echo "Error: couldn't update the man page .TH line" >&2
+        exit 1
+    }
+    echo "Updated man page date to $TODAY and version to $VERSION"
 fi
 
 # Run linting
@@ -92,7 +98,7 @@ if [[ "$DRY_RUN" == "--dry-run" ]]; then
     echo "[DRY RUN] Would create git tag v$VERSION"
 else
     echo "=== Creating git tag ==="
-    git add "$CARGO_TOML" "$CHANGELOG" "$MAN_PAGE"
+    git add "$CARGO_TOML" "$PROJECT_ROOT/panhandle/Cargo.lock" "$CHANGELOG" "$MAN_PAGE"
     git commit -m "v$VERSION: Release version $VERSION"
     git tag -a "v$VERSION" -m "Release v$VERSION"
     echo "Created tag v$VERSION"

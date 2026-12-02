@@ -16,3 +16,18 @@ tokio = { version = "1.54.1", default-features = false }
 which = { version = "8.0.6", features = [ "real-sys" ]}
 time = { version = "0.3.55", features = ["serde", "formatting"] }
 
+
+# panic must stay "unwind": the bounds monitor catches taskstats panics and main
+# detects a panicked monitor through its JoinHandle
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+
+[profile.release.package.panhandle]
+strip = "symbols"
+
+# never strip the eBPF object: aya needs its BTF
+[profile.release.package.panhandle-ebpf]
+debug = 2
+codegen-units = 1

@@ -24,9 +24,6 @@ pub enum PanhandleError {
     #[error("Serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
 
-    #[error("HTTP request failed: {0}")]
-    HttpRequest(#[from] reqwest::Error),
-
     #[error("HTTP error: {0}")]
     HttpStatus(String),
 
@@ -73,8 +70,9 @@ pub enum PanhandleError {
     Internal(String),
 }
 
-// Manual PartialEq implementation that compares variants and string contents
-// (for variants wrapping types that don't implement PartialEq, we only compare the variant)
+// Manual PartialEq: string variants compare their contents; variants wrapping types
+// without PartialEq compare their Display text (and an I/O error also its kind), so
+// two different errors of the same variant are not equal.
 impl PartialEq for PanhandleError {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
@@ -91,16 +89,14 @@ impl PartialEq for PanhandleError {
             (Self::BtfUnavailable(a), Self::BtfUnavailable(b)) => a == b,
             (Self::AsyncFd(a), Self::AsyncFd(b)) => a == b,
             (Self::Internal(a), Self::Internal(b)) => a == b,
-            // For variants wrapping non-PartialEq types, only compare the variant
-            (Self::EbpfLoad(_), Self::EbpfLoad(_)) => true,
-            (Self::EbpfAttach(_), Self::EbpfAttach(_)) => true,
-            (Self::EbpfMap(_), Self::EbpfMap(_)) => true,
-            (Self::Io(_), Self::Io(_)) => true,
-            (Self::Serialization(_), Self::Serialization(_)) => true,
-            (Self::HttpRequest(_), Self::HttpRequest(_)) => true,
-            (Self::Syslog(_), Self::Syslog(_)) => true,
-            (Self::Procfs(_), Self::Procfs(_)) => true,
-            (Self::Logger(_), Self::Logger(_)) => true,
+            (Self::Io(a), Self::Io(b)) => a.kind() == b.kind() && a.to_string() == b.to_string(),
+            (Self::EbpfLoad(_), Self::EbpfLoad(_))
+            | (Self::EbpfAttach(_), Self::EbpfAttach(_))
+            | (Self::EbpfMap(_), Self::EbpfMap(_))
+            | (Self::Serialization(_), Self::Serialization(_))
+            | (Self::Syslog(_), Self::Syslog(_))
+            | (Self::Procfs(_), Self::Procfs(_))
+            | (Self::Logger(_), Self::Logger(_)) => self.to_string() == other.to_string(),
             _ => false,
         }
     }

@@ -1,12 +1,19 @@
 //! Tests for eBPF loading/attachment (ebpf_loader.rs)
 
+use std::collections::HashSet;
+
+use panhandle::ebpf_loader::{
+    BLOCKING_OFFSET_GLOBALS, BLOCKING_OFFSETS, ProbeKind, SOCKET_OFFSETS, recvmsg_exit_variant,
+    sock_info_entries, socket_probes,
+};
+
 mod common {
     pub use aya::{Btf, EbpfLoader, VerifierLogLevel};
     pub use panhandle::config::{PanhandleConfig, PanhandleConfig as ConfigPanhandleConfig};
     pub use panhandle::ebpf_loader::{
-        BtfNeeds, LoadedEbpf, attach_btf_tracepoint, attach_kprobe, attach_lsm_hook,
-        attach_raw_tracepoint, attach_tracepoint, attach_uprobe, create_ring_buffer_async_fd,
-        get_hash_map, get_hash_map_mut, load_ebpf,
+        BlockingGlobals, BtfNeeds, LoadedEbpf, attach_btf_tracepoint, attach_kprobe,
+        attach_lsm_hook, attach_raw_tracepoint, attach_tracepoint, attach_uprobe,
+        create_ring_buffer_async_fd, get_hash_map, get_hash_map_mut, load_ebpf,
     };
     pub use panhandle::error::PanhandleError;
 }
@@ -252,7 +259,12 @@ fn test_loaded_ebpf_struct() {
             return;
         }
     };
-    let loaded = common::LoadedEbpf { ebpf, btf: None };
+    let loaded = common::LoadedEbpf {
+        ebpf,
+        btf: None,
+        recvmsg_exits: None,
+        socket_probes: Vec::new(),
+    };
 
     // Verify struct can be created
     assert!(loaded.btf.is_none());
@@ -339,22 +351,192 @@ fn test_get_hash_map_with_valid_map() {
 
 #[test]
 fn test_load_ebpf_integration() {
-    // This test requires the actual eBPF bytecode to be embedded
-    // It will only work when the project has been built with the eBPF program
-    // We test the function signature and error handling
+    // creating the eBPF maps needs root, outside a container that forbids it
+    if !panhandle::ebpf_loader::bpf_maps_permitted() {
+        eprintln!("skipping: loading the eBPF object needs permission to create BPF maps");
+        return;
+    }
+    // no BTF needs: nothing is read from kernel BTF, so none is returned
+    let loaded = common::load_ebpf(
+        false,
+        &common::PanhandleConfig::default(),
+        common::BtfNeeds::default(),
+        common::BlockingGlobals::default(),
+    )
+    .expect("load_ebpf with defaults");
+    assert!(loaded.btf.is_none());
+    assert!(loaded.recvmsg_exits.is_none());
+    let mut ebpf = loaded.ebpf;
+    // the UID filter maps were populated from the config
+    for map in ["uid_options", "readline_uid_options", "zlentry_uid_options"] {
+        let options: aya::maps::HashMap<_, u32, u32> =
+            common::get_hash_map_mut(&mut ebpf, map).unwrap();
+        assert_eq!(options.keys().count(), 4, "{map}");
+    }
 
-    // Note: In a real test environment with the eBPF bytecode available,
-    // we would test:
-    // let result = common::load_ebpf(false, &common::PanhandleConfig::default(), common::BtfNeeds::default());
-    // assert!(result.is_ok());
+    // --bound's recvmsg parameter counts are read from BTF, and BTF-based programs get
+    // the parsed BTF back
+    if !std::path::Path::new("/sys/kernel/btf/vmlinux").exists() {
+        return;
+    }
+    let loaded = common::load_ebpf(
+        false,
+        &common::PanhandleConfig::default(),
+        common::BtfNeeds {
+            programs: true,
+            recvmsg_nargs: true,
+            socket: true,
+            ..Default::default()
+        },
+        common::BlockingGlobals::default(),
+    )
+    .expect("load_ebpf with BTF");
+    assert!(loaded.btf.is_some());
+    let (tcp, udp) = loaded.recvmsg_exits.expect("recvmsg variants");
+    assert!(tcp.starts_with("tcp_recvmsg_exit_"), "{tcp}");
+    assert!(udp.starts_with("udp_recvmsg_exit_"), "{udp}");
+    assert!(loaded.ebpf.program(tcp).is_some());
+    assert!(loaded.ebpf.program(udp).is_some());
+    // every --socket program chosen for this kernel exists in the object
+    assert!(!loaded.socket_probes.is_empty());
+    for probe in &loaded.socket_probes {
+        assert!(
+            loaded.ebpf.program(probe.program).is_some(),
+            "{}",
+            probe.program
+        );
+    }
+}
 
-    // For unit tests without the bytecode, we just verify the function exists
-    // and the types are correct
-    let _load_fn: fn(
-        bool,
-        &common::PanhandleConfig,
-        common::BtfNeeds,
-    ) -> Result<common::LoadedEbpf, common::PanhandleError> = common::load_ebpf;
+#[test]
+fn test_blocking_offsets_match_globals() {
+    assert_eq!(BLOCKING_OFFSETS.len(), BLOCKING_OFFSET_GLOBALS.len());
+    let offsets: HashSet<_> = BLOCKING_OFFSETS.iter().collect();
+    assert_eq!(offsets.len(), BLOCKING_OFFSETS.len(), "duplicate offset");
+    let globals: HashSet<_> = BLOCKING_OFFSET_GLOBALS.iter().collect();
+    assert_eq!(
+        globals.len(),
+        BLOCKING_OFFSET_GLOBALS.len(),
+        "duplicate global"
+    );
+    // each global is named after its member, e.g. (file, f_path) -> FILE_F_PATH_OFFSET
+    for ((_, member), global) in BLOCKING_OFFSETS.iter().zip(BLOCKING_OFFSET_GLOBALS) {
+        assert!(
+            global.ends_with(&format!("{}_OFFSET", member.to_uppercase())),
+            "{global} doesn't match member {member}"
+        );
+    }
+}
+
+#[test]
+fn test_recvmsg_exit_variant() {
+    for func in ["tcp_recvmsg", "udp_recvmsg"] {
+        for n in [4, 5, 6] {
+            assert_eq!(
+                recvmsg_exit_variant(func, Ok(n)),
+                format!("{func}_exit_{n}")
+            );
+        }
+        for n in [0, 3, 7] {
+            assert_eq!(
+                recvmsg_exit_variant(func, Ok(n)),
+                format!("{func}_exit_any")
+            );
+        }
+        assert_eq!(
+            recvmsg_exit_variant(func, Err("no BTF".to_string())),
+            format!("{func}_exit_any")
+        );
+    }
+}
+
+/// Parameter counts of a 5.14 kernel (RHEL 9), of 6.12, and of a kernel without
+/// recvmsg's addr_len (`newest`), for the functions socket_probes looks up.
+fn kernel_params(modern: bool, newest: bool) -> impl Fn(&str) -> Result<u32, String> {
+    move |func| {
+        let n = match func {
+            "inet_csk_accept" => Some(if modern { 2 } else { 4 }),
+            "tcp_recvmsg" | "udp_recvmsg" | "udpv6_recvmsg" => Some(match (modern, newest) {
+                (_, true) => 4,
+                (true, false) => 5,
+                (false, false) => 6,
+            }),
+            "tcp_sendpage" => (!modern).then_some(5),
+            "udpv6_init_sock" | "__inet_csk_reqsk_queue_drop" => modern.then_some(1),
+            "udpv6_sendmsg" | "udpv6_destroy_sock" | "tcp_v6_connect" => Some(3),
+            _ => Some(1),
+        };
+        n.ok_or_else(|| format!("function {func} not found in BTF"))
+    }
+}
+
+#[test]
+fn test_socket_probes_follow_kernel() {
+    for (modern, newest) in [(false, false), (true, false), (true, true)] {
+        let (probes, udp_skip_inet6) = socket_probes(kernel_params(modern, newest));
+        let programs: Vec<_> = probes.iter().map(|p| p.program).collect();
+        let suffix = match (modern, newest) {
+            (_, true) => "4",
+            (true, false) => "5",
+            (false, false) => "6",
+        };
+        for recv in ["tcp_recvmsg", "udp_recvmsg", "udpv6_recvmsg"] {
+            assert!(
+                programs.contains(&format!("sock_{recv}_{suffix}").as_str()),
+                "{programs:?}"
+            );
+        }
+        let accept = if modern {
+            "sock_accept_2"
+        } else {
+            "sock_accept_4"
+        };
+        assert!(programs.contains(&accept));
+        assert_eq!(programs.contains(&"sock_tcp_sendpage"), !modern);
+        assert_eq!(programs.contains(&"sock_udpv6_init"), modern);
+        assert_eq!(programs.contains(&"sock_reqsk_drop_inner"), modern);
+        assert!(programs.contains(&"sock_udpv6_sendmsg"));
+        assert!(udp_skip_inet6);
+        // no program attaches twice, and the tracepoint is first
+        let unique: HashSet<_> = programs.iter().collect();
+        assert_eq!(unique.len(), programs.len());
+        assert_eq!(probes[0].kind, ProbeKind::BtfTracePoint);
+        // only the functions every kernel has are required
+        for p in &probes {
+            let optional = p.function.contains("6")
+                || p.function == "tcp_sendpage"
+                || p.function == "__inet_csk_reqsk_queue_drop";
+            assert_eq!(p.optional, optional, "{}", p.function);
+        }
+    }
+}
+
+#[test]
+fn test_socket_probes_without_ipv6_or_known_counts() {
+    // IPv6 missing: no v6 programs, and udp_sendmsg counts IPv6 sockets itself
+    let (probes, udp_skip_inet6) = socket_probes(|func| {
+        if func.contains("v6") {
+            Err("not found".into())
+        } else if func == "tcp_recvmsg" {
+            Ok(7)
+        } else {
+            Ok(6)
+        }
+    });
+    assert!(!udp_skip_inet6);
+    assert!(probes.iter().all(|p| !p.function.contains("v6")));
+    // an unexpected parameter count leaves that probe out instead of misreading it
+    assert!(probes.iter().all(|p| p.function != "tcp_recvmsg"));
+    assert!(probes.iter().all(|p| p.function != "inet_csk_accept"));
+}
+
+#[test]
+fn test_socket_offsets_and_sizes() {
+    let globals: HashSet<_> = SOCKET_OFFSETS.iter().map(|(_, _, g)| g).collect();
+    assert_eq!(globals.len(), SOCKET_OFFSETS.len());
+    assert_eq!(sock_info_entries(1), 65536);
+    assert_eq!(sock_info_entries(256), 131072);
+    assert_eq!(sock_info_entries(u32::MAX), u32::MAX);
 }
 
 #[test]
@@ -460,4 +642,20 @@ fn test_lsm_programs_avoid_bpf_neg() {
         checked >= 4,
         "expected the 4 LSM program sections, found {checked}"
     );
+}
+
+#[test]
+fn init_pid_namespace_compares_global_pids() {
+    use panhandle::ebpf_loader::{INIT_PID_NS_INO, blocking_pid_namespace};
+    assert_eq!(blocking_pid_namespace(4, INIT_PID_NS_INO), (0, 0));
+    assert_eq!(blocking_pid_namespace(4, 4026532000), (4, 4026532000));
+}
+
+#[test]
+fn start_ts_scales_with_cpus() {
+    use panhandle::ebpf_loader::start_ts_entries;
+    assert_eq!(start_ts_entries(1), 16384);
+    assert_eq!(start_ts_entries(64), 16384);
+    assert_eq!(start_ts_entries(128), 32768);
+    assert_eq!(start_ts_entries(u32::MAX), u32::MAX);
 }

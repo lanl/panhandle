@@ -6,11 +6,12 @@ zypper update -y
 curl https://sh.rustup.rs -sSf | sh -s -- -y
 # shellcheck source=/dev/null
 source ~/.cargo/env
-cd ~/panhandle || exit
+set -euo pipefail
+cd ~/panhandle/panhandle
 ~/.cargo/bin/rustup toolchain install stable
 ~/.cargo/bin/rustup toolchain install nightly --component rust-src
 ~/.cargo/bin/cargo install cargo-generate-rpm bpf-linker
-~/.cargo/bin/cargo update
-~/.cargo/bin/cargo build --release
+~/.cargo/bin/cargo build --locked --release
 strip -s target/release/panhandle
-~/.cargo/bin/cargo generate-rpm --package panhandle --output rpmbuild/sles/
+RELEASE=$(grep '^release' panhandle/Cargo.toml | sed 's/release = //; s/"//g')
+~/.cargo/bin/cargo generate-rpm --package panhandle -s "release = \"$RELEASE.sle15\"" --output ../rpmbuild/sles/

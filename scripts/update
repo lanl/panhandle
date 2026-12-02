@@ -22,7 +22,14 @@ echo "Downloading bpf-linker v${BPF_LINKER_VERSION}..."
 cd /tmp
 # Install zstd if not available
 command -v zstd >/dev/null 2>&1 || (command -v apt-get >/dev/null 2>&1 && apt-get update && apt-get install -y zstd) || (command -v dnf >/dev/null 2>&1 && dnf install -y zstd) || (command -v apk >/dev/null 2>&1 && apk add --no-cache zstd) || true
-curl -sSL "${BPF_LINKER_URL}" | zstd -d | tar x
+# checked against the asset digest GitHub publishes for the release (update it with
+# BPF_LINKER_VERSION: the "digest" of the asset at
+# https://api.github.com/repos/aya-rs/bpf-linker/releases/tags/v<version>)
+BPF_LINKER_SHA256="0e9b2b30f68898177f1cb6f0ecbfa909a82479473a49a0ef66529fd088e3e410"
+curl -fsSL -o bpf-linker.tar.zst "${BPF_LINKER_URL}"
+echo "${BPF_LINKER_SHA256}  bpf-linker.tar.zst" | sha256sum -c -
+zstd -dc bpf-linker.tar.zst | tar x
+rm -f bpf-linker.tar.zst
 mv bpf-linker "${HOME}/.cargo/bin/bpf-linker"
 chmod +x "${HOME}/.cargo/bin/bpf-linker"
 echo "bpf-linker installed to ${HOME}/.cargo/bin/bpf-linker"
@@ -32,8 +39,8 @@ echo "=== Updating Node.js dependencies ==="
 cd "$PROJECT_ROOT"
 # Use npm ci to install exact versions from package-lock.json (respects pinned versions)
 npm ci
-# Fix all npm vulnerabilities including breaking changes
-npm audit fix --force || true
+# Report npm vulnerabilities; fix them by hand (--force can pull breaking upgrades)
+npm audit || true
 
 echo "=== Cleaning and updating Cargo dependencies ==="
 cd "$PROJECT_ROOT/panhandle"

@@ -29,8 +29,12 @@ fi
 
 # Quick clippy check (no --fix)
 echo "Running clippy..."
-if ! cargo clippy --all-targets --all-features -- -D warnings -A clippy::too_many_arguments 2>/dev/null; then
+if ! cargo clippy --all-targets --all-features -- -D warnings 2>/dev/null; then
     echo "Error: Clippy found issues. Run './scripts/lint' to fix"
+    exit 1
+fi
+if ! cargo +nightly clippy -p panhandle-ebpf --target bpfel-unknown-none -Z build-std=core --release -- -D warnings 2>/dev/null; then
+    echo "Error: Clippy found issues in panhandle-ebpf. Run './scripts/lint' to fix"
     exit 1
 fi
 

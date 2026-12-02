@@ -36,6 +36,15 @@ The RPMs in the build artifacts provide:
    inputs.
 3. Enable and start the panhandle systemd service with:
    `systemctl enable --now panhandle` or your configuration manager of choice.
+4. See `man panhandle` for every option. A few need care:
+   - Process blocking (`--syscalls`) needs `bpf` in the kernel's active LSM
+     list (`/sys/kernel/security/lsm`); panhandle refuses to start it otherwise.
+   - An allow list (`--comm-allow`) blocks every program not on it, so it must be
+     scoped to a cgroup below the root with `--cgroup`, or confirmed with
+     `--allow-system-wide`.
+   - Blocking matches process names, not identities; treat it as a guard rail,
+     not a security boundary.
+   - Log timestamps are UTC.
 
 ## Development Environment Setup
 
@@ -100,7 +109,7 @@ cd panhandle && cargo build --release
 cd panhandle && cargo test
 
 # Run tests with code coverage
-cd panhandle && cargo tarpaulin --all-features --workspace --out Html --output-dir coverage
+cd panhandle && cargo tarpaulin --all-features --workspace --exclude panhandle-ebpf --out Html --output-dir coverage
 
 # Security audit
 cd panhandle && cargo deny check
@@ -115,7 +124,7 @@ cargo docs-rs
 ./scripts/install-hooks
 
 # Create a release (version bump, changelog, tag, build)
-./scripts/release 1.0.26
+./scripts/release <version>   # e.g. 1.0.27
 ```
 
 ## Releasability

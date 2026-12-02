@@ -18,7 +18,7 @@ mod common {
         format_gpu_process_json, format_gpu_prose, format_gpu_summary_json,
         format_gpu_summary_prose,
     };
-    pub use panhandle::monitor_io_usage::{format_io_json, format_io_prose};
+    pub use panhandle::monitor_io_usage::{UniqueInodes, format_io_json, format_io_prose};
     pub use panhandle::monitor_network_usage::{
         SharedNetStats, apply_socket_stats_event, format_socket_json, format_socket_prose,
         get_network_info, ip_to_interface, prune_dead_pids,
@@ -300,6 +300,8 @@ fn test_gpu_monitor_format_functions() {
         Some(0),
         Some("root"),
         0,
+        "GPU-1",
+        60,
         25,
         10,
         5,
@@ -311,7 +313,7 @@ fn test_gpu_monitor_format_functions() {
     assert!(verbose.contains("Parent Comm: systemd"));
     assert!(verbose.contains("User ID: 0"));
     assert!(verbose.contains("User: root"));
-    assert!(verbose.contains("GPU: 0"));
+    assert!(verbose.contains("GPU: 0, GPU UUID: GPU-1"));
     assert!(verbose.contains("VRAM: 25%"));
     assert!(verbose.contains("Encoder: 10%"));
     assert!(verbose.contains("Decoder: 5%"));
@@ -326,6 +328,8 @@ fn test_gpu_monitor_format_functions() {
         None,
         None,
         0,
+        "GPU-1",
+        60,
         25,
         10,
         5,
@@ -338,7 +342,7 @@ fn test_gpu_monitor_format_functions() {
     assert!(!compact.contains("Parent PID"));
 
     // Test format_gpu_summary_prose
-    let summary = common::format_gpu_summary_prose("0", 90, 80, 4096, 30, 20, 65);
+    let summary = common::format_gpu_summary_prose("0", 90, 80, 4096, 30, 20, Some(65));
     assert_eq!(
         summary,
         "Type: gpu, GPU: 0, Utilization: 90%, VRAM: 80%, VRAM Used: 4096 MB, Encoder: 30%, Decoder: 20%, Temperature: 65°C"
@@ -359,6 +363,8 @@ fn test_gpu_monitor_json_functions() {
         Some(0),
         Some("root"),
         0,
+        "GPU-1",
+        60,
         25,
         10,
         5,
@@ -372,23 +378,26 @@ fn test_gpu_monitor_json_functions() {
     assert_eq!(parsed["UID"], "0");
     assert_eq!(parsed["Username"], "root");
     assert_eq!(parsed["GPU_ID"], 0);
+    assert_eq!(parsed["GPU_UUID"], "GPU-1");
     assert_eq!(parsed["VRAM_Percent"], 25);
     assert_eq!(parsed["Encoder_Percent"], 10);
     assert_eq!(parsed["Decoder_Percent"], 5);
 
     // Test format_gpu_process_json compact
-    let compact =
-        common::format_gpu_process_json(false, 42, hostile, None, None, None, None, 0, 25, 10, 5);
+    let compact = common::format_gpu_process_json(
+        false, 42, hostile, None, None, None, None, 0, "GPU-1", 60, 25, 10, 5,
+    );
     let parsed: serde_json::Value = serde_json::from_str(&compact).expect("Valid JSON");
     assert_eq!(parsed["Type"], "gpu");
     assert_eq!(parsed["PID"], 42);
     assert_eq!(parsed["Comm"], hostile);
     assert_eq!(parsed["GPU_ID"], 0);
+    assert_eq!(parsed["GPU_UUID"], "GPU-1");
     assert!(!parsed.as_object().unwrap().contains_key("PPID"));
 
     // Test format_gpu_summary_json with UUID
     let uuid = "GPU-6e6f2c5a-6c1e-8b3a-4a2f-0d2c1b4a9e8f";
-    let summary = common::format_gpu_summary_json(uuid, 90, 80, 4096, 30, 20, 65);
+    let summary = common::format_gpu_summary_json(0, uuid, 90, 80, 4096, 30, 20, Some(65));
     let parsed: serde_json::Value = serde_json::from_str(&summary).expect("Valid JSON");
     assert_eq!(parsed["Type"], "gpu");
     assert_eq!(parsed["GPU_ID"], uuid);
@@ -417,7 +426,7 @@ fn test_io_monitor_format_functions() {
         1024,
         512,
         12,
-        10,
+        common::UniqueInodes::Exact(10),
     );
     assert!(verbose.contains("Type: io"));
     assert!(verbose.contains("PID: 42"));
@@ -436,7 +445,20 @@ fn test_io_monitor_format_functions() {
 
     // Test format_io_prose compact
     let compact = common::format_io_prose(
-        false, 42, "bash", None, None, None, None, None, 100, 50, 1024, 512, 12, 10,
+        false,
+        42,
+        "bash",
+        None,
+        None,
+        None,
+        None,
+        None,
+        100,
+        50,
+        1024,
+        512,
+        12,
+        common::UniqueInodes::Exact(10),
     );
     assert!(compact.contains("Type: io"));
     assert!(compact.contains("PID: 42"));
@@ -465,7 +487,7 @@ fn test_io_monitor_json_functions() {
         1024,
         512,
         12,
-        10,
+        common::UniqueInodes::Exact(10),
     );
     let parsed: serde_json::Value = serde_json::from_str(&verbose).expect("Valid JSON");
     assert_eq!(parsed["Type"], "io");
@@ -485,7 +507,20 @@ fn test_io_monitor_json_functions() {
 
     // Test format_io_json compact
     let compact = common::format_io_json(
-        false, 42, hostile, None, None, None, None, None, 100, 50, 1024, 512, 12, 10,
+        false,
+        42,
+        hostile,
+        None,
+        None,
+        None,
+        None,
+        None,
+        100,
+        50,
+        1024,
+        512,
+        12,
+        common::UniqueInodes::Exact(10),
     );
     let parsed: serde_json::Value = serde_json::from_str(&compact).expect("Valid JSON");
     assert_eq!(parsed["Type"], "io");
@@ -673,7 +708,7 @@ fn test_network_apply_socket_stats_event() {
     e2.bytes_sent_delta = 500;
     e2.bytes_recv_delta = 2000;
     e2.packets_recv_delta = 3;
-    e2.udp_sockets_set = 1;
+    e2.udp_sockets_delta = 1;
     common::apply_socket_stats_event(&net_stats, &e2);
 
     {
@@ -693,7 +728,7 @@ fn test_network_apply_socket_stats_event() {
     common::apply_socket_stats_event(&net_stats, &e3);
     assert_eq!(net_stats.lock().unwrap()[&100].tcp_established, 0);
 
-    // udp_sockets_set is sticky
+    // an event without a UDP delta leaves the open-socket count alone
     let e4 = panhandle_common::SocketStatsEvent::new(100);
     common::apply_socket_stats_event(&net_stats, &e4);
     assert_eq!(net_stats.lock().unwrap()[&100].udp_sockets, 1);
@@ -819,7 +854,7 @@ fn test_network_get_network_info_fallback() {
         )
     );
 
-    // Non-"lo" interface used as fallback
+    // No owned socket: a non-"lo" interface isn't guessed either
     let eth0 = NetworkInterface {
         name: "eth0".to_string(),
         addr: vec![Addr::V4(V4IfAddr {
@@ -834,9 +869,9 @@ fn test_network_get_network_info_fallback() {
     assert_eq!(
         common::get_network_info(nonexistent_pid, &[lo, eth0]),
         (
-            "eth0".to_string(),
-            "192.168.1.10".to_string(),
-            "11:22:33:44:55:66".to_string()
+            "unknown".to_string(),
+            "0.0.0.0".to_string(),
+            "00:00:00:00:00:00".to_string()
         )
     );
 }
@@ -1142,16 +1177,10 @@ async fn test_helpers_validate_syslog() {
     // UDP is connectionless
     assert!(common::validate_syslog("localhost:9/udp").await.is_ok());
 
-    // Invalid hostname
+    // A host that doesn't resolve, or a TCP server that's down, is only a startup
+    // warning (the syntax is fine)
     let addr_invalid_hostname = "nonexistent-host.invalid:514/tcp";
-    let result = common::validate_syslog(addr_invalid_hostname).await;
-    assert!(result.is_err());
-    assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains("Invalid remote address hostname provided")
-    );
+    assert!(common::validate_syslog(addr_invalid_hostname).await.is_ok());
 
     // Unreachable TCP port
     let closed_port = {
@@ -1159,14 +1188,11 @@ async fn test_helpers_validate_syslog() {
         listener.local_addr().unwrap().port()
     };
     let addr_invalid_port = format!("localhost:{closed_port}/tcp");
-    let result = common::validate_syslog(&addr_invalid_port).await;
-    assert!(result.is_err());
-    assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains("Provided TCP port number is not reachable")
-    );
+    assert!(common::validate_syslog(&addr_invalid_port).await.is_ok());
+
+    // A missing or non-numeric port is rejected
+    let result = common::validate_syslog("syslog.example.com/tcp").await;
+    assert!(result.unwrap_err().contains("Invalid remote address"));
 
     // General invalid
     let result = common::validate_syslog("something_invalid/tc").await;
@@ -1187,7 +1213,7 @@ async fn test_helpers_validate_url() {
             .is_ok()
     );
     assert!(common::validate_url("https://example.com").await.is_ok());
-    assert!(common::validate_url("ftp://example.com").await.is_ok());
+    assert!(common::validate_url("ftp://example.com").await.is_err());
     assert!(common::validate_url("").await.is_err());
     assert!(common::validate_url("example.com").await.is_err());
     assert!(common::validate_url("http://").await.is_err());

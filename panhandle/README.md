@@ -44,7 +44,7 @@ npm install
 Use `cargo build`, `cargo check`, etc. as normal. Run your program with:
 
 ```shell
-cargo run --release'
+cargo build --release && sudo ./target/release/panhandle
 ```
 
 Cargo build scripts are used to automatically build the eBPF bytecode
@@ -69,7 +69,7 @@ correctly and include it in the program.
 ./scripts/verify-functionality
 
 # Run tests with code coverage
-cd panhandle && cargo tarpaulin --all-features --workspace --out Html --output-dir coverage
+cd panhandle && cargo tarpaulin --all-features --workspace --exclude panhandle-ebpf --out Html --output-dir coverage
 
 # Generate and open documentation
 cd panhandle && cargo doc --open
@@ -81,7 +81,7 @@ cargo docs-rs
 ./scripts/install-hooks
 
 # Create a release (version bump, changelog, tag, build)
-./scripts/release 1.0.26
+./scripts/release <version>   # e.g. 1.0.27
 ```
 
 ## Cross-compiling on macOS
@@ -107,16 +107,17 @@ event-producing probe: execve, shell, and socket events). Some individual
 features need more:
 
 - `--syscalls`/`--comm-allow`/`--comm-deny`/`--block-paths` (system-wide LSM
-  blocking): kernel 5.7+ ([`Lsm`](https://docs.rs/aya/latest/aya/programs/lsm/struct.Lsm.html)).
+  blocking): kernel 5.7+ for `--syscalls execve`
+  ([`Lsm`](https://docs.rs/aya/latest/aya/programs/lsm/struct.Lsm.html)),
+  5.10+ for `open`/`openat`/`creat` (`bpf_d_path`).
 - `--cgroup` (cgroup-scoped LSM blocking): kernel 6.0+
   ([`LsmCgroup`](https://docs.rs/aya/latest/aya/programs/lsm_cgroup/struct.LsmCgroup.html)).
-- `--socket`: kernel 5.17+ (its fexit programs read return values with the
-  `bpf_get_func_ret` helper, added in 5.17 - some distro kernels backport it),
-  and `CONFIG_DEBUG_INFO_BTF=y`. On older kernels it fails at startup.
+- `--socket` (fentry/fexit programs): kernel 5.8+, and
+  `CONFIG_DEBUG_INFO_BTF=y`.
 - `--bound` (fentry/fexit programs): kernel 5.5+, and
   `CONFIG_DEBUG_INFO_BTF=y`.
-- `--syscalls`/`--cgroup` additionally require `CONFIG_BPF_LSM=y`, and "bpf"
-  in the kernel's active LSM list (`/sys/kernel/security/lsm`, usually set
-  via the `lsm=` boot parameter) to actually enforce anything - otherwise
-  the program attaches without error but blocks nothing. panhandle detects
-  this and prints a warning at startup rather than failing silently.
+- `--syscalls`/`--cgroup` additionally require `CONFIG_BPF_LSM=y`, kernel
+  BTF, and "bpf" in the kernel's active LSM list (`/sys/kernel/security/lsm`,
+  usually set via the `lsm=` boot parameter). Without it the kernel never
+  runs the blocking programs, so panhandle refuses to start (with a separate
+  error if the list can't be read).

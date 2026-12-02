@@ -474,7 +474,7 @@ fn test_socket_stats_event_accumulation() {
     e2.bytes_sent_delta = 500;
     e2.bytes_recv_delta = 2000;
     e2.packets_recv_delta = 3;
-    e2.udp_sockets_set = 1;
+    e2.udp_sockets_delta = 1;
     apply_socket_stats_event(&net_stats, &e2);
 
     {
@@ -494,7 +494,7 @@ fn test_socket_stats_event_accumulation() {
     apply_socket_stats_event(&net_stats, &e3);
     assert_eq!(net_stats.lock().unwrap()[&100].tcp_established, 0);
 
-    // udp_sockets_set is sticky
+    // an event without a UDP delta leaves the open-socket count alone
     let e4 = SocketStatsEvent::new(100);
     apply_socket_stats_event(&net_stats, &e4);
     assert_eq!(net_stats.lock().unwrap()[&100].udp_sockets, 1);
@@ -529,9 +529,9 @@ fn apply_socket_stats_event(
     entry.tcp_fin_wait = entry
         .tcp_fin_wait
         .saturating_add_signed(event.tcp_fin_wait_delta);
-    if event.udp_sockets_set != 0 {
-        entry.udp_sockets = entry.udp_sockets.max(1);
-    }
+    entry.udp_sockets = entry
+        .udp_sockets
+        .saturating_add_signed(event.udp_sockets_delta);
     entry.bytes_sent += event.bytes_sent_delta;
     entry.bytes_recv += event.bytes_recv_delta;
     entry.packets_sent += event.packets_sent_delta;

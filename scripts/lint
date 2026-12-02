@@ -10,7 +10,9 @@ echo "=== Project root: $PROJECT_ROOT ==="
 
 echo "=== Rust linting ==="
 cd "$PROJECT_ROOT/panhandle"
-cargo clippy --fix --allow-dirty --all-targets --all-features -- -D warnings -A clippy::too_many_arguments
+cargo clippy --fix --allow-dirty --all-targets --all-features -- -D warnings
+# the eBPF crate only builds for the BPF target, which the line above doesn't cover
+cargo +nightly clippy -p panhandle-ebpf --target bpfel-unknown-none -Z build-std=core --release -- -D warnings
 cargo fmt --all
 
 echo "=== Security audit ==="
@@ -29,13 +31,22 @@ cd "$PROJECT_ROOT"
 npx markdownlint '**/*.md' --fix --ignore node_modules --ignore archive --ignore 'panhandle/target/**'
 
 echo "=== YAML linting ==="
-yamllint -c .yamllint.yaml . -f parsable 2>&1 | grep -v "node_modules" | grep -v "archive" | grep -v "target" | grep -v "^$" || true
+yaml_out=$(yamllint -c .yamllint.yaml . -f parsable 2>&1 | grep -v "node_modules" | grep -v "archive" | grep -v "target" | grep -v "^$" || true)
+if [ -n "$yaml_out" ]; then
+    echo "$yaml_out"
+fi
+if echo "$yaml_out" | grep -q "\[error\]"; then
+    echo "yamllint found errors" >&2
+    exit 1
+fi
 
 echo "=== JSON linting ==="
 npx jsonlint "$PROJECT_ROOT"/package.json "$PROJECT_ROOT"/.opencode/package.json -q
 
 echo "=== Shell script linting ==="
-shellcheck "$PROJECT_ROOT"/scripts/*.sh "$PROJECT_ROOT"/*.sh 2>/dev/null || true
+# every shell script, including the extensionless ones and the packaging scriptlets
+mapfile -t shell_scripts < <(grep -lE '^#!(/usr)?/bin/(env )?(ba)?sh' "$PROJECT_ROOT"/scripts/* "$PROJECT_ROOT"/files/debian/* "$PROJECT_ROOT"/*.sh 2>/dev/null)
+shellcheck "${shell_scripts[@]}"
 
 echo "=== Cargo deny check ==="
 cd "$PROJECT_ROOT/panhandle"

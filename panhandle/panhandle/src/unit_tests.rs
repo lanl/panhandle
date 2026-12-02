@@ -310,34 +310,36 @@ mod tests {
     // test_syslog_valid, this avoids depending on any real remote host.
     #[tokio::test]
     async fn test_syslog_invalid() {
-        // test that an invalid hostname returns the correct error. ".invalid" is a
-        // reserved TLD (RFC 2606) guaranteed to never resolve, so this doesn't depend
-        // on any specific DNS zone's current (and potentially changing) behavior.
+        // a hostname that doesn't resolve is accepted (only a startup warning): ".invalid"
+        // is a reserved TLD (RFC 2606) guaranteed to never resolve
         let addr_invalid_hostname = "nonexistent-host.invalid:514/tcp";
-        let expected_invalid_hostname = Err("\nSYSLOG: Invalid remote address hostname provided. \
-                        \nBe sure to enter in the format: --syslog <hostname>:<port>/tcp or /udp"
-            .to_string());
         assert_eq!(
-            expected_invalid_hostname,
+            Ok(addr_invalid_hostname),
             validate_syslog(addr_invalid_hostname).await
         );
+        assert!(
+            syslog_startup_warning(addr_invalid_hostname)
+                .await
+                .is_some_and(|w| w.contains("does not resolve"))
+        );
 
-        // test that an unreachable TCP port returns the correct error. Bind then
-        // immediately release a local ephemeral port so it's guaranteed nothing is
-        // listening there, rather than depending on a specific remote host/port
-        // happening to reject connections.
+        // a TCP server that isn't listening is accepted too, with a warning
         let closed_port = {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             listener.local_addr().unwrap().port()
         }; // listener dropped here, so the port is no longer bound
         let addr_invalid_port = format!("localhost:{closed_port}/tcp");
-        let expected_invalid_port = Err("\nSYSLOG: Provided TCP port number is not reachable. \
-                        \nBe sure to enter in the format: --syslog <hostname>:<port>/tcp or /udp"
-            .to_string());
-        assert_eq!(
-            expected_invalid_port,
-            validate_syslog(&addr_invalid_port).await
+        assert!(validate_syslog(&addr_invalid_port).await.is_ok());
+        assert!(
+            syslog_startup_warning(&addr_invalid_port)
+                .await
+                .is_some_and(|w| w.contains("not reachable"))
         );
+
+        // a malformed host:port is still rejected
+        for bad in ["syslog.example.com/tcp", ":514/udp", "host:notaport/tcp"] {
+            assert!(validate_syslog(bad).await.is_err(), "{bad}");
+        }
 
         // test general syslog error
         let addr_invalid_general = "something_invalid/tc";
@@ -373,8 +375,8 @@ mod tests {
     async fn test_url_edge_cases() {
         // https is accepted alongside http
         assert!(validate_url("https://example.com").await.is_ok());
-        // any syntactically valid scheme passes; validation is syntax-only
-        assert!(validate_url("ftp://example.com").await.is_ok());
+        // only http and https are accepted
+        assert!(validate_url("ftp://example.com").await.is_err());
         // empty input is rejected
         assert!(validate_url("").await.is_err());
         // a scheme-less hostname is not a valid absolute URL
@@ -1464,8 +1466,8 @@ mod tests {
     // test that apply_socket_stats_event folds deltas from the socket_events ring
     // buffer into the shared per-pid accumulator correctly: repeated events for the
     // same pid accumulate, a decrement below zero saturates at 0 instead of
-    // underflowing/panicking, udp_sockets_set behaves as OR (sticky) rather than an
-    // overwrite, and different pids get independent entries
+    // underflowing/panicking, UDP sockets are counted up and down like the TCP states,
+    // and different pids get independent entries
     #[test]
     fn test_apply_socket_stats_event_accumulates() {
         use std::{
@@ -1483,13 +1485,13 @@ mod tests {
         apply_socket_stats_event(&net_stats, &e1);
 
         // second event, same pid: another established connection, more bytes, and a
-        // UDP socket seen for the first time
+        // UDP socket opened
         let mut e2 = SocketStatsEvent::new(100);
         e2.tcp_established_delta = 1;
         e2.bytes_sent_delta = 500;
         e2.bytes_recv_delta = 2000;
         e2.packets_recv_delta = 3;
-        e2.udp_sockets_set = 1;
+        e2.udp_sockets_delta = 1;
         apply_socket_stats_event(&net_stats, &e2);
 
         {
@@ -1518,11 +1520,15 @@ mod tests {
         apply_socket_stats_event(&net_stats, &e4);
         assert_eq!(net_stats.lock().unwrap()[&100].tcp_established, 0);
 
-        // udp_sockets_set is sticky: an event that doesn't set it shouldn't clear it
-        // back to 0 once it's been observed
+        // an event without a UDP delta leaves the count alone; closing the socket
+        // takes it back down
         let e5 = SocketStatsEvent::new(100);
         apply_socket_stats_event(&net_stats, &e5);
         assert_eq!(net_stats.lock().unwrap()[&100].udp_sockets, 1);
+        let mut e5 = SocketStatsEvent::new(100);
+        e5.udp_sockets_delta = -1;
+        apply_socket_stats_event(&net_stats, &e5);
+        assert_eq!(net_stats.lock().unwrap()[&100].udp_sockets, 0);
 
         // a different pid gets its own independent entry, untouched by pid 100's events
         let mut e6 = SocketStatsEvent::new(200);
@@ -1629,8 +1635,8 @@ mod tests {
     }
 
     // test get_network_info's fallback chain: an all-unknown result when there's no
-    // matching connection and no usable non-loopback interface, then falling back to the
-    // first non-"lo" interface with an address once one is available
+    // matching connection, whether or not a non-loopback interface exists (the first
+    // such interface used to be guessed; it no longer is)
     #[test]
     fn test_get_network_info_fallback_and_unknown() {
         use std::net::Ipv4Addr;
@@ -1674,7 +1680,7 @@ mod tests {
             )
         );
 
-        // a non-"lo" interface with an address is used as the fallback default
+        // with no owned socket, a non-"lo" interface isn't guessed either
         let eth0 = NetworkInterface {
             name: "eth0".to_string(),
             addr: vec![Addr::V4(V4IfAddr {
@@ -1689,9 +1695,9 @@ mod tests {
         assert_eq!(
             get_network_info(nonexistent_pid, &[lo, eth0]),
             (
-                "eth0".to_string(),
-                "192.168.1.10".to_string(),
-                "11:22:33:44:55:66".to_string()
+                "unknown".to_string(),
+                "0.0.0.0".to_string(),
+                "00:00:00:00:00:00".to_string()
             )
         );
     }
@@ -1917,13 +1923,15 @@ mod tests {
             Some(0),
             Some("root"),
             0,
+            "GPU-1",
+            60,
             25,
             10,
             5,
         );
         assert_eq!(
             verbose,
-            "Type: gpu, PID: 42, Comm: nvidia-smi, Parent PID: 1, Parent Comm: systemd, User ID: 0, User: root, GPU: 0, VRAM: 25%, Encoder: 10%, Decoder: 5%"
+            "Type: gpu, PID: 42, Comm: nvidia-smi, Parent PID: 1, Parent Comm: systemd, User ID: 0, User: root, GPU: 0, GPU UUID: GPU-1, SM: 60%, VRAM: 25%, Encoder: 10%, Decoder: 5%"
         );
 
         let compact = format_gpu_prose(
@@ -1935,13 +1943,15 @@ mod tests {
             None,
             None,
             0,
+            "GPU-1",
+            60,
             25,
             10,
             5,
         );
         assert_eq!(
             compact,
-            "Type: gpu, PID: 42, Comm: nvidia-smi, GPU: 0, VRAM: 25%, Encoder: 10%, Decoder: 5%"
+            "Type: gpu, PID: 42, Comm: nvidia-smi, GPU: 0, GPU UUID: GPU-1, SM: 60%, VRAM: 25%, Encoder: 10%, Decoder: 5%"
         );
     }
 
@@ -1949,7 +1959,7 @@ mod tests {
     // degree symbol and no space before it
     #[test]
     fn test_format_gpu_summary_prose() {
-        let summary = format_gpu_summary_prose("0", 90, 80, 4096, 30, 20, 65);
+        let summary = format_gpu_summary_prose("0", 90, 80, 4096, 30, 20, Some(65));
         assert_eq!(
             summary,
             "Type: gpu, GPU: 0, Utilization: 90%, VRAM: 80%, VRAM Used: 4096 MB, Encoder: 30%, Decoder: 20%, Temperature: 65°C"
@@ -1973,7 +1983,7 @@ mod tests {
             1024,
             512,
             12,
-            10,
+            UniqueInodes::Exact(10),
         );
         assert_eq!(
             verbose,
@@ -1981,7 +1991,20 @@ mod tests {
         );
 
         let compact = format_io_prose(
-            false, 42, "bash", None, None, None, None, None, 100, 50, 1024, 512, 12, 10,
+            false,
+            42,
+            "bash",
+            None,
+            None,
+            None,
+            None,
+            None,
+            100,
+            50,
+            1024,
+            512,
+            12,
+            UniqueInodes::Exact(10),
         );
         assert_eq!(
             compact,
@@ -2374,6 +2397,8 @@ mod tests {
             Some(0),
             Some("root"),
             0,
+            "GPU-1",
+            60,
             25,
             10,
             5,
@@ -2386,14 +2411,15 @@ mod tests {
         assert_eq!(parsed_verbose["Username"], "root");
         assert_eq!(parsed_verbose["GPU_ID"], 0);
 
-        let compact =
-            format_gpu_process_json(false, 42, hostile, None, None, None, None, 0, 25, 10, 5);
+        let compact = format_gpu_process_json(
+            false, 42, hostile, None, None, None, None, 0, "GPU-1", 60, 25, 10, 5,
+        );
         assert_valid_json(&compact);
         let parsed: serde_json::Value = serde_json::from_str(&compact).unwrap();
         assert_eq!(parsed["Comm"], hostile);
 
         let uuid = "GPU-6e6f2c5a-6c1e-8b3a-4a2f-0d2c1b4a9e8f";
-        let summary = format_gpu_summary_json(uuid, 90, 80, 4096, 30, 20, 65);
+        let summary = format_gpu_summary_json(0, uuid, 90, 80, 4096, 30, 20, Some(65));
         assert_valid_json(&summary);
         let parsed: serde_json::Value = serde_json::from_str(&summary).unwrap();
         assert_eq!(parsed["GPU_ID"], uuid);
@@ -2420,7 +2446,7 @@ mod tests {
             1024,
             512,
             12,
-            10,
+            UniqueInodes::Exact(10),
         );
         assert_valid_json(&verbose);
         // verbose mode carries the owner and state fields with their values
@@ -2431,7 +2457,20 @@ mod tests {
         assert_eq!(parsed_verbose["Open_FDs"], 12);
 
         let compact = format_io_json(
-            false, 42, hostile, None, None, None, None, None, 100, 50, 1024, 512, 12, 10,
+            false,
+            42,
+            hostile,
+            None,
+            None,
+            None,
+            None,
+            None,
+            100,
+            50,
+            1024,
+            512,
+            12,
+            UniqueInodes::Exact(10),
         );
         assert_valid_json(&compact);
         let parsed: serde_json::Value = serde_json::from_str(&compact).unwrap();
@@ -2759,23 +2798,13 @@ mod tests {
     #[test]
     fn test_format_bound_prose() {
         let verbose = format_bound_prose(
+            BoundFields::All,
             true,
             42,
             "bash",
             Some(1),
             Some("systemd"),
-            10,
-            20,
-            30,
-            40,
-            50,
-            60,
-            70,
-            80,
-            90,
-            100,
-            110,
-            120,
+            [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120],
         );
         assert_eq!(
             verbose,
@@ -2788,7 +2817,13 @@ mod tests {
         );
 
         let compact = format_bound_prose(
-            false, 42, "bash", None, None, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120,
+            BoundFields::All,
+            false,
+            42,
+            "bash",
+            None,
+            None,
+            [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120],
         );
         assert_eq!(
             compact,
@@ -2804,23 +2839,13 @@ mod tests {
     #[test]
     fn test_format_bound_json() {
         let verbose = format_bound_json(
+            BoundFields::All,
             true,
             42,
             "bash",
             Some(1),
             Some("systemd"),
-            10,
-            20,
-            30,
-            40,
-            50,
-            60,
-            70,
-            80,
-            90,
-            100,
-            110,
-            120,
+            [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120],
         );
         assert_eq!(
             verbose,
@@ -2833,7 +2858,13 @@ mod tests {
         );
 
         let compact = format_bound_json(
-            false, 42, "bash", None, None, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120,
+            BoundFields::All,
+            false,
+            42,
+            "bash",
+            None,
+            None,
+            [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120],
         );
         assert_eq!(
             compact,
@@ -2846,9 +2877,7 @@ mod tests {
         );
 
         // comm containing characters that need JSON escaping must come through json_quoted
-        let escaped = format_bound_json(
-            false, 7, "a\"b", None, None, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        );
+        let escaped = format_bound_json(BoundFields::All, false, 7, "a\"b", None, None, [0; 12]);
         assert!(escaped.contains("\"Comm\": \"a\\\"b\""));
     }
 
@@ -2946,7 +2975,7 @@ mod tests {
         assert!(provenance.contains(&"cgroup=cli".to_string()));
     }
 
-    // --- apply_net_wait_event: userspace accumulation of NetWaitEvent deltas, the
+    // --- apply_net_wait_events: userspace accumulation of NetWaitEvent deltas, the
     // fix for network_bound.rs's NET_WAIT cross-CPU lost-update race (see
     // NetWaitEvent's doc comment) ---
 
@@ -2955,9 +2984,9 @@ mod tests {
         let net_wait: SharedNetWaitMap =
             Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
 
-        apply_net_wait_event(&net_wait, &NetWaitEvent::new(42, 1_000_000));
-        apply_net_wait_event(&net_wait, &NetWaitEvent::new(42, 2_000_000));
-        apply_net_wait_event(&net_wait, &NetWaitEvent::new(7, 500_000));
+        apply_net_wait_events(&net_wait, &[NetWaitEvent::new(42, 1_000_000)]);
+        apply_net_wait_events(&net_wait, &[NetWaitEvent::new(42, 2_000_000)]);
+        apply_net_wait_events(&net_wait, &[NetWaitEvent::new(7, 500_000)]);
 
         let map = net_wait.lock().unwrap();
         let stat42 = map.get(&42).expect("pid 42 should have an entry");
@@ -2973,9 +3002,3355 @@ mod tests {
     fn test_apply_net_wait_event_unknown_pid_absent() {
         let net_wait: SharedNetWaitMap =
             Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
-        apply_net_wait_event(&net_wait, &NetWaitEvent::new(1, 100));
+        apply_net_wait_events(&net_wait, &[NetWaitEvent::new(1, 100)]);
 
         let map = net_wait.lock().unwrap();
         assert!(map.get(&2).is_none());
+    }
+}
+
+// Tests for the output pipeline, config, and validation fixes: NUL-cut decoding, the
+// UID cache, syslog/HTTP delivery, the output queue, and argument validation.
+#[cfg(test)]
+mod output_pipeline_tests {
+    use std::{
+        sync::{Arc, Mutex},
+        time::{Duration, Instant},
+    };
+
+    use panhandle_common::*;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    use crate::{helpers::*, input_configs::*};
+
+    #[test]
+    fn test_decode_c_string_cuts_at_first_nul_before_decoding() {
+        // stale, invalid UTF-8 scratch data after the NUL must not erase the field
+        let buf = *b"/usr/bin/ls\0\xff\xfe junk\0\0";
+        assert_eq!(decode_c_string(&buf), "/usr/bin/ls");
+
+        // no NUL at all: the whole buffer is the string
+        assert_eq!(decode_c_string(b"abc"), "abc");
+
+        // a multi-byte char cut off at the end of the buffer keeps the rest
+        let cut = [b'h', b'i', 0xC3];
+        assert_eq!(decode_c_string(&cut), "hi\u{FFFD}");
+
+        // all zero / leading NUL is an empty string
+        assert_eq!(decode_c_string(&[0u8; 8]), "");
+        assert_eq!(decode_c_string(b"\0abc"), "");
+    }
+
+    #[test]
+    fn test_decode_c_string_slots_skips_empty_and_trims() {
+        let mut slots = [[0u8; 8]; 3];
+        slots[0][..4].copy_from_slice(b" ls ");
+        slots[0][5] = 0xFF; // stale data after the NUL
+        slots[2][..2].copy_from_slice(b"-l");
+        assert_eq!(decode_c_string_slots(&slots), vec!["ls", "-l"]);
+    }
+
+    #[test]
+    fn test_render_execve_event_ignores_stale_bytes_after_nul() {
+        let mut event = ExecveEvent::new_for_test();
+        event.uid = u32::MAX;
+        event.filename[..7].copy_from_slice(b"/bin/ls");
+        event.filename[8] = 0xFF;
+        event.command[..2].copy_from_slice(b"sh");
+        event.command[3] = 0xFE;
+        event.argv[0][..2].copy_from_slice(b"ls");
+        event.argv[0][3] = 0xFF;
+        event.envp[0][..6].copy_from_slice(b"HOME=/");
+
+        let json = render_execve_event(&event, &[], "node1", true, "2026-12-01_00:00:00")
+            .expect("unfiltered event is rendered");
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["filename"], "/bin/ls");
+        assert_eq!(value["command"], "sh");
+        assert_eq!(value["args"], serde_json::json!(["ls"]));
+        assert_eq!(value["envs"], serde_json::json!(["HOME=/"]));
+        assert_eq!(value["moniker"], "unknown");
+
+        let plain = render_execve_event(&event, &[], "node1", false, "ts").unwrap();
+        assert!(plain.contains("filename: /bin/ls, command: sh,"), "{plain}");
+        assert!(plain.contains("args: [ls,], envs: [HOME=/,]"), "{plain}");
+
+        // the --executables filter still applies to the decoded filename
+        let filter = vec!["/usr/bin/ssh".to_string()];
+        assert!(render_execve_event(&event, &filter, "node1", true, "ts").is_none());
+        let filter = vec!["/bin/ls".to_string()];
+        assert!(render_execve_event(&event, &filter, "node1", true, "ts").is_some());
+    }
+
+    #[test]
+    fn test_render_shell_event_ignores_stale_bytes_after_nul() {
+        let mut event = Readline::new_for_test();
+        event.uid = u32::MAX;
+        event.command[..4].copy_from_slice(b"bash");
+        event.command[5] = 0xFF;
+        event.entry[..5].copy_from_slice(b"ls -l");
+        event.entry[6] = 0xC3;
+        let json = render_shell_event(&event, "node1", true, "ts");
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["command"], "bash");
+        assert_eq!(value["entry"], "ls -l");
+        let plain = render_shell_event(&event, "node1", false, "ts");
+        assert!(plain.contains("entry: ls -l, command: bash,"), "{plain}");
+    }
+
+    #[test]
+    fn test_format_event_timestamp() {
+        let ts = time::OffsetDateTime::from_unix_timestamp(1_796_130_245).unwrap();
+        assert_eq!(format_event_timestamp(ts), "2026-12-01_13:04:05");
+    }
+
+    fn test_cache(max: usize) -> UsernameCache {
+        UsernameCache::new(
+            max,
+            Duration::from_secs(300),
+            Duration::from_secs(30),
+            Duration::from_secs(60),
+        )
+    }
+
+    #[test]
+    fn test_username_cache_never_exceeds_max() {
+        let mut cache = test_cache(8);
+        let start = Instant::now();
+        for uid in 0..1000u32 {
+            let now = start + Duration::from_millis(uid as u64);
+            let name = if uid % 3 == 0 {
+                None
+            } else {
+                Some(format!("user{uid}"))
+            };
+            cache.insert(uid, name, now);
+            assert!(cache.len() <= 8, "cache grew to {}", cache.len());
+        }
+        // the oldest entries were evicted, the newest kept
+        let now = start + Duration::from_secs(1);
+        assert_eq!(cache.get(999, now), Some(None));
+        assert_eq!(cache.get(998, now), Some(Some("user998".to_string())));
+        assert_eq!(cache.get(0, now), None);
+    }
+
+    #[test]
+    fn test_username_cache_sweep_evicts_expired_entries() {
+        let mut cache = test_cache(100);
+        let start = Instant::now();
+        for uid in 0..10 {
+            cache.insert(uid, Some(format!("user{uid}")), start);
+        }
+        assert_eq!(cache.len(), 10);
+
+        // nothing expires before the TTL
+        cache.sweep(start + Duration::from_secs(299));
+        assert_eq!(cache.len(), 10);
+
+        // an explicit sweep after the TTL removes them all, without any lookup
+        cache.sweep(start + Duration::from_secs(300));
+        assert!(cache.is_empty());
+
+        // insert also sweeps periodically, so one-off UIDs don't accumulate
+        for uid in 0..10 {
+            cache.insert(uid, Some(format!("user{uid}")), start);
+        }
+        cache.insert(
+            500,
+            Some("late".to_string()),
+            start + Duration::from_secs(400),
+        );
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn test_username_cache_negative_entries_expire_sooner() {
+        let mut cache = test_cache(100);
+        let start = Instant::now();
+        cache.insert(1, None, start);
+        cache.insert(2, Some("alice".to_string()), start);
+
+        let soon = start + Duration::from_secs(29);
+        assert_eq!(cache.get(1, soon), Some(None));
+        let later = start + Duration::from_secs(30);
+        assert_eq!(cache.get(1, later), None, "negative entry should expire");
+        assert_eq!(cache.get(2, later), Some(Some("alice".to_string())));
+        assert_eq!(cache.get(2, start + Duration::from_secs(300)), None);
+
+        // negative entries count toward the bound too
+        let mut small = test_cache(2);
+        for uid in 0..5 {
+            small.insert(uid, None, start);
+        }
+        assert_eq!(small.len(), 2);
+    }
+
+    #[test]
+    fn test_username_cache_resolve_uses_lookup_once_until_expiry() {
+        let mut cache = test_cache(16);
+        let start = Instant::now();
+        let mut calls = 0;
+        let mut lookup = |now| {
+            cache.resolve(7, now, |_| {
+                calls += 1;
+                Some("bob".to_string())
+            })
+        };
+        assert_eq!(lookup(start), "bob");
+        assert_eq!(lookup(start + Duration::from_secs(10)), "bob");
+        assert_eq!(lookup(start + Duration::from_secs(301)), "bob");
+        assert_eq!(calls, 2);
+
+        let mut cache = test_cache(16);
+        assert_eq!(cache.resolve(9, start, |_| None), "unknown");
+        assert_eq!(
+            cache.resolve(9, start + Duration::from_secs(1), |_| Some("x".into())),
+            "unknown",
+            "cached negative result is reused"
+        );
+        assert_eq!(
+            cache.resolve(9, start + Duration::from_secs(31), |_| Some("x".into())),
+            "x"
+        );
+    }
+
+    #[test]
+    fn test_syslog_config_null_and_empty_mean_local() {
+        let parse_yaml = |yaml: &str| -> ConfigArgs { yaml_serde::from_str(yaml).unwrap() };
+        let parse_json = |json: &str| -> ConfigArgs { serde_json::from_str(json).unwrap() };
+        let local = Some(vec![OutputConfig::Syslog { syslog: Some(None) }]);
+
+        assert_eq!(parse_yaml("output:\n  - syslog:\n").output, local);
+        assert_eq!(parse_yaml("output:\n  - syslog: ~\n").output, local);
+        assert_eq!(parse_yaml("output:\n  - syslog: \"\"\n").output, local);
+        assert_eq!(
+            parse_json(r#"{"output": [{"syslog": null}]}"#).output,
+            local
+        );
+        assert_eq!(parse_json(r#"{"output": [{"syslog": ""}]}"#).output, local);
+
+        let remote = Some(vec![OutputConfig::Syslog {
+            syslog: Some(Some("host:514/tcp".to_string())),
+        }]);
+        assert_eq!(
+            parse_yaml("output:\n  - syslog: host:514/tcp\n").output,
+            remote
+        );
+        assert_eq!(
+            parse_json(r#"{"output": [{"syslog": "host:514/tcp"}]}"#).output,
+            remote
+        );
+
+        // a null syslog entry in a config file turns syslog on, like a bare --syslog
+        let args: RawArgs = parse_yaml("output:\n  - file: /tmp/x.log\n  - syslog:\n").into();
+        match args.output {
+            Some(OutputCommand::Output { syslog, .. }) => assert_eq!(syslog, Some(None)),
+            other => panic!("unexpected output {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_load_config_args_null_syslog_from_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = dir.path().join("c.yaml");
+        std::fs::write(&yaml, "output:\n  - syslog:\n").unwrap();
+        let json = dir.path().join("c.json");
+        std::fs::write(&json, r#"{"output": [{"syslog": null}]}"#).unwrap();
+        for path in [yaml, json] {
+            let config = load_config_args(path.to_string_lossy().to_string())
+                .await
+                .unwrap();
+            assert_eq!(
+                config.output,
+                Some(vec![OutputConfig::Syslog { syslog: Some(None) }])
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_load_config_args_read_error_is_returned() {
+        // a directory exists but can't be read as a file
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::create_dir(&path).unwrap();
+        let err = load_config_args(path.to_string_lossy().to_string())
+            .await
+            .unwrap_err();
+        assert!(err.starts_with("Failed to read config file"), "{err}");
+    }
+
+    #[test]
+    fn test_effective_include_uid_empty_is_unset() {
+        assert_eq!(effective_include_uid(Some(Vec::new())), None);
+        assert_eq!(effective_include_uid(None), None);
+        assert_eq!(
+            effective_include_uid(Some(vec!["1000".to_string()])),
+            Some(vec!["1000".to_string()])
+        );
+    }
+
+    #[test]
+    fn test_empty_entries_rejected() {
+        assert!(validate_path_length("").is_err());
+        assert!(validate_comm_length("").is_err());
+        assert!(validate_path_length("/etc/shadow").is_ok());
+        assert!(validate_comm_length("bash").is_ok());
+
+        let ok = vec!["a".to_string(), "b".to_string()];
+        assert!(validate_no_empty_entries("--comm-deny", &ok).is_ok());
+        for bad in [vec!["a".to_string(), String::new()], vec!["  ".to_string()]] {
+            let err = validate_no_empty_entries("--comm-deny", &bad).unwrap_err();
+            assert!(err.contains("--comm-deny"), "{err}");
+        }
+
+        // clap rejects an empty entry in a comma-separated list
+        use clap::Parser;
+        assert!(RawArgs::try_parse_from(["panhandle", "--comm-deny", "bash,"]).is_err());
+        assert!(RawArgs::try_parse_from(["panhandle", "--block-paths", ",/etc"]).is_err());
+    }
+
+    #[test]
+    fn test_blocking_options_without_syscalls() {
+        let args = RawArgs {
+            comm_deny: Some(vec!["bash".to_string()]),
+            cgroup: Some("/sys/fs/cgroup/x".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            blocking_options_without_syscalls(&args),
+            vec!["--cgroup", "--comm-deny"]
+        );
+        let args = RawArgs {
+            syscalls: Some(vec!["open".to_string()]),
+            ..args
+        };
+        assert!(blocking_options_without_syscalls(&args).is_empty());
+        assert!(blocking_options_without_syscalls(&RawArgs::default()).is_empty());
+    }
+
+    #[test]
+    fn test_redact_url_credentials() {
+        assert_eq!(
+            redact_url_credentials("https://user:secret@example.com:8443/path?q=1"),
+            "https://***@example.com:8443/path?q=***"
+        );
+        assert_eq!(
+            redact_url_credentials("http://token@example.com/"),
+            "http://***@example.com/"
+        );
+        assert_eq!(
+            redact_url_credentials("http://example.com/a@b"),
+            "http://example.com/a@b"
+        );
+        assert_eq!(redact_url_credentials("not a url"), "not a url");
+        assert_eq!(
+            redact_url_credentials("weird://us er:p@ss@host/x"),
+            "weird://***@host/x"
+        );
+    }
+
+    #[test]
+    fn test_truncate_with_marker() {
+        assert_eq!(truncate_with_marker("short", 100), "short");
+        let long = "x".repeat(5000);
+        let cut = truncate_with_marker(&long, SYSLOG_UDP_MAX_MESSAGE);
+        assert_eq!(cut.len(), SYSLOG_UDP_MAX_MESSAGE);
+        assert!(cut.ends_with(SYSLOG_TRUNCATION_MARKER));
+        // never splits a multi-byte char
+        let wide = "é".repeat(2000);
+        let cut = truncate_with_marker(&wide, 101);
+        assert!(cut.len() <= 101);
+        assert!(cut.ends_with(SYSLOG_TRUNCATION_MARKER));
+    }
+
+    #[test]
+    fn test_prepare_syslog_message_per_transport() {
+        let long = "y".repeat(4000);
+        let udp = prepare_syslog_message(&long, SyslogTransport::Udp, false);
+        assert!(udp.len() <= SYSLOG_UDP_MAX_MESSAGE);
+        let tcp = prepare_syslog_message(&long, SyslogTransport::Tcp, true);
+        assert_eq!(tcp.len(), long.len() + 1);
+        assert!(tcp.ends_with('\n'));
+        assert_eq!(
+            prepare_syslog_message("a\0b", SyslogTransport::Unix, false),
+            "ab"
+        );
+        assert_eq!(
+            syslog_transport("h:514/tcp"),
+            (SyslogTransport::Tcp, "h:514")
+        );
+        assert_eq!(
+            syslog_transport("h:514/udp"),
+            (SyslogTransport::Udp, "h:514")
+        );
+        assert_eq!(syslog_transport("/dev/log").0, SyslogTransport::Unix);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_send_syslog_udp_reuses_connection_and_truncates() {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let address = format!("127.0.0.1:{}/udp", socket.local_addr().unwrap().port());
+
+        let long = "z".repeat(10_000);
+        send_syslog("host", "first", &address, &false, &false)
+            .await
+            .unwrap();
+        send_syslog("host", &long, &address, &false, &false)
+            .await
+            .unwrap();
+
+        let mut buf = [0u8; 65536];
+        let (len1, src1) = socket.recv_from(&mut buf).unwrap();
+        assert!(String::from_utf8_lossy(&buf[..len1]).contains("first"));
+        let (len2, src2) = socket.recv_from(&mut buf).unwrap();
+        let second = String::from_utf8_lossy(&buf[..len2]);
+        assert!(second.ends_with(SYSLOG_TRUNCATION_MARKER), "{second}");
+        assert!(len2 < 2048, "datagram of {len2} bytes");
+        // both datagrams came from the same (reused) socket
+        assert_eq!(src1, src2);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_send_syslog_tcp_down_backs_off_instead_of_reconnecting() {
+        // grab a free port, then close it so nothing is listening
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let address = format!("127.0.0.1:{port}/tcp");
+        assert!(
+            send_syslog("host", "a", &address, &false, &false)
+                .await
+                .is_err()
+        );
+        // a second send right away doesn't try to connect again
+        let err = send_syslog("host", "b", &address, &false, &false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("next reconnect attempt"), "{err}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_send_syslog_tcp_keeps_one_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("127.0.0.1:{}/tcp", listener.local_addr().unwrap().port());
+        let accepted = Arc::new(Mutex::new(0usize));
+        let received = Arc::new(Mutex::new(String::new()));
+        {
+            let accepted = accepted.clone();
+            let received = received.clone();
+            tokio::spawn(async move {
+                loop {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    *accepted.lock().unwrap() += 1;
+                    let received = received.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        while let Ok(n) = stream.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            received
+                                .lock()
+                                .unwrap()
+                                .push_str(&String::from_utf8_lossy(&buf[..n]));
+                        }
+                    });
+                }
+            });
+        }
+        for i in 0..3 {
+            send_syslog("host", &format!("msg{i}"), &address, &false, &false)
+                .await
+                .unwrap();
+        }
+        for _ in 0..50 {
+            if received.lock().unwrap().contains("msg2") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(received.lock().unwrap().contains("msg0"));
+        assert!(received.lock().unwrap().contains("msg2"));
+        assert_eq!(*accepted.lock().unwrap(), 1);
+    }
+
+    /// One request seen by `fake_http_server`.
+    #[derive(Debug, Clone)]
+    struct SeenRequest {
+        content_type: String,
+        body: String,
+    }
+
+    /// Minimal HTTP/1.1 server answering each request with the next status from
+    /// `statuses` (the last one repeats), recording every request.
+    async fn fake_http_server(statuses: Vec<u16>) -> (String, Arc<Mutex<Vec<SeenRequest>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/ingest", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_server = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut data = Vec::new();
+                let mut buf = [0u8; 4096];
+                let (headers, body_start) = loop {
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break (String::new(), 0);
+                    }
+                    data.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break (String::from_utf8_lossy(&data[..pos]).to_string(), pos + 4);
+                    }
+                };
+                if headers.is_empty() {
+                    continue;
+                }
+                let header = |name: &str| {
+                    headers
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+                        })
+                        .unwrap_or_default()
+                };
+                let length: usize = header("content-length").parse().unwrap_or(0);
+                while data.len() < body_start + length {
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    data.extend_from_slice(&buf[..n]);
+                }
+                let index = {
+                    let mut seen = seen_server.lock().unwrap();
+                    seen.push(SeenRequest {
+                        content_type: header("content-type"),
+                        body: String::from_utf8_lossy(&data[body_start..]).to_string(),
+                    });
+                    seen.len() - 1
+                };
+                let status = statuses[index.min(statuses.len() - 1)];
+                let response = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (url, seen)
+    }
+
+    #[tokio::test]
+    async fn test_send_http_post_status_handling() {
+        let client = reqwest::Client::new();
+
+        // 2xx: success, one request, JSON body sent byte-for-byte
+        let (url, seen) = fake_http_server(vec![204]).await;
+        let body = r#"{"b":1,"a":"x"}"#;
+        send_http_post(&client, &url, body, &true, &false)
+            .await
+            .unwrap();
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].body, body);
+        assert_eq!(requests[0].content_type, "application/json");
+
+        // 4xx: an error for JSON and text alike, and not retried
+        for json in [true, false] {
+            let (url, seen) = fake_http_server(vec![401]).await;
+            let err = send_http_post(&client, &url, "m", &json, &false)
+                .await
+                .unwrap_err();
+            assert_eq!(err.status().map(|s| s.as_u16()), Some(401));
+            assert_eq!(seen.lock().unwrap().len(), 1);
+        }
+
+        // 5xx: retried HTTP_MAX_RETRIES times, then reported
+        let (url, seen) = fake_http_server(vec![503]).await;
+        let err = send_http_post(&client, &url, "m", &false, &false)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status().map(|s| s.as_u16()), Some(503));
+        assert_eq!(seen.lock().unwrap().len(), 1 + HTTP_MAX_RETRIES as usize);
+        assert_eq!(seen.lock().unwrap()[0].content_type, "text/plain");
+
+        // a 5xx followed by success counts as success
+        let (url, seen) = fake_http_server(vec![500, 200]).await;
+        send_http_post(&client, &url, "m", &false, &false)
+            .await
+            .unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    fn http_sinks(url: &str) -> OutputSinks {
+        OutputSinks {
+            client: reqwest::Client::new(),
+            http: true,
+            url: Arc::new(url.to_string()),
+            syslog: false,
+            syslog_address: Arc::new(String::new()),
+            hostname: Arc::new("node1".to_string()),
+            json: false,
+            debug: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_output_queue_keeps_order_and_flushes_on_shutdown() {
+        let (url, seen) = fake_http_server(vec![200]).await;
+        let (queue, worker) = spawn_output_worker(http_sinks(&url), 64, Duration::from_secs(10));
+        for i in 0..5 {
+            assert!(queue.push(format!("event {i}")));
+        }
+        worker.request_shutdown();
+        worker.join.await.unwrap();
+        let bodies: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r.body.clone())
+            .collect();
+        assert_eq!(
+            bodies,
+            (0..5).map(|i| format!("event {i}")).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_output_queue_drops_when_full_and_reports() {
+        let (url, seen) = fake_http_server(vec![200]).await;
+        let (queue, worker) = spawn_output_worker(http_sinks(&url), 2, Duration::from_secs(10));
+        // the current-thread test runtime can't run the worker until we yield, so the
+        // queue fills up after two messages
+        assert!(queue.push("a".to_string()));
+        assert!(queue.push("b".to_string()));
+        assert!(!queue.push("c".to_string()));
+        assert!(!queue.push("d".to_string()));
+        assert_eq!(queue.dropped(), 2);
+
+        worker.request_shutdown();
+        worker.join.await.unwrap();
+        // the dropped count was reported and reset
+        assert_eq!(queue.dropped(), 0);
+        let bodies: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r.body.clone())
+            .collect();
+        assert_eq!(bodies.len(), 3, "{bodies:?}");
+        assert_eq!(&bodies[..2], ["a", "b"]);
+        assert!(bodies[2].contains("2 events dropped"), "{}", bodies[2]);
+    }
+
+    #[test]
+    fn test_saturating_increment_does_not_overflow() {
+        let counter = std::sync::atomic::AtomicU64::new(u64::MAX - 1);
+        saturating_increment(&counter);
+        saturating_increment(&counter);
+        assert_eq!(counter.load(std::sync::atomic::Ordering::Relaxed), u64::MAX);
+    }
+
+    #[test]
+    fn test_dropped_messages_report_formats() {
+        let json = dropped_messages_report("node1", true, 7, 2, "ts");
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["dropped"], 9);
+        assert_eq!(value["dropped_events"], 7);
+        assert_eq!(value["dropped_reports"], 2);
+        let plain = dropped_messages_report("node1", false, 7, 2, "ts");
+        assert!(plain.contains("7 events dropped, 2 reports dropped"));
+    }
+}
+
+// =====================================================================================
+// Monitor fixes: overflow-safe tick conversion, elapsed-time CPU%, first-sample
+// handling, (pid, starttime) keying, per-interval major faults, fdinfo inode parsing,
+// GPU record dedupe, and bounded lifecycle (prune on successful scan only + hard cap)
+// for every long-lived per-process structure.
+// =====================================================================================
+#[cfg(test)]
+mod monitor_fix_tests {
+    use std::{
+        collections::{HashMap, HashSet},
+        sync::{Arc, Mutex},
+        time::{Duration, Instant},
+    };
+
+    use panhandle_common::{NetStats, NetWaitEvent, SocketStatsEvent};
+
+    use crate::{
+        monitor_cpu_usage::*, monitor_gpu_usage::*, monitor_io_usage::*, monitor_network_usage::*,
+        monitor_process_bounds::*, procfs_helpers::*,
+    };
+
+    // --- item 1: tick -> ns conversion never overflows ---
+
+    #[test]
+    fn ticks_to_ns_matches_naive_for_small_values() {
+        assert_eq!(ticks_to_ns(0, 100), 0);
+        assert_eq!(ticks_to_ns(1, 100), 10_000_000);
+        assert_eq!(ticks_to_ns(12_345, 100), 12_345 * 1_000_000_000 / 100);
+    }
+
+    #[test]
+    fn ticks_to_ns_does_not_overflow() {
+        // 256 cores * 1 year at 100 Hz = ~8e11 ticks; ticks * 1e9 would overflow u64.
+        let ticks: u64 = 256 * 365 * 24 * 3600 * 100;
+        assert!(ticks.checked_mul(1_000_000_000).is_none());
+        assert_eq!(ticks_to_ns(ticks, 100), ticks * 10_000_000);
+        // saturates rather than wrapping when even the result doesn't fit
+        assert_eq!(ticks_to_ns(u64::MAX, 1), u64::MAX);
+        // a zero tick rate can't divide by zero
+        assert_eq!(ticks_to_ns(42, 0), 0);
+    }
+
+    // --- items 2 & 3: elapsed-based CPU% and first-sample handling ---
+
+    #[test]
+    fn elapsed_ns_uses_measured_time_with_fallback() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_millis(1500);
+        assert_eq!(elapsed_ns_since(Some(t0), t1, 1_000_000_000), 1_500_000_000);
+        assert_eq!(elapsed_ns_since(None, t1, 1_000_000_000), 1_000_000_000);
+        // no measurable time passed -> fallback, never a division by zero
+        assert_eq!(elapsed_ns_since(Some(t1), t1, 7), 7);
+    }
+
+    #[test]
+    fn cpu_percent_divides_by_real_elapsed_time() {
+        let mut stats = PidStats::default();
+        let t0 = Instant::now();
+        let interval = 1_000_000_000; // configured 1 s poll
+        // first sample: no baseline -> no percentage, avg/max untouched
+        let (delta, pct) = update_pid_cpu(&mut stats, None, 5_000_000_000, 42, t0, interval, 1);
+        assert_eq!((delta, pct), (0, None));
+        assert_eq!(stats.sample_count, 0);
+        assert_eq!(stats.avg_cpu_percent, 0.0);
+        assert_eq!(stats.max_cpu_percent, 0.0);
+
+        // second sample 2 s later (poll overran), 1 s of CPU -> 50%, not 100%
+        let t1 = t0 + Duration::from_secs(2);
+        let (delta, pct) = update_pid_cpu(
+            &mut stats,
+            Some(5_000_000_000),
+            6_000_000_000,
+            42,
+            t1,
+            interval,
+            2,
+        );
+        assert_eq!(delta, 1_000_000_000);
+        assert_eq!(pct, Some(50.0));
+        assert_eq!(stats.sample_count, 1);
+        assert_eq!(stats.avg_cpu_percent, 50.0);
+        assert_eq!(stats.max_cpu_percent, 50.0);
+        assert_eq!(stats.last_seen, 2);
+    }
+
+    #[test]
+    fn cpu_incremental_mean_is_exact_over_many_samples() {
+        let mut stats = PidStats::default();
+        let t0 = Instant::now();
+        let mut cpu = 0u64;
+        update_pid_cpu(&mut stats, None, cpu, 1, t0, 1, 0);
+        // alternate 0% and 100% for a long time; the mean must stay at 50%
+        for i in 1..=200_000u64 {
+            let prev = cpu;
+            if i % 2 == 0 {
+                cpu += 1_000_000_000;
+            }
+            let t = t0 + Duration::from_secs(i);
+            update_pid_cpu(&mut stats, Some(prev), cpu, 1, t, 1, i);
+        }
+        assert_eq!(stats.sample_count, 200_000);
+        assert!((stats.avg_cpu_percent - 50.0).abs() < 1e-9);
+        assert_eq!(stats.max_cpu_percent, 100.0);
+    }
+
+    #[test]
+    fn build_found_entry_first_sample_has_no_baseline() {
+        use procfs::process::Process;
+        let pid = std::process::id();
+        let stat = Process::new(pid as i32).unwrap().stat().unwrap();
+        let mut last = HashMap::new();
+        let mut stats = HashMap::new();
+        let tps = procfs::ticks_per_second();
+
+        let e1 = build_found_entry(pid, stat.clone(), None, None, tps, 1, &mut last, &mut stats);
+        assert!(!e1.has_baseline);
+        assert_eq!(e1.cpu_percent, 0.0);
+        assert_eq!(
+            stats[&pid].sample_count, 0,
+            "first sample not folded into avg"
+        );
+
+        let e2 = build_found_entry(pid, stat, None, None, tps, 1, &mut last, &mut stats);
+        assert!(e2.has_baseline);
+        assert_eq!(stats[&pid].sample_count, 1);
+    }
+
+    // --- item 7: pid reuse resets history ---
+
+    #[test]
+    fn cpu_pid_reuse_resets_history() {
+        let mut stats = PidStats::default();
+        let t0 = Instant::now();
+        update_pid_cpu(&mut stats, None, 0, 100, t0, 1, 1);
+        update_pid_cpu(
+            &mut stats,
+            Some(0),
+            1_000_000_000,
+            100,
+            t0 + Duration::from_secs(1),
+            1,
+            2,
+        );
+        assert_eq!(stats.max_cpu_percent, 100.0);
+
+        // same pid, different starttime: the old baseline must not be used
+        let (delta, pct) = update_pid_cpu(
+            &mut stats,
+            Some(1_000_000_000),
+            50_000_000_000,
+            999,
+            t0 + Duration::from_secs(2),
+            1,
+            3,
+        );
+        assert_eq!((delta, pct), (0, None));
+        assert_eq!(stats.max_cpu_percent, 0.0);
+        assert_eq!(stats.sample_count, 0);
+        assert_eq!(stats.starttime, Some(999));
+    }
+
+    #[test]
+    fn proc_key_distinguishes_starttime() {
+        let a = ProcKey::new(10, 1);
+        let b = ProcKey::new(10, 2);
+        assert_ne!(a, b);
+        let set: HashSet<ProcKey> = [a, b, a].into_iter().collect();
+        assert_eq!(set.len(), 2);
+    }
+
+    #[test]
+    fn bounds_pid_reuse_resets_net_wait() {
+        let mut map: HashMap<u32, NetWaitStat> = HashMap::new();
+        map.insert(
+            7,
+            NetWaitStat {
+                count: 3,
+                total_ns: 3_000_000,
+                ..Default::default()
+            },
+        );
+        // first poll pins the entry to starttime 50
+        assert_eq!(net_wait_for(&mut map, ProcKey::new(7, 50), 1), (3, 3));
+        // pid 7 reused by a process started at 60: totals reset
+        assert_eq!(net_wait_for(&mut map, ProcKey::new(7, 60), 2), (0, 0));
+        assert_eq!(map[&7].starttime, Some(60));
+        // and pruning against a live set where pid 7 has yet another starttime drops it
+        let scan = BoundsScan {
+            listed: HashSet::from([7]),
+            starttimes: HashMap::from([(7u32, 70u64)]),
+        };
+        prune_net_wait(&mut map, &scan, &HashSet::from([7]));
+        assert!(map.is_empty());
+    }
+
+    #[test]
+    fn network_identity_detects_reuse() {
+        let mut identity = HashMap::new();
+        assert_eq!(
+            check_net_identity(&mut identity, ProcKey::new(5, 1), 1),
+            NetIdentityCheck::Same
+        );
+        assert_eq!(
+            check_net_identity(&mut identity, ProcKey::new(5, 1), 2),
+            NetIdentityCheck::Same
+        );
+        assert_eq!(
+            check_net_identity(&mut identity, ProcKey::new(5, 2), 3),
+            NetIdentityCheck::Reused
+        );
+        // re-pinned to the new process
+        assert_eq!(
+            check_net_identity(&mut identity, ProcKey::new(5, 2), 4),
+            NetIdentityCheck::Same
+        );
+    }
+
+    // --- item 10: major faults compare per-interval deltas ---
+
+    #[test]
+    fn fault_deltas_are_per_interval() {
+        assert_eq!(fault_deltas(None, 10, 4), (10, 4));
+        assert_eq!(fault_deltas(Some((10, 4)), 15, 4), (5, 0));
+        // counters going backwards never underflow
+        assert_eq!(fault_deltas(Some((10, 4)), 3, 1), (0, 0));
+    }
+
+    #[test]
+    fn fault_state_stops_realerting_on_cumulative_count() {
+        let mut state = FaultMonitorState::default();
+        let k = ProcKey::new(1, 1);
+        state.begin_poll(Some(100));
+        // first poll: lifetime counts are only a baseline
+        assert_eq!(state.observe(k, 500, 0, 1), (0, 0));
+        state.begin_poll(Some(200));
+        assert_eq!(state.observe(k, 500, 0, 2), (0, 0)); // no new faults: no re-alert
+        state.begin_poll(Some(300));
+        assert_eq!(state.observe(k, 650, 0, 3), (150, 0));
+        // a reused pid that started since the previous poll counts from process start
+        state.begin_poll(Some(400));
+        assert_eq!(state.observe(ProcKey::new(1, 350), 20, 0, 4), (20, 0));
+    }
+
+    // --- item 5: unique inodes from fdinfo ---
+
+    #[test]
+    fn parse_fdinfo_ino_reads_ino_field() {
+        let fdinfo = "pos:\t0\nflags:\t0100002\nmnt_id:\t25\nino:\t123456\n";
+        assert_eq!(parse_fdinfo_ino(fdinfo), Some(123456));
+        assert_eq!(parse_fdinfo_ino("pos:\t0\nflags:\t02\n"), None);
+        assert_eq!(parse_fdinfo_ino("ino:\tnot-a-number\n"), None);
+        // the real file for one of our own fds parses
+        let info = std::fs::read_to_string("/proc/self/fdinfo/0").unwrap_or_default();
+        if info.contains("ino:") {
+            assert!(parse_fdinfo_ino(&info).is_some());
+        }
+    }
+
+    #[test]
+    fn parse_fdinfo_ino_distinguishes_targets_not_links() {
+        use std::os::unix::fs::MetadataExt;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let f2 = std::fs::File::open(file.path()).unwrap();
+        let target_ino = std::fs::metadata(file.path()).unwrap().ino();
+        use std::os::fd::AsRawFd;
+        let info =
+            std::fs::read_to_string(format!("/proc/self/fdinfo/{}", f2.as_raw_fd())).unwrap();
+        assert_eq!(parse_fdinfo_ino(&info), Some(target_ino));
+    }
+
+    // --- item 9: per-namespace socket tables ---
+
+    #[test]
+    fn parse_netns_link_and_owned_socket_matching() {
+        use network_interface::{Addr, NetworkInterface, V4IfAddr};
+        use std::net::{IpAddr, Ipv4Addr};
+
+        assert_eq!(parse_netns_link("net:[4026531840]"), Some(4026531840));
+        assert_eq!(parse_netns_link("mnt:[1]"), None);
+        assert_eq!(parse_netns_link("net:[x]"), None);
+
+        let eth0 = NetworkInterface {
+            name: "eth0".into(),
+            addr: vec![Addr::V4(V4IfAddr {
+                ip: Ipv4Addr::new(10, 0, 0, 5),
+                broadcast: None,
+                netmask: None,
+            })],
+            mac_addr: None,
+            index: 2,
+            internal: false,
+        };
+        let table: SocketTable = HashMap::from([
+            (1, IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            (2, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))),
+            (3, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9))),
+        ]);
+        let ifaces = std::slice::from_ref(&eth0);
+        assert_eq!(
+            match_owned_sockets(&[1, 2], &table, ifaces),
+            Some(("eth0".into(), "10.0.0.5".into()))
+        );
+        // loopback and unknown-interface sockets don't match; unowned inodes are ignored
+        assert_eq!(match_owned_sockets(&[1, 3], &table, ifaces), None);
+        assert_eq!(match_owned_sockets(&[99], &table, ifaces), None);
+
+        let mut tables = NetnsTables::default();
+        assert!(tables.is_empty());
+        tables.insert(4026531840, table);
+        assert_eq!(tables.len(), 1);
+    }
+
+    // --- item 6: GPU dedupe (averaged per interval) ---
+
+    #[test]
+    fn gpu_processes_are_deduped_by_pid() {
+        let p = |pid, gpu, memory, encoder, decoder| GpuProcessSample {
+            pid,
+            sm: gpu,
+            memory,
+            encoder,
+            decoder,
+        };
+        let out = dedupe_gpu_processes(vec![
+            p(10, 5, 1, 0, 0),
+            p(20, 1, 1, 1, 1),
+            p(10, 3, 9, 2, 0),
+        ]);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].pid, 10);
+        // each field is the average of the pid's samples, rounded down
+        assert_eq!(
+            (out[0].sm, out[0].memory, out[0].encoder, out[0].decoder),
+            (4, 5, 1, 0)
+        );
+        assert_eq!(out[1].pid, 20);
+    }
+
+    // --- lifecycle: hard cap ---
+
+    #[test]
+    fn tracking_cap_bounds() {
+        assert_eq!(tracking_cap_for(None), DEFAULT_TRACKING_CAP);
+        assert_eq!(tracking_cap_for(Some(32_768)), 65_536);
+        assert_eq!(tracking_cap_for(Some(100_000)), 200_000);
+        assert_eq!(tracking_cap_for(Some(4_194_304)), MAX_TRACKING_CAP);
+        assert_eq!(tracking_cap_for(Some(1)), DEFAULT_TRACKING_CAP);
+        let cap = tracking_cap();
+        assert!((DEFAULT_TRACKING_CAP..=MAX_TRACKING_CAP).contains(&cap));
+    }
+
+    #[test]
+    fn enforce_cap_evicts_oldest_first() {
+        let mut map: HashMap<u32, u64> = (0..100u32).map(|k| (k, k as u64)).collect();
+        assert_eq!(enforce_cap(&mut map, 100, |_, v| *v), 0, "at cap: no-op");
+        map.insert(100, 100);
+        let evicted = enforce_cap(&mut map, 100, |_, v| *v);
+        assert_eq!(evicted, 11); // down to 90% of the cap
+        assert_eq!(map.len(), 90);
+        assert!((0..11).all(|k| !map.contains_key(&k)), "oldest evicted");
+        assert!((11..=100).all(|k| map.contains_key(&k)), "newest kept");
+    }
+
+    // --- lifecycle: cpu ---
+
+    fn cpu_maps(n: u32) -> (HashMap<u32, u64>, HashMap<u32, PidStats>) {
+        let last = (0..n).map(|p| (p, 0)).collect();
+        let stats = (0..n)
+            .map(|p| {
+                (
+                    p,
+                    PidStats {
+                        last_seen: p as u64,
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        (last, stats)
+    }
+
+    #[test]
+    fn cpu_finish_scan_prunes_dead_only_on_success() {
+        let (mut last, mut stats) = cpu_maps(3);
+        // failed scan: nothing pruned
+        finish_cpu_scan(&mut last, &mut stats, None, 1000);
+        assert_eq!((last.len(), stats.len()), (3, 3));
+        // successful scan: dead pid 1 pruned
+        let live = HashSet::from([0, 2]);
+        finish_cpu_scan(&mut last, &mut stats, Some(&live), 1000);
+        assert_eq!(stats.keys().copied().collect::<HashSet<_>>(), live);
+        assert_eq!(last.keys().copied().collect::<HashSet<_>>(), live);
+    }
+
+    #[test]
+    fn cpu_cap_holds() {
+        let (mut last, mut stats) = cpu_maps(1000);
+        // all "live", but over the cap: oldest-seen evicted from both maps
+        let live: HashSet<u32> = (0..1000).collect();
+        finish_cpu_scan(&mut last, &mut stats, Some(&live), 100);
+        assert!(stats.len() <= 100);
+        assert_eq!(last.len(), stats.len());
+        assert!(stats.contains_key(&999) && !stats.contains_key(&0));
+    }
+
+    // --- lifecycle: major faults ---
+
+    #[test]
+    fn fault_state_prunes_only_on_success_and_caps() {
+        let mut state = FaultMonitorState::default();
+        for pid in 0..10u32 {
+            state.observe(ProcKey::new(pid, 1), 0, 0, pid as u64);
+        }
+        state.finish_scan(None, 1000);
+        assert_eq!(state.prev.len(), 10, "failed scan must not prune");
+
+        let live: HashSet<ProcKey> = (0..5u32).map(|p| ProcKey::new(p, 1)).collect();
+        state.finish_scan(Some(&live), 1000);
+        assert_eq!(state.prev.keys().copied().collect::<HashSet<_>>(), live);
+
+        // a reused pid (new starttime) is a different key: the old entry is pruned
+        let reused: HashSet<ProcKey> = HashSet::from([ProcKey::new(0, 2)]);
+        state.observe(ProcKey::new(0, 2), 0, 0, 20);
+        state.finish_scan(Some(&reused), 1000);
+        assert_eq!(state.prev.len(), 1);
+        assert!(state.prev.contains_key(&ProcKey::new(0, 2)));
+
+        for pid in 0..500u32 {
+            state.observe(ProcKey::new(pid, 9), 0, 0, 100 + pid as u64);
+        }
+        state.finish_scan(None, 50);
+        assert!(state.prev.len() <= 50);
+        assert!(state.prev.contains_key(&ProcKey::new(499, 9)));
+    }
+
+    // --- lifecycle: bounds net-wait ---
+
+    #[test]
+    fn bounds_finish_scan_prunes_only_on_success_and_caps() {
+        let net_wait: SharedNetWaitMap = Arc::new(Mutex::new(HashMap::new()));
+        for pid in 0..10 {
+            apply_net_wait_events(&net_wait, &[NetWaitEvent::new(pid, 1)]);
+        }
+        let mut map = net_wait.lock().unwrap();
+        let existed: HashSet<u32> = map.keys().copied().collect();
+        finish_bounds_scan(&mut map, None, &existed, 1000);
+        assert_eq!(map.len(), 10, "failed scan must not prune");
+
+        let scan = BoundsScan {
+            listed: (0..4).collect(),
+            starttimes: (0..4).map(|p| (p, 1)).collect(),
+        };
+        finish_bounds_scan(&mut map, Some(&scan), &existed, 1000);
+        assert_eq!(map.len(), 4);
+
+        for pid in 100..400u32 {
+            map.insert(
+                pid,
+                NetWaitStat {
+                    last_seen: pid as u64 + 1_000_000,
+                    ..Default::default()
+                },
+            );
+        }
+        finish_bounds_scan(&mut map, None, &HashSet::new(), 50);
+        assert!(map.len() <= 50);
+        assert!(map.contains_key(&399));
+    }
+
+    // --- lifecycle: network stats ---
+
+    #[test]
+    fn network_cap_holds_and_prune_removes_dead() {
+        let net_stats: SharedNetStats = Arc::new(Mutex::new(HashMap::new()));
+        for pid in 0..300 {
+            apply_socket_stats_event(&net_stats, &SocketStatsEvent::new(pid));
+        }
+        enforce_net_stats_cap(&net_stats, 100);
+        assert!(net_stats.lock().unwrap().len() <= 100);
+
+        let survivors: Vec<u32> = net_stats.lock().unwrap().keys().copied().collect();
+        prune_dead_pids(&net_stats, survivors[..10].to_vec());
+        assert_eq!(net_stats.lock().unwrap().len(), survivors.len() - 10);
+    }
+
+    #[test]
+    fn network_byte_counters_saturate() {
+        let net_stats: SharedNetStats =
+            Arc::new(Mutex::new(HashMap::from([(1, NetStats::default())])));
+        net_stats.lock().unwrap().get_mut(&1).unwrap().bytes_sent = u64::MAX - 1;
+        let mut e = SocketStatsEvent::new(1);
+        e.bytes_sent_delta = 10;
+        apply_socket_stats_event(&net_stats, &e);
+        assert_eq!(net_stats.lock().unwrap()[&1].bytes_sent, u64::MAX);
+    }
+}
+
+// =====================================================================================
+// Output/config review fixes: queued remote output for monitors, HTTP circuit breaker,
+// TCP syslog timeouts, log file permissions, report starvation, control-character
+// escaping, URL redaction, syslog startup warnings, empty lists, and the
+// config/blocking/drop-report/cache boundaries.
+// =====================================================================================
+#[cfg(test)]
+mod output_review_tests {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        path::PathBuf,
+        sync::{Arc, Mutex},
+        time::{Duration, Instant},
+    };
+
+    use panhandle_common::*;
+
+    use crate::{helpers::*, input_configs::*};
+
+    // ---- control characters in plain-text output ----
+
+    #[test]
+    fn test_escape_control_chars() {
+        assert!(matches!(
+            escape_control_chars("plain text"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert_eq!(escape_control_chars("a\nb\rc\td"), "a\\nb\\rc\\td");
+        assert_eq!(escape_control_chars("x\x1b[31my\x7f"), "x\\x1b[31my\\x7f");
+        assert_eq!(escape_control_chars("ü\u{0}"), "ü\\x00");
+    }
+
+    #[test]
+    fn test_plain_events_cannot_forge_lines() {
+        let mut event = ExecveEvent::new_for_test();
+        event.uid = u32::MAX;
+        event.filename[..7].copy_from_slice(b"/bin/sh");
+        event.command[..2].copy_from_slice(b"sh");
+        let forged = b"x\napplication: panhandle, hostname: fake";
+        event.argv[0][..forged.len()].copy_from_slice(forged);
+        event.envp[0][..5].copy_from_slice(b"A=\r\nB");
+        let plain = render_execve_event(&event, &[], "node1", false, "ts").unwrap();
+        assert!(!plain.contains('\n') && !plain.contains('\r'), "{plain}");
+        assert!(plain.contains("x\\napplication: panhandle"), "{plain}");
+        assert!(plain.contains("A=\\r\\nB"), "{plain}");
+        // JSON is escaped by serde and keeps the raw value
+        let json = render_execve_event(&event, &[], "node1", true, "ts").unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            value["args"][0],
+            "x\napplication: panhandle, hostname: fake"
+        );
+
+        let mut shell = Readline::new_for_test();
+        shell.uid = u32::MAX;
+        shell.command[..4].copy_from_slice(b"bash");
+        shell.entry[..9].copy_from_slice(b"ls\nfake:1");
+        let plain = render_shell_event(&shell, "node1", false, "ts");
+        assert!(plain.contains("entry: ls\\nfake:1,"), "{plain}");
+        assert!(!plain.contains('\n'));
+    }
+
+    // ---- --executables doesn't apply to shell events ----
+
+    #[test]
+    fn test_shell_events_are_not_filtered_by_executables() {
+        // render_shell_event has no filter parameter any more: a bash/zsh line (whose
+        // command is the 16-byte comm, never an absolute path) is always rendered
+        let mut shell = Readline::new_for_test();
+        shell.uid = u32::MAX;
+        shell.command[..4].copy_from_slice(b"bash");
+        shell.entry[..2].copy_from_slice(b"id");
+        let json = render_shell_event(&shell, "node1", true, "ts");
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["entry"], "id");
+        // execve events still are filtered
+        let mut event = ExecveEvent::new_for_test();
+        event.filename[..7].copy_from_slice(b"/bin/ls");
+        let filter = vec!["/usr/bin/ssh".to_string()];
+        assert!(render_execve_event(&event, &filter, "node1", true, "ts").is_none());
+    }
+
+    // ---- log file permissions ----
+
+    #[test]
+    fn test_open_log_file_restricts_existing_group_readable_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("panhandle.log");
+        std::fs::write(&path, "old line\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let (_file, old_mode) = open_log_file(&path).unwrap();
+        assert_eq!(old_mode, Some(0o644));
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o600);
+        // existing content is kept (append)
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old line\n");
+
+        // already 0600: left alone, nothing to report
+        let (_file, old_mode) = open_log_file(&path).unwrap();
+        assert_eq!(old_mode, None);
+    }
+
+    #[test]
+    fn test_open_log_file_new_file_and_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new.log");
+        let (_file, old_mode) = open_log_file(&path).unwrap();
+        assert_eq!(old_mode, None);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode & 0o077, 0, "new log file is owner-only, got {mode:o}");
+
+        let link = dir.path().join("link.log");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(
+            open_log_file(&link).is_err(),
+            "O_NOFOLLOW refuses a symlink"
+        );
+    }
+
+    // ---- output worker ----
+
+    /// Records every delivered message; each delivery takes `delay` and returns `ok`.
+    #[derive(Clone)]
+    struct RecordingDelivery {
+        seen: Arc<Mutex<Vec<String>>>,
+        delay: Duration,
+        ok: bool,
+    }
+
+    impl RecordingDelivery {
+        fn new(delay: Duration, ok: bool) -> Self {
+            Self {
+                seen: Arc::new(Mutex::new(Vec::new())),
+                delay,
+                ok,
+            }
+        }
+    }
+
+    impl OutputDelivery for RecordingDelivery {
+        async fn deliver(&mut self, message: &str) -> bool {
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
+            self.seen.lock().unwrap().push(message.to_string());
+            self.ok
+        }
+    }
+
+    /// Never finishes a delivery.
+    struct StalledDelivery;
+
+    impl OutputDelivery for StalledDelivery {
+        async fn deliver(&mut self, _message: &str) -> bool {
+            std::future::pending::<()>().await;
+            true
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_dropped_report_is_not_starved_by_a_busy_queue() {
+        // a destination slower than the producers: the queue never empties
+        let delivery = RecordingDelivery::new(Duration::from_secs(1), true);
+        let seen = delivery.seen.clone();
+        let (queue, worker) = spawn_output_worker_with(
+            delivery,
+            Arc::new("node1".to_string()),
+            false,
+            4,
+            Duration::from_secs(1),
+        );
+        let producer = tokio::spawn(async move {
+            loop {
+                queue.push("event".to_string());
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        });
+        tokio::time::sleep(DROPPED_REPORT_INTERVAL * 3).await;
+        producer.abort();
+        let reports = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| m.contains("events dropped"))
+            .count();
+        assert!(reports >= 2, "dropped-message reports were starved");
+        worker.request_shutdown();
+        let _ = worker.join.await;
+    }
+
+    #[tokio::test]
+    async fn test_output_queue_capacity_boundary_with_stalled_sink() {
+        let (queue, worker) = spawn_output_worker_with(
+            StalledDelivery,
+            Arc::new("node1".to_string()),
+            false,
+            OUTPUT_QUEUE_CAPACITY,
+            Duration::from_secs(1),
+        );
+        // the current-thread test runtime doesn't run the worker until this test yields
+        for i in 0..OUTPUT_QUEUE_CAPACITY {
+            assert!(queue.push(format!("m{i}")), "message {i} should fit");
+        }
+        assert_eq!(queue.dropped(), 0);
+        assert_eq!(queue.queued(), OUTPUT_QUEUE_CAPACITY);
+        assert!(!queue.push("one too many".to_string()));
+        assert_eq!(queue.dropped(), 1);
+        worker.join.abort();
+    }
+
+    #[tokio::test]
+    async fn test_output_queue_byte_cap() {
+        let (queue, worker) = spawn_output_worker_with(
+            StalledDelivery,
+            Arc::new("node1".to_string()),
+            false,
+            OUTPUT_QUEUE_CAPACITY,
+            Duration::from_secs(1),
+        );
+        let big = "x".repeat(OUTPUT_QUEUE_MAX_BYTES / 2);
+        assert!(queue.push(big.clone()));
+        assert!(queue.push(big.clone()));
+        assert!(!queue.push("y".to_string()), "byte cap reached");
+        assert_eq!(queue.dropped(), 1);
+        worker.join.abort();
+    }
+
+    #[tokio::test]
+    async fn test_skipped_deliveries_count_as_dropped() {
+        let delivery = RecordingDelivery::new(Duration::ZERO, false);
+        let seen = delivery.seen.clone();
+        let (queue, worker) = spawn_output_worker_with(
+            delivery,
+            Arc::new("node1".to_string()),
+            false,
+            16,
+            Duration::from_secs(5),
+        );
+        for i in 0..3 {
+            assert!(queue.push(format!("m{i}")));
+        }
+        worker.request_shutdown();
+        worker.join.await.unwrap();
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(&seen[..3], ["m0", "m1", "m2"]);
+        assert!(seen[3].contains("3 events dropped"), "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn test_push_after_worker_stopped_is_counted() {
+        let (queue, worker) = spawn_output_worker_with(
+            RecordingDelivery::new(Duration::ZERO, true),
+            Arc::new("node1".to_string()),
+            false,
+            4,
+            Duration::from_secs(1),
+        );
+        worker.request_shutdown();
+        worker.join.await.unwrap();
+        assert!(!queue.push("late".to_string()));
+        assert!(!queue.push("later".to_string()));
+        assert_eq!(queue.dropped(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_deadline_bounds_the_flush() {
+        let (queue, worker) = spawn_output_worker_with(
+            StalledDelivery,
+            Arc::new("node1".to_string()),
+            false,
+            4,
+            Duration::from_secs(60),
+        );
+        queue.push("stuck".to_string());
+        let start = tokio::time::Instant::now();
+        worker.request_shutdown_by(start + Duration::from_millis(200));
+        tokio::time::timeout(Duration::from_secs(5), worker.join)
+            .await
+            .expect("flush stops at the requested deadline")
+            .unwrap();
+    }
+
+    // ---- HTTP circuit breaker ----
+
+    #[test]
+    fn test_http_circuit_opens_after_threshold_and_backs_off() {
+        let mut circuit = HttpCircuit::default();
+        let t0 = tokio::time::Instant::now();
+        for _ in 0..HTTP_CIRCUIT_FAILURE_THRESHOLD - 1 {
+            circuit.record(false, t0);
+            assert!(circuit.allows(t0), "still closed below the threshold");
+        }
+        circuit.record(false, t0);
+        assert!(!circuit.allows(t0));
+        assert_eq!(circuit.retry_at(), Some(t0 + HTTP_CIRCUIT_BACKOFF_MIN));
+        assert!(circuit.allows(t0 + HTTP_CIRCUIT_BACKOFF_MIN));
+
+        // each failed probe doubles the wait, up to the maximum
+        let mut expected = HTTP_CIRCUIT_BACKOFF_MIN;
+        let mut now = t0;
+        for _ in 0..10 {
+            now = circuit.retry_at().unwrap();
+            circuit.record(false, now);
+            expected = (expected * 2).min(HTTP_CIRCUIT_BACKOFF_MAX);
+            assert_eq!(circuit.retry_at(), Some(now + expected));
+        }
+        assert_eq!(expected, HTTP_CIRCUIT_BACKOFF_MAX);
+
+        // one success closes it again
+        circuit.record(true, now);
+        assert!(circuit.allows(now));
+        assert_eq!(circuit.retry_at(), None);
+    }
+
+    fn closed_port() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    fn sinks(url: String) -> OutputSinks {
+        OutputSinks {
+            client: reqwest::Client::new(),
+            http: true,
+            url: Arc::new(url),
+            syslog: false,
+            syslog_address: Arc::new(String::new()),
+            hostname: Arc::new("node1".to_string()),
+            json: false,
+            debug: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_remote_delivery_skips_down_endpoint() {
+        let mut delivery =
+            RemoteDelivery::new(sinks(format!("http://127.0.0.1:{}/", closed_port())));
+        for _ in 0..HTTP_CIRCUIT_FAILURE_THRESHOLD {
+            assert!(
+                !delivery.deliver("m").await,
+                "a failed send is not delivered (counted as a drop)"
+            );
+        }
+        let start = Instant::now();
+        assert!(
+            !delivery.deliver("m").await,
+            "skipped while the endpoint is down"
+        );
+        assert!(start.elapsed() < Duration::from_millis(100));
+    }
+
+    #[tokio::test]
+    async fn test_http_connect_refused_is_retried_then_reported() {
+        let client = reqwest::Client::new();
+        let url = format!("http://127.0.0.1:{}/", closed_port());
+        let start = Instant::now();
+        let err = send_http_post(&client, &url, "m", &false, &false)
+            .await
+            .unwrap_err();
+        assert!(err.is_connect());
+        assert!(http_error_is_retryable(&err));
+        // HTTP_MAX_RETRIES + 1 attempts means HTTP_MAX_RETRIES doubling backoffs
+        let mut waited = Duration::ZERO;
+        let mut backoff = HTTP_RETRY_BACKOFF;
+        for _ in 0..HTTP_MAX_RETRIES {
+            waited += backoff;
+            backoff *= 2;
+        }
+        assert!(
+            start.elapsed() >= waited,
+            "{:?} < {:?}",
+            start.elapsed(),
+            waited
+        );
+        assert!(start.elapsed() < waited + backoff, "no extra attempt");
+    }
+
+    #[tokio::test]
+    async fn test_http_error_display_hides_url_credentials() {
+        let client = reqwest::Client::new();
+        let url = format!(
+            "http://user:s3cret@127.0.0.1:{}/ingest?token=abc123",
+            closed_port()
+        );
+        let err = send_http_post(&client, &url, "m", &false, &false)
+            .await
+            .unwrap_err();
+        let shown = err.to_string();
+        assert!(!shown.contains("s3cret"), "{shown}");
+        assert!(!shown.contains("abc123"), "{shown}");
+    }
+
+    #[test]
+    fn test_error_log_limiter_rate_limits() {
+        let limiter = ErrorLogLimiter::new("TEST");
+        assert!(limiter.log(&"first"));
+        assert!(!limiter.log(&"second"));
+        assert!(!limiter.log(&"third"));
+    }
+
+    // ---- URL redaction and validation ----
+
+    #[test]
+    fn test_redact_url_masks_query_values() {
+        assert_eq!(
+            redact_url_credentials("https://example.com/in?token=abc&key=k1"),
+            "https://example.com/in?token=***&key=***"
+        );
+        assert_eq!(
+            redact_url_credentials("https://u:p@example.com/in?apikey=z#frag"),
+            "https://***@example.com/in?apikey=***#frag"
+        );
+        assert_eq!(
+            redact_url_credentials("https://example.com/plain"),
+            "https://example.com/plain"
+        );
+        let unparsable = redact_url_credentials("weird://us er:p@ss@host/x?password=hunter2");
+        assert!(!unparsable.contains("hunter2"), "{unparsable}");
+        assert!(!unparsable.contains("p@ss"), "{unparsable}");
+    }
+
+    #[tokio::test]
+    async fn test_validate_url_schemes_and_redaction() {
+        assert!(validate_url("http://example.com/x").await.is_ok());
+        assert!(validate_url("https://example.com").await.is_ok());
+        for bad in ["ftp://example.com", "file:///etc/passwd", "unix:/run/x"] {
+            let err = validate_url(bad).await.unwrap_err();
+            assert!(err.contains("only http:// and https://"), "{bad}: {err}");
+        }
+        let err = validate_url("ftp://user:hunter2@example.com/?secret=s")
+            .await
+            .unwrap_err();
+        assert!(
+            !err.contains("hunter2") && !err.contains("secret=s"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_redact_args_for_display_hides_url_credentials() {
+        let args = RawArgs {
+            output: Some(OutputCommand::Output {
+                file: None,
+                http: Some("https://user:hunter2@example.com/x?token=t0k".to_string()),
+                syslog: None,
+            }),
+            ..Default::default()
+        };
+        let shown = format!("{:?}", crate::redact_args_for_display(&args));
+        assert!(!shown.contains("hunter2"), "{shown}");
+        assert!(!shown.contains("t0k"), "{shown}");
+        // the original is untouched
+        assert!(format!("{args:?}").contains("hunter2"));
+    }
+
+    // ---- syslog ----
+
+    #[tokio::test]
+    async fn test_syslog_startup_warning() {
+        assert_eq!(syslog_startup_warning("unix").await, None);
+        assert_eq!(syslog_startup_warning("/dev/log").await, None);
+        // UDP only needs to resolve
+        assert_eq!(syslog_startup_warning("localhost:9/udp").await, None);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert_eq!(
+            syslog_startup_warning(&format!("127.0.0.1:{port}/tcp")).await,
+            None
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_syslog_tcp_write_to_stalled_server_times_out() {
+        // a server that accepts but never reads: writes must eventually fail (bounded
+        // by SYSLOG_TCP_TIMEOUT) instead of blocking forever
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("127.0.0.1:{}/tcp", listener.local_addr().unwrap().port());
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let held_accept = held.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                held_accept.lock().unwrap().push(stream);
+            }
+        });
+        // once the socket buffers fill, a send hits the write timeout (and then retries
+        // once on a fresh connection); every send must still return in bounded time
+        let message = "x".repeat(64 * 1024);
+        let mut hit_timeout = false;
+        for _ in 0..4000 {
+            let start = Instant::now();
+            let _ = send_syslog("host", &message, &address, &false, &false).await;
+            let took = start.elapsed();
+            assert!(took < SYSLOG_TCP_TIMEOUT * 3, "one send took {took:?}");
+            if took >= SYSLOG_TCP_TIMEOUT {
+                hit_timeout = true;
+                break;
+            }
+        }
+        assert!(
+            hit_timeout,
+            "writes to a server that never reads never stalled"
+        );
+    }
+
+    // ---- blocking helpers and username lookups off the async threads ----
+
+    #[test]
+    fn test_run_blocking_outside_runtime() {
+        assert_eq!(run_blocking(|| 7), 7);
+    }
+
+    #[tokio::test]
+    async fn test_run_blocking_current_thread_runtime() {
+        assert_eq!(run_blocking(|| 8), 8);
+        // resolve_username must not panic on a current-thread runtime either
+        assert_eq!(resolve_username(u32::MAX), "unknown");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_run_blocking_multi_thread_runtime() {
+        assert_eq!(run_blocking(|| 9), 9);
+        assert_eq!(resolve_username(0), "root");
+    }
+
+    // ---- empty lists ----
+
+    #[test]
+    fn test_normalize_empty_lists() {
+        let mut args = RawArgs {
+            syscalls: Some(vec![]),
+            pid_list: Some(vec![]),
+            executables: Some(vec![]),
+            comm_allow: Some(vec![]),
+            comm_deny: Some(vec![]),
+            block_paths: Some(vec![]),
+            ..Default::default()
+        };
+        let cleared = normalize_empty_lists(&mut args);
+        assert_eq!(
+            cleared,
+            [
+                "syscalls",
+                "pid_list",
+                "executables",
+                "comm_allow",
+                "comm_deny",
+                "block_paths"
+            ]
+        );
+        assert_eq!(args, RawArgs::default());
+        // syscalls: [] no longer disables the default execve monitor
+        assert!(should_run_default_execve_monitor(
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            args.syscalls.is_some()
+        ));
+
+        // non-empty lists (even with an empty entry, rejected later) are kept
+        let mut args = RawArgs {
+            syscalls: Some(vec!["open".to_string()]),
+            comm_deny: Some(vec![String::new()]),
+            pid_list: Some(vec![1]),
+            ..Default::default()
+        };
+        assert!(normalize_empty_lists(&mut args).is_empty());
+        assert_eq!(args.comm_deny, Some(vec![String::new()]));
+        assert!(
+            validate_no_empty_entries("--comm-deny", args.comm_deny.as_ref().unwrap()).is_err()
+        );
+    }
+
+    #[test]
+    fn test_empty_lists_from_config_file() {
+        let config: ConfigArgs =
+            yaml_serde::from_str("syscalls: []\ncomm_allow: []\npid_list: []\n").unwrap();
+        let mut args: RawArgs = config.into();
+        normalize_empty_lists(&mut args);
+        assert_eq!(args.syscalls, None);
+        assert_eq!(args.pid_list, None);
+        assert!(validate_system_wide_allow(&args).is_ok());
+        assert!(blocking_options_without_syscalls(&args).is_empty());
+    }
+
+    // ---- --allow-system-wide and blocking options ----
+
+    fn strings(items: &[&str]) -> Option<Vec<String>> {
+        Some(items.iter().map(|s| s.to_string()).collect())
+    }
+
+    #[test]
+    fn test_validate_system_wide_allow_table() {
+        let base = RawArgs {
+            syscalls: strings(&["execve"]),
+            comm_allow: strings(&["bash"]),
+            ..Default::default()
+        };
+        let err = validate_system_wide_allow(&base).unwrap_err();
+        assert!(err.contains("pass --allow-system-wide to confirm"), "{err}");
+
+        let with_cgroup = RawArgs {
+            cgroup: Some(PathBuf::from("/sys/fs/cgroup/job.slice")),
+            ..base.clone()
+        };
+        assert!(validate_system_wide_allow(&with_cgroup).is_ok());
+
+        let confirmed = RawArgs {
+            allow_system_wide: true,
+            ..base.clone()
+        };
+        assert!(validate_system_wide_allow(&confirmed).is_ok());
+
+        let deny = RawArgs {
+            syscalls: strings(&["execve"]),
+            comm_deny: strings(&["nc"]),
+            ..Default::default()
+        };
+        assert!(validate_system_wide_allow(&deny).is_ok());
+
+        // an allow list without --syscalls has no effect, so it isn't refused here
+        // (blocking_options_without_syscalls warns about it instead)
+        let no_syscalls = RawArgs {
+            syscalls: None,
+            ..base.clone()
+        };
+        assert!(validate_system_wide_allow(&no_syscalls).is_ok());
+        assert_eq!(
+            blocking_options_without_syscalls(&no_syscalls),
+            ["--comm-allow"]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_allow_system_wide_merge_is_or() {
+        for (cli, config) in [(false, false), (true, false), (false, true), (true, true)] {
+            let cli_args = RawArgs {
+                allow_system_wide: cli,
+                ..Default::default()
+            };
+            let config_args = ConfigArgs {
+                allow_system_wide: config,
+                ..Default::default()
+            };
+            let merged = merge_args(cli_args, config_args).await;
+            assert_eq!(merged.allow_system_wide, cli || config, "{cli} {config}");
+        }
+        let from_config: RawArgs = ConfigArgs {
+            allow_system_wide: true,
+            ..Default::default()
+        }
+        .into();
+        assert!(from_config.allow_system_wide);
+    }
+
+    #[test]
+    fn test_each_blocking_option_without_syscalls_warns() {
+        let cases: [(RawArgs, &str); 3] = [
+            (
+                RawArgs {
+                    allow_system_wide: true,
+                    ..Default::default()
+                },
+                "--allow-system-wide",
+            ),
+            (
+                RawArgs {
+                    block_paths: strings(&["/etc/shadow"]),
+                    ..Default::default()
+                },
+                "--block-paths",
+            ),
+            (
+                RawArgs {
+                    comm_allow: strings(&["bash"]),
+                    ..Default::default()
+                },
+                "--comm-allow",
+            ),
+        ];
+        for (args, option) in cases {
+            assert_eq!(blocking_options_without_syscalls(&args), [option]);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cli_overrides_config_provenance() {
+        let cli = RawArgs {
+            block_paths: strings(&["/cli"]),
+            comm_allow: strings(&["cli_allow"]),
+            comm_deny: strings(&["cli_deny"]),
+            cgroup: Some(PathBuf::from("/sys/fs/cgroup/cli")),
+            syscalls: strings(&["execve"]),
+            output: Some(OutputCommand::Output {
+                file: None,
+                http: None,
+                syslog: Some(Some("cli.example.com:514/tcp".to_string())),
+            }),
+            ..Default::default()
+        };
+        let config = ConfigArgs {
+            block_paths: strings(&["/config"]),
+            comm_allow: strings(&["cfg_allow"]),
+            comm_deny: strings(&["cfg_deny"]),
+            cgroup: Some(PathBuf::from("/sys/fs/cgroup/config")),
+            syscalls: strings(&["open"]),
+            output: Some(vec![OutputConfig::Syslog {
+                syslog: Some(Some("cfg.example.com:514/udp".to_string())),
+            }]),
+            ..Default::default()
+        };
+        let provenance = merge_provenance(&cli, &config);
+        for field in [
+            "block_paths",
+            "comm_allow",
+            "comm_deny",
+            "cgroup",
+            "syscalls",
+        ] {
+            assert!(
+                provenance.contains(&format!("{field}=cli")),
+                "{field}: {provenance:?}"
+            );
+        }
+        let merged = merge_args(cli, config).await;
+        assert_eq!(merged.block_paths, strings(&["/cli"]));
+        assert_eq!(merged.comm_allow, strings(&["cli_allow"]));
+        assert_eq!(merged.comm_deny, strings(&["cli_deny"]));
+        assert_eq!(merged.cgroup, Some(PathBuf::from("/sys/fs/cgroup/cli")));
+        assert_eq!(merged.syscalls, strings(&["execve"]));
+        match merged.output {
+            Some(OutputCommand::Output { syslog, .. }) => {
+                assert_eq!(syslog, Some(Some("cli.example.com:514/tcp".to_string())))
+            }
+            None => panic!("output lost in merge"),
+        }
+
+        // config-only values are reported as such
+        let config_only = ConfigArgs {
+            cgroup: Some(PathBuf::from("/sys/fs/cgroup/config")),
+            ..Default::default()
+        };
+        assert_eq!(
+            merge_provenance(&RawArgs::default(), &config_only),
+            ["cgroup=config"]
+        );
+    }
+
+    // ---- kernel ring-buffer drop reports ----
+
+    #[test]
+    fn test_ring_drop_deltas() {
+        let mut previous = [0u64; DROP_COUNTERS as usize];
+        assert!(ring_drop_deltas(&mut previous, [0; DROP_COUNTERS as usize]).is_empty());
+
+        let mut totals = [0u64; DROP_COUNTERS as usize];
+        totals[0] = 3;
+        totals[3] = 5;
+        assert_eq!(
+            ring_drop_deltas(&mut previous, totals),
+            [(DROP_NAMES[0], 3), (DROP_NAMES[3], 5)]
+        );
+        // unchanged totals: nothing new
+        assert!(ring_drop_deltas(&mut previous, totals).is_empty());
+
+        // wraparound: u64::MAX -> 1 is 2 new drops
+        let mut previous = [0u64; DROP_COUNTERS as usize];
+        previous[1] = u64::MAX;
+        let mut totals = previous;
+        totals[1] = 1;
+        assert_eq!(
+            ring_drop_deltas(&mut previous, totals),
+            [(DROP_NAMES[1], 2)]
+        );
+
+        // order follows DROP_NAMES whatever the size of each delta
+        let mut previous = [0u64; DROP_COUNTERS as usize];
+        let totals: [u64; DROP_COUNTERS as usize] =
+            std::array::from_fn(|i| (DROP_COUNTERS as u64 - i as u64) * 10);
+        let names: Vec<&str> = ring_drop_deltas(&mut previous, totals)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(names, DROP_NAMES);
+    }
+
+    #[test]
+    fn test_ring_drops_report_formats() {
+        let deltas = [("execve", 3u64), ("zsh zle", 1)];
+        let json = ring_drops_report("node1", true, &deltas, "ts");
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["ring_dropped"]["execve"], 3);
+        assert_eq!(value["ring_dropped"]["zsh zle"], 1);
+        assert!(
+            value["warning"]
+                .as_str()
+                .unwrap()
+                .contains("ring buffer full")
+        );
+        assert_eq!(value["hostname"], "node1");
+
+        let text = ring_drops_report("node1", false, &deltas, "ts");
+        assert!(text.contains("execve: 3"), "{text}");
+        assert!(text.contains("zsh zle: 1"), "{text}");
+    }
+
+    // ---- username cache boundaries ----
+
+    fn real_cache() -> UsernameCache {
+        UsernameCache::new(
+            USERNAME_CACHE_MAX_ENTRIES,
+            USERNAME_CACHE_TTL,
+            USERNAME_CACHE_NEGATIVE_TTL,
+            USERNAME_CACHE_SWEEP_INTERVAL,
+        )
+    }
+
+    #[test]
+    fn test_username_cache_size_boundary() {
+        let mut cache = real_cache();
+        let start = Instant::now();
+        let max = USERNAME_CACHE_MAX_ENTRIES as u32;
+        for uid in 0..max {
+            cache.insert(
+                uid,
+                Some(format!("u{uid}")),
+                start + Duration::from_millis(uid as u64),
+            );
+        }
+        assert_eq!(cache.len(), USERNAME_CACHE_MAX_ENTRIES);
+        let now = start + Duration::from_secs(5);
+        assert!(cache.get(0, now).is_some(), "all {max} entries fit");
+
+        // re-inserting an existing UID while full evicts nothing
+        cache.insert(5, Some("renamed".to_string()), now);
+        assert_eq!(cache.len(), USERNAME_CACHE_MAX_ENTRIES);
+        assert!(cache.get(0, now).is_some());
+        assert_eq!(cache.get(5, now), Some(Some("renamed".to_string())));
+
+        // one more UID evicts exactly the oldest entry
+        cache.insert(max, None, now);
+        assert_eq!(cache.len(), USERNAME_CACHE_MAX_ENTRIES);
+        assert_eq!(cache.get(0, now), None);
+        assert!(cache.get(1, now).is_some());
+        assert_eq!(cache.get(max, now), Some(None));
+    }
+
+    #[test]
+    fn test_username_cache_ttl_boundaries() {
+        let mut cache = real_cache();
+        let t0 = Instant::now();
+        cache.insert(1, Some("alice".to_string()), t0);
+        cache.insert(2, None, t0);
+        let at = |secs| t0 + Duration::from_secs(secs);
+
+        assert_eq!(USERNAME_CACHE_TTL, Duration::from_secs(300));
+        assert_eq!(cache.get(1, at(299)), Some(Some("alice".to_string())));
+        assert_eq!(cache.get(1, at(300)), None);
+
+        assert_eq!(USERNAME_CACHE_NEGATIVE_TTL, Duration::from_secs(30));
+        assert_eq!(cache.get(2, at(29)), Some(None));
+        assert_eq!(cache.get(2, at(30)), None);
+    }
+
+    // ---- task supervision ----
+
+    #[tokio::test]
+    async fn test_first_finished_returns_first_finished_task() {
+        let mut tasks: Vec<(&'static str, tokio::task::JoinHandle<()>)> = vec![
+            ("slow", tokio::spawn(std::future::pending::<()>())),
+            (
+                "fast",
+                tokio::spawn(async {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }),
+            ),
+            (
+                "slower",
+                tokio::spawn(async {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                }),
+            ),
+        ];
+        let (index, result) =
+            tokio::time::timeout(Duration::from_secs(5), crate::first_finished(&mut tasks))
+                .await
+                .unwrap();
+        assert_eq!(tasks[index].0, "fast");
+        assert!(result.is_ok());
+
+        // a panicking task is reported as an error
+        let mut tasks: Vec<(&'static str, tokio::task::JoinHandle<()>)> = vec![
+            ("pending", tokio::spawn(std::future::pending::<()>())),
+            ("panics", tokio::spawn(async { panic!("boom") })),
+        ];
+        let (index, result) = crate::first_finished(&mut tasks).await;
+        assert_eq!(tasks[index].0, "panics");
+        assert!(result.unwrap_err().is_panic());
+        for (_, task) in &tasks {
+            task.abort();
+        }
+    }
+}
+
+// =====================================================================================
+// Monitor review fixes: first CPU sample, kernel threads, fault baselines, net-wait
+// pruning mid-scan, io inode availability, per-interval UDP flag, socket reset on pid
+// reuse, GPU field mapping, taskstats/delayacct handling, and real-/proc scans on a
+// multi-threaded runtime (block_in_place panics on a current_thread one).
+// =====================================================================================
+#[cfg(test)]
+mod monitor_review_tests {
+    use std::{
+        collections::{HashMap, HashSet},
+        net::{IpAddr, Ipv4Addr},
+        sync::{Arc, Mutex},
+    };
+
+    use linux_taskstats::TaskStats;
+    use nvml_wrapper::{
+        error::NvmlError,
+        struct_wrappers::device::{MemoryInfo, ProcessUtilizationSample, Utilization},
+        structs::device::UtilizationInfo,
+    };
+    use panhandle_common::{NetStats, NetWaitEvent, SocketStatsEvent};
+
+    use crate::{
+        monitor_cpu_usage::*, monitor_gpu_usage::*, monitor_io_usage::*, monitor_network_usage::*,
+        monitor_process_bounds::*, procfs_helpers::*,
+    };
+
+    fn own_pid_list() -> Option<Vec<u32>> {
+        Some(vec![std::process::id()])
+    }
+
+    // --- cpu: the first sample has no baseline and isn't reported ---
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cpu_first_poll_reports_nothing_then_samples() {
+        let (hostname, addr, url) = (
+            Arc::new("h".to_string()),
+            Arc::new(String::new()),
+            Arc::new(String::new()),
+        );
+        let (mut busy, mut times, mut stats, mut sampled_at) =
+            (None, HashMap::new(), HashMap::new(), None);
+        let pid = std::process::id();
+        for poll in 0..2 {
+            monitor_cpu_usage(
+                &own_pid_list(),
+                &false,
+                &false,
+                &false,
+                &false,
+                &hostname,
+                &addr,
+                &url,
+                &false,
+                &mut busy,
+                &mut times,
+                &mut stats,
+                &mut sampled_at,
+                1,
+            )
+            .await
+            .unwrap();
+            assert!(busy.is_some() && sampled_at.is_some());
+            // the first poll only records the baseline; the second folds in a sample
+            assert_eq!(stats[&pid].sample_count, poll);
+        }
+    }
+
+    // --- kernel thread filter ---
+
+    #[test]
+    fn kernel_threads_are_recognised() {
+        assert!(is_kernel_thread(2, 0, 0), "kthreadd");
+        assert!(is_kernel_thread(100, 2, 0), "child of kthreadd");
+        assert!(is_kernel_thread(100, 1, PF_KTHREAD));
+        assert!(!is_kernel_thread(100, 1, 0));
+        assert!(!is_kernel_thread(1, 0, 0), "init isn't a kernel thread");
+
+        let me = procfs::process::Process::myself().unwrap().stat().unwrap();
+        assert!(!stat_is_kernel_thread(&me));
+        if let Ok(kthreadd) = procfs::process::Process::new(2).and_then(|p| p.stat()) {
+            assert!(stat_is_kernel_thread(&kthreadd));
+        }
+    }
+
+    #[test]
+    fn process_scan_lists_ourselves() {
+        let mut visited = HashSet::new();
+        let listed = for_each_process(|pid, _| {
+            visited.insert(pid);
+        })
+        .unwrap();
+        let pid = std::process::id();
+        assert!(listed.contains(&pid) && visited.contains(&pid));
+
+        // with a filter, only the listed pids are opened, and the filter is returned
+        let filter = [pid, u32::MAX];
+        let mut visited = Vec::new();
+        let listed = for_each_target_process(Some(&filter), |pid, _| visited.push(pid)).unwrap();
+        assert_eq!(visited, vec![pid]);
+        assert_eq!(listed, HashSet::from(filter));
+    }
+
+    // --- major faults: per-interval deltas, first-sight baseline, new processes ---
+
+    #[test]
+    fn faults_first_sight_is_a_baseline_unless_process_is_new() {
+        let mut state = FaultMonitorState::default();
+        let old = ProcKey::new(10, 50);
+        state.begin_poll(Some(1000));
+        // first poll: even a huge lifetime count is only a baseline
+        assert_eq!(state.observe(old, 9000, 7, 1), (0, 0));
+
+        state.begin_poll(Some(2000));
+        assert_eq!(
+            state.observe(old, 9100, 7, 2),
+            (100, 0),
+            "delta, not lifetime"
+        );
+        // first seen now but started before the previous poll: baseline only
+        assert_eq!(state.observe(ProcKey::new(11, 900), 500, 0, 2), (0, 0));
+        // started since the previous poll: all its faults happened this interval
+        assert_eq!(state.observe(ProcKey::new(12, 1000), 300, 4, 2), (300, 4));
+        assert_eq!(state.observe(ProcKey::new(13, 1500), 60, 0, 2), (60, 0));
+
+        state.begin_poll(Some(3000));
+        assert_eq!(state.observe(ProcKey::new(12, 1000), 300, 4, 3), (0, 0));
+    }
+
+    // --- bounds: net-wait pruning only drops entries that existed before the scan ---
+
+    #[test]
+    fn prune_net_wait_keeps_pids_added_mid_scan() {
+        let net_wait: SharedNetWaitMap = Arc::new(Mutex::new(HashMap::new()));
+        apply_net_wait_events(&net_wait, &[NetWaitEvent::new(1, 1_000_000)]);
+        apply_net_wait_events(&net_wait, &[NetWaitEvent::new(2, 1_000_000)]);
+        let existed: HashSet<u32> = net_wait.lock().unwrap().keys().copied().collect();
+
+        // pid 3 was born after readdir went past it, and recorded a wait mid-scan
+        apply_net_wait_events(&net_wait, &[NetWaitEvent::new(3, 1_000_000)]);
+        let scan = BoundsScan {
+            listed: HashSet::from([1]),
+            starttimes: HashMap::from([(1, 5)]),
+        };
+        let mut map = net_wait.lock().unwrap();
+        finish_bounds_scan(&mut map, Some(&scan), &existed, 1000);
+        let mut kept: Vec<u32> = map.keys().copied().collect();
+        kept.sort();
+        assert_eq!(kept, vec![1, 3], "pid 2 exited; pid 3 is new and kept");
+
+        // a listed pid whose stat couldn't be read keeps its totals
+        let scan = BoundsScan {
+            listed: HashSet::from([1, 3]),
+            starttimes: HashMap::new(),
+        };
+        let existed: HashSet<u32> = map.keys().copied().collect();
+        prune_net_wait(&mut map, &scan, &existed);
+        assert_eq!(map.len(), 2);
+    }
+
+    // --- io: reported by fd count / I/O, inodes unavailable without `ino:` ---
+
+    #[test]
+    fn io_skip_uses_fd_count_and_io() {
+        assert!(!io_entry_is_reported([0; 4], 0));
+        assert!(io_entry_is_reported([0; 4], 3), "open fds but no I/O yet");
+        assert!(io_entry_is_reported([0, 1, 0, 0], 0));
+    }
+
+    #[test]
+    fn io_unique_inodes_availability() {
+        assert_eq!(
+            unique_inodes_result(5, false, false, 0),
+            UniqueInodes::Unavailable,
+            "fds but no ino: line (kernel < 5.14)"
+        );
+        assert_eq!(
+            unique_inodes_result(0, false, false, 0),
+            UniqueInodes::Exact(0)
+        );
+        assert_eq!(
+            unique_inodes_result(4, true, false, 3),
+            UniqueInodes::Exact(3)
+        );
+        assert_eq!(
+            unique_inodes_result(4, true, true, 3),
+            UniqueInodes::AtLeast(3)
+        );
+        assert_eq!(UniqueInodes::Unavailable.to_string(), "n/a");
+        assert_eq!(UniqueInodes::AtLeast(7).to_string(), "7+");
+
+        let fmt = |inodes| {
+            let json = format_io_json(
+                false, 1, "x", None, None, None, None, None, 0, 0, 0, 0, 2, inodes,
+            );
+            let prose = format_io_prose(
+                false, 1, "x", None, None, None, None, None, 0, 0, 0, 0, 2, inodes,
+            );
+            (
+                serde_json::from_str::<serde_json::Value>(&json).unwrap(),
+                prose,
+            )
+        };
+        let (json, prose) = fmt(UniqueInodes::Unavailable);
+        assert!(json.get("Unique_Inodes").is_none());
+        assert!(prose.ends_with("Unique Inodes: n/a"));
+        let (json, _) = fmt(UniqueInodes::AtLeast(4096));
+        assert_eq!(json["Unique_Inodes"], 4096);
+        assert_eq!(json["Unique_Inodes_Lower_Bound"], true);
+        let (json, _) = fmt(UniqueInodes::Exact(2));
+        assert_eq!(json["Unique_Inodes"], 2);
+        assert!(json.get("Unique_Inodes_Lower_Bound").is_none());
+    }
+
+    #[test]
+    fn io_inode_count_is_capped_and_cached() {
+        let pid = std::process::id() as i32;
+        let _files: Vec<_> = (0..3).map(|_| tempfile::tempfile().unwrap()).collect();
+        assert!(count_fds(pid) >= 3);
+        match count_unique_inodes(pid, 1) {
+            UniqueInodes::AtLeast(n) => assert!(n <= 1),
+            UniqueInodes::Unavailable => {}
+            other => panic!("expected a lower bound, got {:?}", other),
+        }
+
+        let mut state = IoMonitorState::default();
+        let key = ProcKey::new(1, 1);
+        let counts = std::cell::Cell::new(0);
+        let count = || {
+            counts.set(counts.get() + 1);
+            UniqueInodes::Exact(5)
+        };
+        state.inodes(key, 5, 1, count);
+        state.inodes(key, 5, 2, count);
+        assert_eq!(counts.get(), 1, "unchanged fd count isn't recounted");
+        state.inodes(key, 6, 3, count);
+        assert_eq!(counts.get(), 2, "a changed fd count is recounted");
+        for seq in 4..4 + INODE_RECOUNT_POLLS as u64 {
+            state.inodes(key, 6, seq, count);
+        }
+        assert_eq!(counts.get(), 3, "recounted every INODE_RECOUNT_POLLS polls");
+        state.finish_scan(Some(&HashSet::new()), 100);
+        assert!(state.is_empty());
+    }
+
+    // --- network: UDP socket count across polls, socket reset on pid reuse, wildcard binds ---
+
+    #[test]
+    fn udp_count_persists_across_reports() {
+        let net_stats: SharedNetStats = Arc::new(Mutex::new(HashMap::new()));
+        let mut e = SocketStatsEvent::new(5);
+        e.udp_sockets_delta = 1;
+        apply_socket_stats_event(&net_stats, &e);
+        apply_socket_stats_event(&net_stats, &e);
+        assert_eq!(snapshot_net_stats(&net_stats)[0].1.udp_sockets, 2);
+        // a poll doesn't reset it: the sockets are still open
+        assert_eq!(snapshot_net_stats(&net_stats)[0].1.udp_sockets, 2);
+        e.udp_sockets_delta = -1;
+        apply_socket_stats_event(&net_stats, &e);
+        assert_eq!(snapshot_net_stats(&net_stats)[0].1.udp_sockets, 1);
+    }
+
+    #[test]
+    fn pid_reuse_socket_reset_keeps_new_deltas() {
+        let net_stats: SharedNetStats = Arc::new(Mutex::new(HashMap::new()));
+        let mut e = SocketStatsEvent::new(9);
+        e.bytes_sent_delta = 1000;
+        e.tcp_established_delta = 2;
+        apply_socket_stats_event(&net_stats, &e);
+        let (_, old) = snapshot_net_stats(&net_stats)[0];
+
+        // the new holder of pid 9 sends 50 bytes before the reset runs
+        let mut e = SocketStatsEvent::new(9);
+        e.bytes_sent_delta = 50;
+        e.tcp_established_delta = 1;
+        apply_socket_stats_event(&net_stats, &e);
+
+        let mut map = net_stats.lock().unwrap();
+        subtract_net_snapshot(map.get_mut(&9).unwrap(), &old);
+        assert_eq!(map[&9].bytes_sent, 50);
+        assert_eq!(map[&9].tcp_established, 1);
+        let mut zero = NetStats::default();
+        subtract_net_snapshot(&mut zero, &old);
+        assert_eq!(zero.bytes_sent, 0, "saturates");
+    }
+
+    #[test]
+    fn wildcard_bound_sockets_report_any_interface() {
+        let table: SocketTable = HashMap::from([
+            (1, IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+            (2, IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        ]);
+        let any = Some(("any".to_string(), "*".to_string()));
+        assert_eq!(match_owned_sockets(&[1], &table, &[]), any);
+        assert_eq!(match_owned_sockets(&[2, 1], &table, &[]), any);
+        assert_eq!(match_owned_sockets(&[2], &table, &[]), None);
+        assert_eq!(ANY_INTERFACE, ("any", "*"));
+    }
+
+    // --- tracking cap boundaries ---
+
+    #[test]
+    fn tracking_cap_boundaries() {
+        assert_eq!(tracking_cap_for(None), DEFAULT_TRACKING_CAP);
+        assert_eq!(tracking_cap_for(Some(0)), DEFAULT_TRACKING_CAP);
+        assert_eq!(tracking_cap_for(Some(32_768)), 65_536);
+        assert_eq!(tracking_cap_for(Some(524_288)), 1 << 20);
+        assert_eq!(tracking_cap_for(Some(524_289)), MAX_TRACKING_CAP);
+        assert_eq!(MAX_TRACKING_CAP, 1 << 20);
+    }
+
+    // --- GPU: each NVML field fails independently ---
+
+    fn sample(pid: u32, sm: u32) -> ProcessUtilizationSample {
+        ProcessUtilizationSample {
+            pid,
+            timestamp: 0,
+            sm_util: sm,
+            mem_util: 2,
+            enc_util: 0,
+            dec_util: 0,
+        }
+    }
+
+    #[test]
+    fn gpu_mapping_zeroes_unsupported_and_missing_fields() {
+        // an A100-like GPU: no NVENC/NVDEC, idle (no processes)
+        let reading = GpuReading {
+            uuid: Ok("GPU-abc".into()),
+            utilization: Ok(Utilization {
+                gpu: 40,
+                memory: 30,
+            }),
+            memory: Ok(MemoryInfo {
+                free: 0,
+                total: 0,
+                used: 2048 * 1024 * 1024,
+            }),
+            encoder: Err(NvmlError::NotSupported),
+            decoder: Err(NvmlError::NotSupported),
+            temperature: Ok(55),
+            processes: Err(NvmlError::NotFound),
+        };
+        let s = map_gpu_reading(0, reading);
+        assert_eq!(s.uuid, "GPU-abc");
+        assert_eq!((s.gpu_percent, s.vram_percent, s.vram_mb), (40, 30, 2048));
+        assert_eq!((s.encoder_percent, s.decoder_percent), (0, 0));
+        assert_eq!(s.temperature, Some(55));
+        assert!(s.processes.is_empty());
+
+        // everything failing still gives a report, keyed by index
+        let reading = GpuReading {
+            uuid: Err(NvmlError::NotSupported),
+            utilization: Err(NvmlError::NotSupported),
+            memory: Err(NvmlError::NotFound),
+            encoder: Ok(UtilizationInfo {
+                utilization: 12,
+                sampling_period: 0,
+            }),
+            decoder: Err(NvmlError::Unknown),
+            temperature: Err(NvmlError::NotSupported),
+            processes: Ok(vec![sample(7, 10), sample(8, 1), sample(7, 30)]),
+        };
+        let s = map_gpu_reading(3, reading);
+        assert_eq!(s.uuid, "3");
+        assert_eq!((s.gpu_percent, s.vram_mb, s.encoder_percent), (0, 0, 12));
+        assert_eq!(s.processes.len(), 2, "deduped by pid");
+        assert_eq!(
+            (s.processes[0].pid, s.processes[0].sm),
+            (7, 20),
+            "averaged over the interval's samples"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn gpu_monitor_runs_with_or_without_a_driver() {
+        let mut monitor = GpuMonitor::new();
+        let s = Arc::new(String::new());
+        monitor_gpu_usage(
+            &mut monitor,
+            &false,
+            &false,
+            &false,
+            &false,
+            &false,
+            &s,
+            &s,
+            &s,
+            &own_pid_list(),
+        )
+        .await
+        .unwrap();
+    }
+
+    // --- bounds: taskstats failures and delay accounting off ---
+
+    #[test]
+    fn taskstats_panics_and_errors_are_contained() {
+        let panicked = guarded_taskstats_query(|| -> Result<TaskStats, linux_taskstats::Error> {
+            panic!("copy_from_slice: source slice length does not match")
+        });
+        assert!(matches!(panicked, TaskstatsQuery::Panicked));
+        let failed = guarded_taskstats_query(|| Err(linux_taskstats::Error::NoFamilyId));
+        assert!(matches!(failed, TaskstatsQuery::Failed));
+    }
+
+    #[test]
+    fn taskstats_disabled_when_every_first_poll_query_fails() {
+        let fresh = || BoundMonitorState {
+            delayacct: true,
+            taskstats_disabled: false,
+            taskstats_checked: false,
+            taskstats_permanently_disabled: false,
+            polls_until_reprobe: 0,
+        };
+        let mut state = fresh();
+        state.finish_taskstats_check(0, 0);
+        assert_eq!(
+            state.fields(),
+            BoundFields::All,
+            "no queries yet: undecided"
+        );
+        state.finish_taskstats_check(10, 0);
+        assert_eq!(state.fields(), BoundFields::NetworkOnly);
+
+        let mut state = fresh();
+        state.finish_taskstats_check(10, 1);
+        assert_eq!(state.fields(), BoundFields::All);
+        // only the first poll decides
+        state.finish_taskstats_check(10, 0);
+        assert_eq!(state.fields(), BoundFields::All);
+
+        let mut state = fresh();
+        state.delayacct = false;
+        assert_eq!(state.fields(), BoundFields::NoDelayacct);
+        state.disable_taskstats();
+        assert_eq!(state.fields(), BoundFields::NetworkOnly);
+    }
+
+    #[test]
+    fn delayacct_sysctl_parsing() {
+        assert!(!parse_task_delayacct(Some("0\n".into())));
+        assert!(parse_task_delayacct(Some("1\n".into())));
+        assert!(parse_task_delayacct(None), "no sysctl: always on");
+    }
+
+    #[test]
+    fn delayacct_off_formatting() {
+        let values = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let prose = format_bound_prose(BoundFields::NoDelayacct, false, 1, "x", None, None, values);
+        assert_eq!(
+            prose,
+            "Type: bound, PID: 1, Comm: x, CPU Wait Count: 1, CPU Wait Time MS: 2, \
+            Voluntary Ctx Switches: 3, Nonvoluntary Ctx Switches: 4, \
+            BlkIO Wait Count: n/a, BlkIO Wait Time MS: n/a, \
+            Swapin Wait Count: n/a, Swapin Wait Time MS: n/a, \
+            Page Wait Count: n/a, Page Wait Time MS: n/a, \
+            Network Wait Count: 11, Network Wait Time MS: 12"
+        );
+        let json: serde_json::Value = serde_json::from_str(&format_bound_json(
+            BoundFields::NoDelayacct,
+            false,
+            1,
+            "x",
+            None,
+            None,
+            values,
+        ))
+        .unwrap();
+        for key in ["BlkIO_Wait_Count", "Swapin_Wait_Time_MS", "Page_Wait_Count"] {
+            assert!(json.get(key).is_none(), "{} omitted", key);
+        }
+        assert_eq!(json["CPU_Wait_Count"], 1);
+        assert_eq!(json["Network_Wait_Time_MS"], 12);
+
+        let json: serde_json::Value = serde_json::from_str(&format_bound_json(
+            BoundFields::NetworkOnly,
+            false,
+            1,
+            "x",
+            None,
+            None,
+            values,
+        ))
+        .unwrap();
+        assert!(json.get("CPU_Wait_Count").is_none());
+        assert_eq!(json["Network_Wait_Count"], 11);
+    }
+
+    // --- real /proc scans on a multi-threaded runtime ---
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn proc_scanning_monitors_run_on_multi_thread_runtime() {
+        let s = Arc::new(String::new());
+        let client = reqwest::Client::new();
+        let mine = own_pid_list();
+        for pid_list in [&mine, &None] {
+            let mut io_monitor = IoMonitor::new(std::time::Duration::from_secs(1));
+            monitor_io_usage(
+                &false,
+                &false,
+                &false,
+                &false,
+                &false,
+                &s,
+                &s,
+                &s,
+                pid_list,
+                &mut io_monitor,
+            )
+            .await
+            .unwrap();
+            if pid_list.is_some() {
+                assert!(
+                    !io_monitor.state().unwrap().is_empty(),
+                    "our own process has open fds"
+                );
+            }
+            get_major_faults(
+                u64::MAX,
+                &false,
+                &false,
+                &false,
+                &false,
+                &s,
+                &s,
+                &s,
+                &false,
+                pid_list,
+            )
+            .await;
+            get_all_memory_usage(&false, &false, &false, &false, &s, &s, &s, &false, pid_list)
+                .await;
+        }
+
+        // bounds needs the taskstats netlink family; without privileges it reports
+        // network waits only (or nothing), but it mustn't panic
+        let net_wait: SharedNetWaitMap = Arc::new(Mutex::new(HashMap::new()));
+        let mut state = BoundMonitorState::new();
+        monitor_process_bounds(
+            &false, &false, &false, &false, &s, &s, &s, &false, &net_wait, &mine, &mut state,
+        )
+        .await;
+
+        let net_stats: SharedNetStats = Arc::new(Mutex::new(HashMap::new()));
+        let mut e = SocketStatsEvent::new(std::process::id());
+        e.bytes_sent_delta = 1;
+        e.udp_sockets_delta = 1;
+        apply_socket_stats_event(&net_stats, &e);
+        monitor_network_usage(
+            &net_stats, &false, &false, &false, &false, &false, &s, &s, &s, &client, &mine,
+        )
+        .await
+        .unwrap();
+        let map = net_stats.lock().unwrap();
+        assert_eq!(
+            map[&std::process::id()].udp_sockets,
+            1,
+            "an open socket's count survives the poll"
+        );
+    }
+}
+
+#[cfg(test)]
+mod supervision_tests {
+    use crate::exit_when_monitor_stops;
+
+    // a stopped monitor ends panhandle, unless exiting would also lift LSM blocking
+    #[test]
+    fn monitor_stop_exits_only_without_blocking() {
+        assert!(exit_when_monitor_stops(false));
+        assert!(!exit_when_monitor_stops(true));
+    }
+}
+
+// =====================================================================================
+// Round 3: monitor and output/config review fixes
+// =====================================================================================
+#[cfg(test)]
+mod round3_review_tests {
+    use std::{
+        collections::HashMap,
+        io::Write,
+        net::{IpAddr, Ipv4Addr},
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
+    use nvml_wrapper::{error::NvmlError, struct_wrappers::device::ProcessUtilizationSample};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use crate::{
+        helpers::*, input_configs::*, monitor_cpu_usage::*, monitor_gpu_usage::*,
+        monitor_io_usage::*, monitor_network_usage::*, monitor_process_bounds::*,
+    };
+    use panhandle::error::PanhandleError;
+    use panhandle::procfs_helpers::ProcKey;
+
+    // ---- O1: log text is not interpreted as colour markup ----
+
+    #[derive(Clone, Default)]
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn log_markup_like_text_is_written_unchanged() {
+        use log::Log;
+        let buf = SharedBuf::default();
+        let logger = simplelog::WriteLogger::new(
+            log::LevelFilter::Info,
+            simplelog::Config::default(),
+            buf.clone(),
+        );
+        let message = "argv: <red>rm</red> <hidden>secret</hidden> <bold>";
+        logger.log(
+            &log::Record::builder()
+                .level(log::Level::Info)
+                .args(format_args!("{}", message))
+                .build(),
+        );
+        logger.flush();
+        let written = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(written.contains(message), "{written:?}");
+    }
+
+    // ---- M1: separate event and report lanes ----
+
+    struct Recording {
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl OutputDelivery for Recording {
+        async fn deliver(&mut self, message: &str) -> bool {
+            self.seen.lock().unwrap().push(message.to_string());
+            true
+        }
+    }
+
+    struct Stalled;
+
+    impl OutputDelivery for Stalled {
+        async fn deliver(&mut self, _message: &str) -> bool {
+            std::future::pending::<()>().await;
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_events_are_sent_before_queued_reports() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (queue, worker) = spawn_output_worker_with(
+            Recording { seen: seen.clone() },
+            Arc::new("node1".to_string()),
+            false,
+            16,
+            Duration::from_secs(5),
+        );
+        // the current-thread runtime doesn't run the worker until this test yields
+        for i in 0..3 {
+            assert!(queue.push_report(format!("report {i}")).await);
+        }
+        for i in 0..3 {
+            assert!(queue.push(format!("event {i}")));
+        }
+        assert_eq!((queue.queued_events(), queue.queued_reports()), (3, 3));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        worker.request_shutdown();
+        worker.join.await.unwrap();
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            [
+                "event 0", "event 1", "event 2", "report 0", "report 1", "report 2"
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_report_lane_waits_then_drops_and_counts_separately() {
+        let (queue, worker) = spawn_output_worker_with(
+            Stalled,
+            Arc::new("node1".to_string()),
+            false,
+            2,
+            Duration::from_secs(1),
+        );
+        assert!(queue.push_report("r0".to_string()).await);
+        // r0 is taken by the worker (and stalls there); two more fill the lane
+        tokio::task::yield_now().await;
+        assert!(queue.push_report("r1".to_string()).await);
+        assert!(queue.push_report("r2".to_string()).await);
+        let start = tokio::time::Instant::now();
+        assert!(!queue.push_report("r3".to_string()).await);
+        assert!(start.elapsed() >= REPORT_SEND_TIMEOUT, "waited for room");
+        // right after a timeout, reports don't wait again
+        let start = tokio::time::Instant::now();
+        assert!(!queue.push_report("r4".to_string()).await);
+        assert!(start.elapsed() < REPORT_SEND_TIMEOUT);
+        assert_eq!(queue.dropped_reports(), 2);
+        // the event lane is separate: still has room, nothing counted against it
+        assert!(queue.push("e0".to_string()));
+        assert_eq!(queue.dropped_events(), 0);
+        assert_eq!(queue.dropped(), 2);
+        worker.join.abort();
+    }
+
+    #[test]
+    fn queue_memory_is_bounded_by_both_byte_caps() {
+        const { assert!(REPORT_QUEUE_MAX_BYTES <= OUTPUT_QUEUE_MAX_BYTES) };
+        const { assert!(OUTPUT_QUEUE_MAX_BYTES + REPORT_QUEUE_MAX_BYTES <= 32 * 1024 * 1024) };
+        assert!(REPORT_SEND_TIMEOUT < Duration::from_secs(5));
+    }
+
+    // ---- M2/M3/M4/M11/M25: GPU ----
+
+    #[test]
+    fn gpu_process_lines_include_sm() {
+        let plain = format_gpu_prose(
+            false, 1, "train", None, None, None, None, 0, "GPU-a", 77, 10, 0, 0,
+        );
+        assert!(plain.contains("SM: 77%, VRAM: 10%"), "{plain}");
+        let json = format_gpu_process_json(
+            false, 1, "train", None, None, None, None, 0, "GPU-a", 77, 10, 0, 0,
+        );
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["SM_Percent"], 77);
+    }
+
+    #[test]
+    fn gpu_summary_has_index_and_uuid_and_omits_unknown_temperature() {
+        let json = format_gpu_summary_json(2, "GPU-x", 1, 2, 3, 4, 5, None);
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["GPU_ID"], "GPU-x");
+        assert_eq!(v["GPU_UUID"], "GPU-x");
+        assert_eq!(v["GPU_Index"], 2);
+        assert!(v.get("Temperature_C").is_none());
+        let plain = format_gpu_summary_prose("GPU-x", 1, 2, 3, 4, 5, None);
+        assert!(!plain.contains("Temperature"), "{plain}");
+        assert!(!plain.contains("0°C"));
+    }
+
+    fn sample(pid: u32, timestamp: u64) -> ProcessUtilizationSample {
+        ProcessUtilizationSample {
+            pid,
+            timestamp,
+            sm_util: 0,
+            mem_util: 0,
+            enc_util: 0,
+            dec_util: 0,
+        }
+    }
+
+    #[test]
+    fn gpu_last_seen_timestamp_advances() {
+        assert_eq!(newest_sample_timestamp(None, &Ok(vec![])), None);
+        assert_eq!(
+            newest_sample_timestamp(None, &Ok(vec![sample(1, 5), sample(2, 9)])),
+            Some(9)
+        );
+        assert_eq!(
+            newest_sample_timestamp(Some(12), &Ok(vec![sample(1, 5)])),
+            Some(12)
+        );
+        assert_eq!(
+            newest_sample_timestamp(Some(12), &Err(NvmlError::NotFound)),
+            Some(12)
+        );
+    }
+
+    #[test]
+    fn nvml_retry_and_reinit_classification() {
+        assert!(nvml_error_needs_reinit(&NvmlError::Uninitialized));
+        assert!(nvml_error_needs_reinit(&NvmlError::DriverNotLoaded));
+        assert!(nvml_error_needs_reinit(&NvmlError::GpuLost));
+        assert!(nvml_error_needs_reinit(&NvmlError::Unknown));
+        assert!(!nvml_error_needs_reinit(&NvmlError::NotSupported));
+        assert!(!nvml_error_needs_reinit(&NvmlError::NotFound));
+
+        let mut retry = NvmlRetry::default();
+        retry.restart();
+        let due: Vec<bool> = (0..NVML_RETRY_POLLS * 2).map(|_| retry.due()).collect();
+        assert_eq!(
+            due.iter().filter(|d| **d).count() as u32,
+            NVML_RETRY_POLLS + 1
+        );
+        assert!(due[NVML_RETRY_POLLS as usize - 1], "due on the 10th poll");
+        assert!(!due[..NVML_RETRY_POLLS as usize - 1].iter().any(|d| *d));
+    }
+
+    // ---- M6/M7: io watchdog, inode recount, staggered starts ----
+
+    #[test]
+    fn io_watchdog_is_at_least_thirty_seconds() {
+        assert_eq!(
+            io_scan_watchdog(Duration::from_secs(5)),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            io_scan_watchdog(Duration::from_secs(60)),
+            Duration::from_secs(60)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn io_monitor_scans_own_process_through_its_handle() {
+        let s = Arc::new(String::new());
+        let mut monitor = IoMonitor::new(Duration::from_secs(1));
+        monitor_io_usage(
+            &false,
+            &false,
+            &false,
+            &false,
+            &false,
+            &s,
+            &s,
+            &s,
+            &Some(vec![std::process::id()]),
+            &mut monitor,
+        )
+        .await
+        .unwrap();
+        assert!(!monitor.is_stalled());
+        assert_eq!(monitor.state().unwrap().len(), 1);
+        let proc = procfs::process::Process::myself().unwrap();
+        assert!(!matches!(
+            count_process_unique_inodes(&proc, MAX_FDINFO_READS),
+            UniqueInodes::Exact(0)
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stalled_io_scan_skips_polls_until_it_finishes() {
+        async fn poll(monitor: &mut IoMonitor) {
+            let s = Arc::new(String::new());
+            monitor_io_usage(
+                &false,
+                &false,
+                &false,
+                &false,
+                &false,
+                &s,
+                &s,
+                &s,
+                &Some(vec![std::process::id()]),
+                monitor,
+            )
+            .await
+            .unwrap();
+        }
+        // a zero watchdog: a scan that doesn't finish immediately counts as stalled
+        let mut monitor = IoMonitor::with_watchdog(Duration::ZERO);
+        poll(&mut monitor).await;
+        if !monitor.is_stalled() {
+            return; // the scan beat the zero timeout; nothing to check
+        }
+        assert!(
+            monitor.state().is_none(),
+            "the stalled scan holds the cache"
+        );
+        // a poll while it's still running is skipped, not overlapped
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        // after it finished, the next poll takes the cache back before scanning again
+        poll(&mut monitor).await;
+        assert!(monitor.is_stalled() || monitor.state().is_some());
+    }
+
+    #[test]
+    fn monitor_starts_are_spread_over_the_poll_period() {
+        assert_eq!(crate::poll_start_offset(7, 0, 7), Duration::ZERO);
+        assert_eq!(crate::poll_start_offset(7, 3, 7), Duration::from_secs(3));
+        assert!(crate::poll_start_offset(10, 6, 7) < Duration::from_secs(10));
+        assert_eq!(crate::poll_start_offset(10, 1, 0), Duration::from_secs(10));
+    }
+
+    // ---- M10: IPv4-mapped IPv6 socket addresses ----
+
+    #[test]
+    fn mapped_ipv6_socket_matches_ipv4_interface() {
+        use network_interface::{Addr, NetworkInterface, V4IfAddr};
+        let eth0 = NetworkInterface {
+            name: "eth0".to_string(),
+            addr: vec![Addr::V4(V4IfAddr {
+                ip: Ipv4Addr::new(10, 1, 2, 3),
+                broadcast: None,
+                netmask: None,
+            })],
+            mac_addr: None,
+            index: 2,
+            internal: false,
+        };
+        let mapped: IpAddr = "::ffff:10.1.2.3".parse().unwrap();
+        let table: SocketTable = HashMap::from([(42u64, mapped)]);
+        assert_eq!(
+            match_owned_sockets(&[42], &table, &[eth0]),
+            Some(("eth0".to_string(), "10.1.2.3".to_string()))
+        );
+    }
+
+    // ---- M12/M13/M15: bounds ----
+
+    #[test]
+    fn taskstats_failure_is_reprobed_but_a_panic_is_final() {
+        let mut state = BoundMonitorState {
+            delayacct: true,
+            taskstats_disabled: false,
+            taskstats_checked: false,
+            taskstats_permanently_disabled: false,
+            polls_until_reprobe: 0,
+        };
+        state.begin_poll();
+        state.finish_taskstats_check(5, 0);
+        assert_eq!(state.fields(), BoundFields::NetworkOnly);
+        for _ in 0..TASKSTATS_REPROBE_POLLS - 1 {
+            state.begin_poll();
+            assert_eq!(state.fields(), BoundFields::NetworkOnly);
+        }
+        state.begin_poll();
+        assert_eq!(state.fields(), BoundFields::All, "re-probed");
+        state.finish_taskstats_check(5, 2);
+        assert_eq!(state.fields(), BoundFields::All);
+
+        state.disable_taskstats();
+        for _ in 0..TASKSTATS_REPROBE_POLLS * 3 {
+            state.begin_poll();
+        }
+        assert_eq!(state.fields(), BoundFields::NetworkOnly, "a panic is final");
+    }
+
+    #[test]
+    fn reused_pid_keeps_the_new_process_net_waits() {
+        let mut map: HashMap<u32, NetWaitStat> = HashMap::new();
+        let net_wait: SharedNetWaitMap = Arc::new(Mutex::new(HashMap::new()));
+        let ev = |ns| panhandle_common::NetWaitEvent::new(7, ns);
+        apply_net_wait_events(&net_wait, &[ev(1_000_000), ev(1_000_000)]);
+        map.extend(net_wait.lock().unwrap().drain());
+        assert_eq!(net_wait_for(&mut map, ProcKey::new(7, 50), 1), (2, 2));
+        // the old process exits, a new one gets pid 7 and waits once before the poll
+        let stat = map.get_mut(&7).unwrap();
+        stat.count += 1;
+        stat.total_ns += 3_000_000;
+        assert_eq!(net_wait_for(&mut map, ProcKey::new(7, 60), 2), (1, 3));
+    }
+
+    #[test]
+    fn net_wait_batch_takes_every_event() {
+        let net_wait: SharedNetWaitMap = Arc::new(Mutex::new(HashMap::new()));
+        let events: Vec<_> = (0..5)
+            .map(|i| panhandle_common::NetWaitEvent::new(i % 2, 10))
+            .collect();
+        apply_net_wait_events(&net_wait, &events);
+        let map = net_wait.lock().unwrap();
+        assert_eq!((map[&0].count, map[&1].count), (3, 2));
+    }
+
+    // ---- M14: caught panics ----
+
+    #[test]
+    fn caught_panics_are_flagged_for_the_panic_hook() {
+        assert!(!panic_is_caught());
+        let inside = catch_unwind_quietly(panic_is_caught);
+        assert_eq!(inside.ok(), Some(true));
+        assert!(catch_unwind_quietly(|| panic!("expected")).is_err());
+        assert!(!panic_is_caught(), "flag cleared afterwards");
+    }
+
+    // ---- M16: steal time ----
+
+    #[test]
+    fn system_busy_excludes_steal_and_idle() {
+        let line = "cpu  100 10 50 1000 20 5 5 400 0 0\ncpu0 100 10 50 1000 20 5 5 400 0 0\n";
+        let text = format!(
+            "{line}intr 0\nctxt 0\nbtime 0\nprocesses 0\nprocs_running 1\nprocs_blocked 0\n"
+        );
+        let stats = <procfs::KernelStats as procfs::FromReadSI>::from_read(
+            text.as_bytes(),
+            procfs::current_system_info(),
+        )
+        .unwrap();
+        assert_eq!(system_busy_ticks(&stats.total), 100 + 10 + 50 + 5 + 5);
+    }
+
+    // ---- O3/O20: syslog sockets ----
+
+    #[test]
+    fn local_syslog_sockets_get_a_write_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let dgram = dir.path().join("dgram");
+        let _server = std::os::unix::net::UnixDatagram::bind(&dgram).unwrap();
+        match connect_syslog_unix_at(&dgram).unwrap() {
+            syslog::LoggerBackend::Unix(socket) => {
+                assert!(socket.write_timeout().unwrap().is_some())
+            }
+            _ => panic!("expected a datagram socket"),
+        }
+        let stream = dir.path().join("stream");
+        let _listener = std::os::unix::net::UnixListener::bind(&stream).unwrap();
+        match connect_syslog_unix_at(&stream).unwrap() {
+            syslog::LoggerBackend::UnixStream(writer) => {
+                assert!(writer.get_ref().write_timeout().unwrap().is_some())
+            }
+            _ => panic!("expected a stream socket"),
+        }
+        assert!(connect_syslog_unix_at(&dir.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn udp_syslog_binds_in_the_server_address_family() {
+        let v4 = "192.0.2.1:514".parse().unwrap();
+        let v6 = "[2001:db8::1]:514".parse().unwrap();
+        assert!(udp_bind_address(&v4).is_ipv4());
+        assert!(udp_bind_address(&v6).is_ipv6());
+    }
+
+    // ---- O4/O5/O19: HTTP failures, redirects ----
+
+    async fn one_status_server(status: u16) -> (String, Arc<Mutex<usize>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/ingest", listener.local_addr().unwrap());
+        let hits = Arc::new(Mutex::new(0));
+        let counter = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                *counter.lock().unwrap() += 1;
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let response = format!(
+                    "HTTP/1.1 {status} X\r\nLocation: http://127.0.0.1:1/elsewhere\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (url, hits)
+    }
+
+    #[tokio::test]
+    async fn redirects_are_not_followed_and_are_errors() {
+        let (url, hits) = one_status_server(302).await;
+        let err = send_http_post(&build_http_client(), &url, "m", &false, &false)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status().map(|s| s.as_u16()), Some(302));
+        assert!(
+            err.to_string().contains("redirects are not followed"),
+            "{err}"
+        );
+        assert_eq!(*hits.lock().unwrap(), 1, "not retried, not followed");
+        assert!(!http_error_shows_endpoint_up(&err));
+    }
+
+    #[tokio::test]
+    async fn only_a_4xx_status_counts_as_the_endpoint_up() {
+        let (url, _) = one_status_server(403).await;
+        let err = send_http_post(&build_http_client(), &url, "m", &false, &false)
+            .await
+            .unwrap_err();
+        assert!(http_error_shows_endpoint_up(&err));
+        let err = send_http_post(&build_http_client(), "not a url", "m", &false, &false)
+            .await
+            .unwrap_err();
+        assert!(!http_error_shows_endpoint_up(&err), "builder error");
+    }
+
+    #[tokio::test]
+    async fn rejected_http_send_is_not_delivered() {
+        let (url, _) = one_status_server(400).await;
+        let mut delivery = RemoteDelivery::new(OutputSinks {
+            client: build_http_client(),
+            http: true,
+            url: Arc::new(url),
+            syslog: false,
+            syslog_address: Arc::new(String::new()),
+            hostname: Arc::new("node1".to_string()),
+            json: false,
+            debug: false,
+        });
+        assert!(!delivery.deliver("m").await);
+    }
+
+    #[tokio::test]
+    async fn failed_syslog_send_is_not_delivered() {
+        let mut delivery = RemoteDelivery::new(OutputSinks {
+            client: build_http_client(),
+            http: false,
+            url: Arc::new(String::new()),
+            syslog: true,
+            syslog_address: Arc::new("127.0.0.1:1/tcp".to_string()),
+            hostname: Arc::new("node1".to_string()),
+            json: false,
+            debug: false,
+        });
+        assert!(!delivery.deliver("m").await);
+    }
+
+    // ---- O9/O14/O15/O23: config ----
+
+    #[tokio::test]
+    async fn cli_comm_list_replaces_either_config_list() {
+        let cli = RawArgs {
+            comm_deny: Some(vec!["bad".to_string()]),
+            ..Default::default()
+        };
+        let config = ConfigArgs {
+            comm_allow: Some(vec!["good".to_string()]),
+            ..Default::default()
+        };
+        let merged = merge_args(cli, config).await;
+        assert_eq!(merged.comm_deny, Some(vec!["bad".to_string()]));
+        assert_eq!(merged.comm_allow, None);
+
+        // without a CLI list, the config's list is used
+        let config = ConfigArgs {
+            comm_allow: Some(vec!["good".to_string()]),
+            ..Default::default()
+        };
+        let merged = merge_args(RawArgs::default(), config).await;
+        assert_eq!(merged.comm_allow, Some(vec!["good".to_string()]));
+    }
+
+    #[test]
+    fn list_entries_are_trimmed() {
+        use clap::Parser;
+        let args = RawArgs::try_parse_from([
+            "panhandle",
+            "--executables",
+            "/bin/ls, /bin/cat",
+            "--comm-deny",
+            "a, b",
+        ])
+        .unwrap();
+        let mut args = args;
+        trim_list_entries(&mut args);
+        assert_eq!(
+            args.executables,
+            Some(vec!["/bin/ls".to_string(), "/bin/cat".to_string()])
+        );
+        assert_eq!(args.comm_deny, Some(vec!["a".to_string(), "b".to_string()]));
+
+        let mut args = RawArgs {
+            include_uid: Some(vec!["1000".to_string(), " 1001".to_string()]),
+            executables: Some(vec!["/bin/ls ".to_string()]),
+            comm_allow: Some(vec![" x ".to_string()]),
+            ..Default::default()
+        };
+        trim_list_entries(&mut args);
+        assert_eq!(
+            args.include_uid,
+            Some(vec!["1000".to_string(), "1001".to_string()])
+        );
+        assert_eq!(args.executables, Some(vec!["/bin/ls".to_string()]));
+        assert_eq!(args.comm_allow, Some(vec!["x".to_string()]));
+    }
+
+    #[test]
+    fn executables_must_be_absolute() {
+        assert!(validate_executable_paths(&["/bin/ls".to_string()]).is_ok());
+        let err =
+            validate_executable_paths(&["/bin/ls".to_string(), "ls".to_string()]).unwrap_err();
+        assert!(err.contains("absolute") && err.contains("'ls'"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn duplicate_config_outputs_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, body, kind) in [
+            (
+                "two_files.yaml",
+                "output:\n  - file: /tmp/a.log\n  - file: /tmp/b.log\n",
+                "file",
+            ),
+            (
+                "two_http.yaml",
+                "output:\n  - http: http://a/\n  - http: http://b/\n",
+                "http",
+            ),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            let err = load_config_args(path.to_string_lossy().into_owned())
+                .await
+                .unwrap_err();
+            assert!(err.contains(&format!("more than one '{kind}'")), "{err}");
+        }
+        let path = dir.path().join("ok.yaml");
+        std::fs::write(
+            &path,
+            "output:\n  - file: /tmp/a.log\n  - http: http://a/\n",
+        )
+        .unwrap();
+        assert!(
+            load_config_args(path.to_string_lossy().into_owned())
+                .await
+                .is_ok()
+        );
+    }
+
+    // ---- O12: Unicode controls ----
+
+    #[test]
+    fn unicode_controls_and_bidi_overrides_are_escaped() {
+        assert_eq!(escape_control_chars("a\u{85}b"), "a\\u{0085}b");
+        assert_eq!(escape_control_chars("x\u{9b}y"), "x\\u{009b}y");
+        assert_eq!(
+            escape_control_chars("user\u{202E}fdp.exe"),
+            "user\\u{202e}fdp.exe"
+        );
+        assert_eq!(
+            escape_control_chars("\u{2066}\u{2069}"),
+            "\\u{2066}\\u{2069}"
+        );
+        // ordinary non-ASCII text is untouched
+        assert!(matches!(
+            escape_control_chars("naïve 日本 \u{200D}"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
+
+    // ---- O16: log file must be a regular file ----
+
+    #[test]
+    fn log_file_rejects_a_fifo() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo.log");
+        let c_path = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let start = std::time::Instant::now();
+        let err = open_log_file(&fifo).unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(2), "didn't block");
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+
+        // a regular file still works and is left blocking
+        let path = dir.path().join("ok.log");
+        let (file, _) = open_log_file(&path).unwrap();
+        use std::os::fd::AsRawFd;
+        // SAFETY: F_GETFL on an fd we own
+        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+        assert_eq!(flags & libc::O_NONBLOCK, 0);
+    }
+
+    // ---- O17: monotonic error log limiter ----
+
+    #[test]
+    fn error_log_limiter_logs_first_then_suppresses() {
+        let limiter = ErrorLogLimiter::new("R3");
+        assert!(limiter.log(&"one"));
+        assert!(!limiter.log(&"two"));
+    }
+
+    // ---- O24: error equality ----
+
+    #[test]
+    fn io_errors_compare_by_kind_and_message() {
+        let a = PanhandleError::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "a"));
+        let a2 = PanhandleError::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "a"));
+        let b = PanhandleError::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "b"));
+        let c = PanhandleError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "a",
+        ));
+        assert_eq!(a, a2);
+        assert_ne!(a, b);
+        assert_ne!(a, c);
     }
 }

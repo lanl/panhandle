@@ -1,30 +1,42 @@
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 use procfs::{
     CurrentSI,
-    process::{Process, Stat, all_processes},
+    process::{Process, Stat},
 };
-use reqwest::Client;
-extern crate simplelog;
 use std::sync::Arc;
 
 use crate::helpers::*;
+use crate::procfs_helpers::{
+    current_poll_seq, enforce_cap, for_each_process, next_poll_seq, stat_is_kernel_thread,
+    tracking_cap,
+};
 
-// Structure to hold statistics for each monitored PID
+/// Per-process CPU tracking state, one per live process (see `evict_stale_pids` and
+/// `enforce_cpu_cap` for the bound). The map is keyed by pid, but `starttime` makes the
+/// effective identity (pid, starttime): a reused pid is detected by a starttime change
+/// and its history is reset instead of inherited.
 #[derive(Default)]
 pub struct PidStats {
-    pub total_time: u64,      // Total cumulative CPU time
-    pub sample_count: u64,    // Number of samples taken
-    pub max_cpu_percent: f64, // Maximum CPU percentage observed
-    pub avg_cpu_percent: f64, // Running average of CPU percentage
+    pub total_time: u64,      // Total cumulative CPU time (ns)
+    pub sample_count: u64,    // Number of CPU% samples folded into avg/max
+    pub max_cpu_percent: f64, // Maximum CPU percentage observed over this process's life
+    pub avg_cpu_percent: f64, // Incremental mean of CPU percentage over this process's life
+    /// Field 22 of /proc/<pid>/stat when this entry was last updated.
+    pub starttime: Option<u64>,
+    /// When the baseline in `last_pid_times` was taken, for measuring real elapsed time.
+    pub last_sample_at: Option<Instant>,
+    /// `current_poll_seq` value (just after the poll's `next_poll_seq`) when a poll
+    /// last saw this process, for cap eviction.
+    pub last_seen: u64,
 }
 
 /// Drop tracking state for any PID no longer in `live_pids`, so `last_pid_times` and
 /// `pid_stats` don't grow unbounded on a long-running host as PIDs come and go, and a
-/// reused PID doesn't inherit a departed process's stale stats. Extracted so this
-/// (previously inline, duplicated at both call sites) eviction logic can be unit
-/// tested directly - see CHANGELOG v1.0.18's memory-growth-leak fix, which this
-/// protects against regressing.
+/// reused PID doesn't inherit a departed process's stale stats. Only call this after a
+/// successful scan: an empty `live_pids` from a failed /proc read would wipe every
+/// baseline.
 pub fn evict_stale_pids(
     last_pid_times: &mut HashMap<u32, u64>,
     pid_stats: &mut HashMap<u32, PidStats>,
@@ -32,6 +44,106 @@ pub fn evict_stale_pids(
 ) {
     last_pid_times.retain(|pid, _| live_pids.contains(pid));
     pid_stats.retain(|pid, _| live_pids.contains(pid));
+}
+
+/// End-of-scan maintenance: prune entries not in `live_pids` (`None` = the scan failed,
+/// so nothing is pruned), then enforce `cap`.
+pub fn finish_cpu_scan(
+    last_pid_times: &mut HashMap<u32, u64>,
+    pid_stats: &mut HashMap<u32, PidStats>,
+    live_pids: Option<&HashSet<u32>>,
+    cap: usize,
+) {
+    if let Some(live) = live_pids {
+        evict_stale_pids(last_pid_times, pid_stats, live);
+    }
+    enforce_cpu_cap(last_pid_times, pid_stats, cap);
+}
+
+/// Safety net on top of `evict_stale_pids`: keep `pid_stats` at or below `cap` entries,
+/// evicting least-recently-seen first, and drop `last_pid_times` baselines that no
+/// longer have a `pid_stats` entry. Returns how many `pid_stats` entries were evicted.
+pub fn enforce_cpu_cap(
+    last_pid_times: &mut HashMap<u32, u64>,
+    pid_stats: &mut HashMap<u32, PidStats>,
+    cap: usize,
+) -> usize {
+    let evicted = enforce_cap(pid_stats, cap, |_, s| s.last_seen);
+    if last_pid_times.len() > pid_stats.len() || evicted > 0 {
+        last_pid_times.retain(|pid, _| pid_stats.contains_key(pid));
+    }
+    evicted
+}
+
+/// Ticks the CPUs spent running something in this guest, from /proc/stat's aggregate
+/// line: user, nice, system, irq and softirq. Idle and iowait are not busy. Steal (time
+/// the hypervisor ran another guest) is left out of busy and of the total alike: this
+/// guest didn't use that time, so it isn't reported as load. Guest time is already
+/// counted in user/nice.
+pub fn system_busy_ticks(total: &procfs::CpuTime) -> u64 {
+    total.user + total.nice + total.system + total.irq.unwrap_or(0) + total.softirq.unwrap_or(0)
+}
+
+/// Convert clock ticks to nanoseconds without overflowing: `ticks * 1e9` exceeds u64
+/// after ~1.8e10 ticks, which the system-wide /proc/stat total reaches within days on
+/// a many-core host. Saturates at u64::MAX; a zero tick rate yields 0.
+pub fn ticks_to_ns(ticks: u64, ticks_per_second: u64) -> u64 {
+    if ticks_per_second == 0 {
+        return 0;
+    }
+    let ns = ticks as u128 * 1_000_000_000u128 / ticks_per_second as u128;
+    u64::try_from(ns).unwrap_or(u64::MAX)
+}
+
+/// Nanoseconds between two samples, falling back to `fallback_ns` (the configured poll
+/// interval) when there's no previous sample time or no measurable time passed.
+pub fn elapsed_ns_since(previous: Option<Instant>, now: Instant, fallback_ns: u64) -> u64 {
+    previous
+        .map(|t| u64::try_from(now.saturating_duration_since(t).as_nanos()).unwrap_or(u64::MAX))
+        .filter(|&ns| ns > 0)
+        .unwrap_or(fallback_ns)
+}
+
+/// Fold one CPU-time observation for a process into its tracking state.
+///
+/// `baseline` is the CPU time (ns) at the previous sample, if any. Returns the CPU-time
+/// delta and the CPU% for this interval, or `None` for the percentage when there's no
+/// baseline (first sight of the process, or a reused pid) -- such a sample isn't folded
+/// into avg/max, since it isn't a measurement of anything.
+pub fn update_pid_cpu(
+    stats: &mut PidStats,
+    baseline: Option<u64>,
+    cpu_time: u64,
+    starttime: u64,
+    now: Instant,
+    fallback_interval_ns: u64,
+    seq: u64,
+) -> (u64, Option<f64>) {
+    let mut baseline = baseline;
+    if stats.starttime.is_some_and(|st| st != starttime) {
+        // pid reuse: the history belongs to a different, now-dead process
+        *stats = PidStats::default();
+        baseline = None;
+    }
+
+    let result = match baseline {
+        Some(last) => {
+            let delta = cpu_time.saturating_sub(last);
+            let elapsed = elapsed_ns_since(stats.last_sample_at, now, fallback_interval_ns);
+            let percent = calc_cpu_percent(delta, elapsed);
+            stats.sample_count += 1;
+            stats.avg_cpu_percent += (percent - stats.avg_cpu_percent) / stats.sample_count as f64;
+            stats.max_cpu_percent = stats.max_cpu_percent.max(percent);
+            (delta, Some(percent))
+        }
+        None => (0, None),
+    };
+
+    stats.total_time = cpu_time;
+    stats.starttime = Some(starttime);
+    stats.last_sample_at = Some(now);
+    stats.last_seen = seq;
+    result
 }
 
 /// Per-PID CPU%, 100% = fully using one core, 200% = fully using two cores, etc.
@@ -66,6 +178,9 @@ pub struct CpuEntry {
     pub state: Option<char>,
     pub cpu_time: u64,
     pub delta: u64,
+    /// False on the first sample of a process (no baseline yet): its CPU% is reported
+    /// as 0 but isn't a measurement, and isn't folded into avg/max.
+    pub has_baseline: bool,
     pub cpu_percent: f64,
     pub avg_cpu_percent: f64,
     pub max_cpu_percent: f64,
@@ -260,25 +375,24 @@ pub async fn monitor_cpu_usage(
     hostname: &Arc<String>,
     syslog_address: &Arc<String>,
     global_url: &Arc<String>,
-    client: &Client,
     debug: &bool,
     last_total_busy: &mut Option<u64>,
     last_pid_times: &mut HashMap<u32, u64>,
     pid_stats: &mut HashMap<u32, PidStats>,
-    sample_count: &mut u64,
+    last_system_sample_at: &mut Option<Instant>,
     poll_interval: u32,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    *sample_count += 1;
-
     let (needs_plain, needs_json) = output_needs(*http, *syslog, *json_output, *debug);
 
-    // Convert poll interval to nanoseconds for CPU percentage calculation
-    let interval_ns = (poll_interval as u64) * 1_000_000_000;
+    // Configured poll interval in ns. Only a fallback: CPU% divides by the measured
+    // time between samples, since scans and output can stretch a poll well past it.
+    let interval_ns = (poll_interval as u64).saturating_mul(1_000_000_000);
     let scan_start = std::time::Instant::now();
+    next_poll_seq();
 
     // Gather all procfs lookups up front (off the async executor) so the reporting loop
     // below only does formatting/output work.
-    let (entries, total_busy, num_cpus): (Vec<CpuEntry>, u64, usize) =
+    let (entries, total_busy, num_cpus, system_sampled_at): (Vec<CpuEntry>, u64, usize, Instant) =
         tokio::task::block_in_place(|| {
             let ticks_per_second = procfs::ticks_per_second();
 
@@ -286,38 +400,23 @@ pub async fn monitor_cpu_usage(
             // all cores; .cpu_time.len() gives the core count for free.
             let (total_busy, num_cpus) = match procfs::KernelStats::current() {
                 Ok(stats) => {
-                    let idle_ticks = stats.total.idle + stats.total.iowait.unwrap_or(0);
-                    let total_ticks = stats.total.user
-                        + stats.total.nice
-                        + stats.total.system
-                        + idle_ticks
-                        + stats.total.irq.unwrap_or(0)
-                        + stats.total.softirq.unwrap_or(0)
-                        + stats.total.steal.unwrap_or(0);
-                    let busy_ticks = total_ticks.saturating_sub(idle_ticks);
-                    let busy_ns = busy_ticks * 1_000_000_000 / ticks_per_second;
+                    let busy_ticks = system_busy_ticks(&stats.total);
+                    let busy_ns = ticks_to_ns(busy_ticks, ticks_per_second);
                     (busy_ns, stats.cpu_time.len())
                 }
                 Err(_) => (0, 0),
             };
+            let system_sampled_at = Instant::now();
 
-            // Cache of ppid -> parent comm, scoped to this single poll, so N children of
-            // the same parent (common: many children of one shell/container-init) cost
-            // one /proc/<ppid>/stat read instead of N when --verbose is set.
+            // Cache of ppid -> parent comm, scoped to this single poll (dropped when it
+            // ends), so N children of the same parent (common: many children of one
+            // shell/container-init) cost one /proc/<ppid>/stat read instead of N when
+            // --verbose is set.
             let mut parent_comm_cache: HashMap<u32, String> = HashMap::new();
-            let resolve_parent =
-                |pid: u32, cache: &mut HashMap<u32, String>| -> (Option<u32>, Option<String>) {
-                    if let Ok(parent_pid) = get_parent_pid(pid) {
-                        let parent_name = cached_parent_comm(cache, parent_pid);
-                        (Some(parent_pid), Some(parent_name))
-                    } else {
-                        (Some(0), Some("unknown".to_string()))
-                    }
-                };
-
-            // Cache of uid -> username, scoped to this single poll, so N processes owned
-            // by the same user (the common case) cost one username lookup instead of N
-            // when --verbose is set -- this can hit network-backed NSS (LDAP).
+            // Cache of uid -> username, scoped to this single poll (dropped when it ends),
+            // so N processes owned by the same user (the common case) cost one username
+            // lookup instead of N when --verbose is set -- this can hit network-backed
+            // NSS (LDAP).
             let mut username_cache: HashMap<u32, String> = HashMap::new();
             let resolve_owner =
                 |pid: u32, cache: &mut HashMap<u32, String>| -> (Option<u32>, Option<String>) {
@@ -334,117 +433,106 @@ pub async fn monitor_cpu_usage(
                 };
 
             let mut entries = Vec::new();
+            // A process's first sample has no baseline, so it isn't reported (it would
+            // read 0%); its owner/parent are only resolved for entries that are.
+            let mut push_found = |pid: u32, stat: Stat, entries: &mut Vec<CpuEntry>| {
+                let state = stat.state;
+                let parent_pid = stat.ppid as u32;
+                let mut entry = build_found_entry(
+                    pid,
+                    stat,
+                    None,
+                    None,
+                    ticks_per_second,
+                    interval_ns,
+                    last_pid_times,
+                    pid_stats,
+                );
+                if !entry.has_baseline {
+                    return;
+                }
+                if *verbose {
+                    entry.ppid = Some(parent_pid);
+                    entry.parent_comm =
+                        Some(cached_parent_comm(&mut parent_comm_cache, parent_pid));
+                    (entry.uid, entry.username) = resolve_owner(pid, &mut username_cache);
+                    entry.state = Some(state);
+                }
+                entries.push(entry);
+            };
 
             if let Some(filter) = pid_filter {
+                let mut missing = Vec::new();
+                for &pid in filter {
+                    let stat = i32::try_from(pid)
+                        .ok()
+                        .and_then(|p| Process::new(p).ok())
+                        .and_then(|proc| proc.stat().ok());
+                    match stat {
+                        Some(stat) => push_found(pid, stat, &mut entries),
+                        None => missing.push(pid),
+                    }
+                }
                 // Prune tracking state for PIDs no longer in the filter, so these maps
                 // don't grow unbounded and a reused PID doesn't inherit stale stats.
                 let live_pids: HashSet<u32> = filter.iter().copied().collect();
-                evict_stale_pids(last_pid_times, pid_stats, &live_pids);
+                finish_cpu_scan(last_pid_times, pid_stats, Some(&live_pids), tracking_cap());
 
-                for &pid in filter {
-                    if let Ok(proc) = Process::new(pid as i32)
-                        && let Ok(stat) = proc.stat()
-                    {
-                        let (ppid, parent_comm) = if *verbose {
-                            resolve_parent(pid, &mut parent_comm_cache)
-                        } else {
-                            (None, None)
-                        };
-                        let (uid, username) = if *verbose {
-                            resolve_owner(pid, &mut username_cache)
-                        } else {
-                            (None, None)
-                        };
-                        let state = if *verbose { Some(stat.state) } else { None };
-                        let mut entry = build_found_entry(
-                            pid,
-                            stat,
-                            ppid,
-                            parent_comm,
-                            ticks_per_second,
-                            interval_ns,
-                            last_pid_times,
-                            pid_stats,
-                        );
-                        entry.uid = uid;
-                        entry.username = username;
-                        entry.state = state;
-                        entries.push(entry);
+                for pid in missing {
+                    // Gone (or unreadable): drop its baseline so a later process
+                    // reusing this pid starts fresh. Its parent and owner can't be
+                    // read either, so they aren't looked up (reported as unknown).
+                    last_pid_times.remove(&pid);
+                    pid_stats.remove(&pid);
+                    let (ppid, parent_comm, uid, username) = if *verbose {
+                        (
+                            Some(0),
+                            Some("unknown".to_string()),
+                            None,
+                            Some("unknown".to_string()),
+                        )
                     } else {
-                        let (ppid, parent_comm) = if *verbose {
-                            resolve_parent(pid, &mut parent_comm_cache)
-                        } else {
-                            (None, None)
-                        };
-                        let (uid, username) = if *verbose {
-                            resolve_owner(pid, &mut username_cache)
-                        } else {
-                            (None, None)
-                        };
-                        entries.push(CpuEntry {
-                            pid,
-                            comm: "unknown".to_string(),
-                            found: false,
-                            ppid,
-                            parent_comm,
-                            uid,
-                            username,
-                            state: None,
-                            cpu_time: 0,
-                            delta: 0,
-                            cpu_percent: 0.0,
-                            avg_cpu_percent: 0.0,
-                            max_cpu_percent: 0.0,
-                        });
-                    }
+                        (None, None, None, None)
+                    };
+                    entries.push(CpuEntry {
+                        pid,
+                        comm: "unknown".to_string(),
+                        found: false,
+                        ppid,
+                        parent_comm,
+                        uid,
+                        username,
+                        state: None,
+                        cpu_time: 0,
+                        delta: 0,
+                        has_baseline: false,
+                        cpu_percent: 0.0,
+                        avg_cpu_percent: 0.0,
+                        max_cpu_percent: 0.0,
+                    });
                 }
             } else {
-                // Use the Process handles all_processes() already opened instead of
-                // discarding them to bare PIDs and reopening via Process::new() below.
-                let procs: Vec<Process> = all_processes()
-                    .map(|procs| procs.flatten().collect())
-                    .unwrap_or_default();
-
-                let live_pids: HashSet<u32> = procs.iter().map(|p| p.pid() as u32).collect();
-                evict_stale_pids(last_pid_times, pid_stats, &live_pids);
-
-                for proc in procs {
-                    let pid = proc.pid() as u32;
-                    // Without a --pid-list filter, a PID that vanished between being
-                    // listed and being read here is silently skipped rather than
-                    // reported not_found, matching the filtered path's intent (only
-                    // explicitly-requested PIDs get a not_found report).
-                    if let Ok(stat) = proc.stat() {
-                        let (ppid, parent_comm) = if *verbose {
-                            resolve_parent(pid, &mut parent_comm_cache)
-                        } else {
-                            (None, None)
-                        };
-                        let (uid, username) = if *verbose {
-                            resolve_owner(pid, &mut username_cache)
-                        } else {
-                            (None, None)
-                        };
-                        let state = if *verbose { Some(stat.state) } else { None };
-                        let mut entry = build_found_entry(
-                            pid,
-                            stat,
-                            ppid,
-                            parent_comm,
-                            ticks_per_second,
-                            interval_ns,
-                            last_pid_times,
-                            pid_stats,
-                        );
-                        entry.uid = uid;
-                        entry.username = username;
-                        entry.state = state;
-                        entries.push(entry);
+                // Without a --pid-list filter, a PID that vanished between being listed
+                // and being read is silently skipped rather than reported not_found
+                // (only explicitly-requested PIDs get a not_found report). Kernel
+                // threads are skipped. Only prune after a successful listing: a failed
+                // /proc read would otherwise look like "every process exited" and wipe
+                // all baselines; pids that were listed but unreadable keep theirs.
+                let listed = for_each_process(|pid, proc| {
+                    let Ok(stat) = proc.stat() else {
+                        return;
+                    };
+                    drop(proc);
+                    if stat_is_kernel_thread(&stat) {
+                        return;
                     }
-                }
+                    push_found(pid, stat, &mut entries);
+                })
+                .ok();
+                finish_cpu_scan(last_pid_times, pid_stats, listed.as_ref(), tracking_cap());
             }
 
-            (entries, total_busy, num_cpus)
+            (entries, total_busy, num_cpus, system_sampled_at)
         });
 
     if *debug {
@@ -496,7 +584,7 @@ pub async fn monitor_cpu_usage(
                 String::new()
             };
 
-            output_message(
+            output_report(
                 http,
                 syslog,
                 hostname,
@@ -505,7 +593,6 @@ pub async fn monitor_cpu_usage(
                 json_output,
                 &plain_string,
                 &json_string,
-                client,
                 debug,
             )
             .await;
@@ -537,7 +624,7 @@ pub async fn monitor_cpu_usage(
                 String::new()
             };
 
-            output_message(
+            output_report(
                 http,
                 syslog,
                 hostname,
@@ -546,7 +633,6 @@ pub async fn monitor_cpu_usage(
                 json_output,
                 &plain_string,
                 &json_string,
-                client,
                 debug,
             )
             .await;
@@ -558,11 +644,17 @@ pub async fn monitor_cpu_usage(
     // used by tools like top/htop's summary line rather than this file's per-PID
     // "100% = one core" scale. last_total_busy is only updated here, inside the
     // success guard, so a failed KernelStats read (num_cpus == 0) never poisons the
-    // baseline with a fabricated "observed as zero" value.
+    // baseline with a fabricated "observed as zero" value. CPU% is over the measured
+    // time since the previous system sample; the first sample only sets the baseline.
     if num_cpus > 0 {
-        let busy_delta = calc_delta(total_busy, *last_total_busy);
-        *last_total_busy = Some(total_busy);
-        let system_cpu_percent = calc_system_cpu_percent(busy_delta, interval_ns, num_cpus);
+        let previous_busy = last_total_busy.replace(total_busy);
+        let previous_at = last_system_sample_at.replace(system_sampled_at);
+        let Some(previous_busy) = previous_busy else {
+            return Ok(());
+        };
+        let busy_delta = total_busy.saturating_sub(previous_busy);
+        let elapsed_ns = elapsed_ns_since(previous_at, system_sampled_at, interval_ns);
+        let system_cpu_percent = calc_system_cpu_percent(busy_delta, elapsed_ns, num_cpus);
 
         let plain_string = if needs_plain {
             format_system_cpu_prose(
@@ -583,7 +675,7 @@ pub async fn monitor_cpu_usage(
             String::new()
         };
 
-        output_message(
+        output_report(
             http,
             syslog,
             hostname,
@@ -592,7 +684,6 @@ pub async fn monitor_cpu_usage(
             json_output,
             &plain_string,
             &json_string,
-            client,
             debug,
         )
         .await;
@@ -604,6 +695,11 @@ pub async fn monitor_cpu_usage(
 /// Build a CpuEntry for a successfully-read PID, updating the per-PID delta/average/max
 /// tracking state as a side effect. Shared by both the --pid-list-filtered and
 /// all-processes gather paths so the accounting logic isn't duplicated between them.
+///
+/// CPU% is computed over the measured time since this process's previous sample;
+/// `interval_ns` is only used when that's unknown. A process seen for the first time
+/// (or a reused pid, detected by a changed starttime) has no baseline: the entry has
+/// `has_baseline == false`, 0% and doesn't affect avg/max.
 pub fn build_found_entry(
     pid: u32,
     stat: Stat,
@@ -614,16 +710,17 @@ pub fn build_found_entry(
     last_pid_times: &mut HashMap<u32, u64>,
     pid_stats: &mut HashMap<u32, PidStats>,
 ) -> CpuEntry {
-    let cpu_time = (stat.utime + stat.stime) * 1_000_000_000 / ticks_per_second;
-    let delta = calc_delta(cpu_time, last_pid_times.get(&pid).copied());
-    let cpu_percent = calc_cpu_percent(delta, interval_ns);
-
+    let cpu_time = ticks_to_ns(stat.utime.saturating_add(stat.stime), ticks_per_second);
     let stats = pid_stats.entry(pid).or_default();
-    stats.total_time = cpu_time;
-    stats.sample_count += 1;
-    stats.max_cpu_percent = stats.max_cpu_percent.max(cpu_percent);
-    stats.avg_cpu_percent = (stats.avg_cpu_percent * (stats.sample_count - 1) as f64 + cpu_percent)
-        / stats.sample_count as f64;
+    let (delta, cpu_percent) = update_pid_cpu(
+        stats,
+        last_pid_times.get(&pid).copied(),
+        cpu_time,
+        stat.starttime,
+        Instant::now(),
+        interval_ns,
+        current_poll_seq(),
+    );
     let avg_cpu_percent = stats.avg_cpu_percent;
     let max_cpu_percent = stats.max_cpu_percent;
 
@@ -642,7 +739,8 @@ pub fn build_found_entry(
         state: None,
         cpu_time,
         delta,
-        cpu_percent,
+        has_baseline: cpu_percent.is_some(),
+        cpu_percent: cpu_percent.unwrap_or(0.0),
         avg_cpu_percent,
         max_cpu_percent,
     }

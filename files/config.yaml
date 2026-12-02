@@ -1,7 +1,36 @@
+# panhandle configuration (see panhandle(1)). Keys are the long command-line options
+# with '-' replaced by '_'. Command-line values override these, except on/off options,
+# which can only be turned on: one enabled here stays enabled.
 shells: true
 syscall_execve: true
+# uids exclude_min_uid..exclude_max_uid (default 0-999) aren't monitored, so root
+# and sudo commands (uid 0) are skipped unless the range is changed
 exclude_min_uid: 0
+# exclude_max_uid: 999
+# include_uid: [1000, 1001]          # max 10
+# executables: [/usr/bin/ssh]        # max 20, absolute paths
 json: true
+# verbose: false
+# quiet: false                      # the service also copies stdout (all events) to the journal
+# debug: false
+# bash: false
+# zsh: false
+# cpu: false
+# gpu: false
+# memory: false
+# io: false
+# bound: false
+# socket: false
+# memory_faults: 100                 # report processes with more major faults than this
+# pid_list: [1234]
+# poll: 30                           # seconds, minimum 1
+# syscalls: [open, openat, creat, execve]
+# comm_deny: [python3]               # or comm_allow: [...], not both; max 64, 15 bytes each
+# block_paths: [/usr/bin/su]         # max 64, 255 bytes each
+# cgroup: /sys/fs/cgroup/myjob.slice
+# allow_system_wide: false           # required for comm_allow without cgroup
 output:
   - file: /var/log/panhandle/panhandle.log
-  - syslog: hpcsyslog.lanl.gov:514/tcp
+  # - syslog: syslog.example.com:514/tcp   # a warning is logged if unreachable at startup
+  # - syslog:                              # empty: local syslog (/dev/log)
+  # - http: https://collector.example.com/ingest

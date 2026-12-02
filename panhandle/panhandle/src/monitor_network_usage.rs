@@ -7,20 +7,78 @@ use std::{
 
 use network_interface::{NetworkInterface, NetworkInterfaceConfig};
 use panhandle_common::{NetStats, SocketStatsEvent};
-use procfs::process::{FDTarget, Process};
+use procfs::{
+    ProcError,
+    process::{FDTarget, Process},
+};
 use reqwest::Client;
 use serde_json::json;
 
 use crate::helpers::*;
+use crate::procfs_helpers::{
+    ProcKey, current_poll_seq, enforce_cap, lock_state, next_poll_seq, tracking_cap,
+};
 
 /// Per-pid socket stats accumulated from `SocketStatsEvent` deltas read off the
 /// `socket_events` ring buffer (see `consume_socket_stats_ebpf_map` in helpers.rs).
 /// Shared between that consumer task and the reporting loop in this module.
+///
+/// Bound: every poll checks each entry's pid and removes it once the process is gone
+/// (or the pid was reused, see `NetIdentity`); additionally the map is capped at
+/// `tracking_cap()` entries, least-recently-seen evicted first.
 pub type SharedNetStats = Arc<Mutex<HashMap<u32, NetStats>>>;
+
+/// Identity and recency of a `SharedNetStats` entry, kept alongside it (NetStats is a
+/// shared kernel/userspace struct, so it can't carry these itself).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NetIdentity {
+    /// starttime of the process the stats belong to, pinned the first time a poll sees
+    /// the pid alive. A different starttime later means pid reuse: the stats are reset.
+    pub starttime: Option<u64>,
+    /// Poll sequence number this entry was last seen at, for cap eviction.
+    pub last_seen: u64,
+}
+
+/// pid -> identity for entries in `SharedNetStats`. Bound: pruned in lockstep with
+/// `SharedNetStats` every poll (entries whose pid has no stats are dropped) and capped
+/// at `tracking_cap()`.
+static NET_IDENTITY: Mutex<Option<HashMap<u32, NetIdentity>>> = Mutex::new(None);
+
+fn enforce_net_cap(
+    map: &mut HashMap<u32, NetStats>,
+    identity: &mut HashMap<u32, NetIdentity>,
+    cap: usize,
+) -> usize {
+    let now = current_poll_seq();
+    let evicted = enforce_cap(map, cap, |pid, _| {
+        // never-polled entries count as just seen, so a burst of new pids can't
+        // evict them before their first report
+        identity.get(pid).map_or(now, |i| i.last_seen)
+    });
+    identity.retain(|pid, _| map.contains_key(pid));
+    evicted
+}
+
+/// Cap `net_stats` at `cap` entries, evicting least-recently-seen first. Exposed for
+/// testing; the monitor applies it with `tracking_cap()`.
+pub fn enforce_net_stats_cap(net_stats: &SharedNetStats, cap: usize) -> usize {
+    let mut map = lock_state(net_stats);
+    let mut identity = lock_state(&NET_IDENTITY);
+    enforce_net_cap(&mut map, identity.get_or_insert_with(HashMap::new), cap)
+}
 
 /// Fold one delta event into the accumulated stats for its pid.
 pub fn apply_socket_stats_event(net_stats: &SharedNetStats, event: &SocketStatsEvent) {
-    let mut map = net_stats.lock().unwrap();
+    let mut map = lock_state(net_stats);
+    if !map.contains_key(&event.pid) && map.len() >= tracking_cap() {
+        // lock order: net_stats, then NET_IDENTITY (same as the poll)
+        let mut identity = lock_state(&NET_IDENTITY);
+        enforce_net_cap(
+            &mut map,
+            identity.get_or_insert_with(HashMap::new),
+            tracking_cap().saturating_sub(1),
+        );
+    }
     let entry = map.entry(event.pid).or_default();
     entry.tcp_established = entry
         .tcp_established
@@ -37,13 +95,36 @@ pub fn apply_socket_stats_event(net_stats: &SharedNetStats, event: &SocketStatsE
     entry.tcp_fin_wait = entry
         .tcp_fin_wait
         .saturating_add_signed(event.tcp_fin_wait_delta);
-    if event.udp_sockets_set != 0 {
-        entry.udp_sockets = entry.udp_sockets.max(1);
-    }
-    entry.bytes_sent += event.bytes_sent_delta;
-    entry.bytes_recv += event.bytes_recv_delta;
-    entry.packets_sent += event.packets_sent_delta;
-    entry.packets_recv += event.packets_recv_delta;
+    entry.udp_sockets = entry
+        .udp_sockets
+        .saturating_add_signed(event.udp_sockets_delta);
+    entry.bytes_sent = entry.bytes_sent.saturating_add(event.bytes_sent_delta);
+    entry.bytes_recv = entry.bytes_recv.saturating_add(event.bytes_recv_delta);
+    entry.packets_sent = entry.packets_sent.saturating_add(event.packets_sent_delta);
+    entry.packets_recv = entry.packets_recv.saturating_add(event.packets_recv_delta);
+}
+
+/// Copy every entry for a poll.
+pub fn snapshot_net_stats(net_stats: &SharedNetStats) -> Vec<(u32, NetStats)> {
+    let map = lock_state(net_stats);
+    map.iter().map(|(&pid, stats)| (pid, *stats)).collect()
+}
+
+/// Remove `snapshot`'s totals from `stats` after a pid reuse: the snapshot belonged to
+/// the pid's previous holder, and anything added since the snapshot to the new one.
+pub fn subtract_net_snapshot(stats: &mut NetStats, snapshot: &NetStats) {
+    stats.tcp_established = stats
+        .tcp_established
+        .saturating_sub(snapshot.tcp_established);
+    stats.tcp_syn_recv = stats.tcp_syn_recv.saturating_sub(snapshot.tcp_syn_recv);
+    stats.tcp_close_wait = stats.tcp_close_wait.saturating_sub(snapshot.tcp_close_wait);
+    stats.tcp_time_wait = stats.tcp_time_wait.saturating_sub(snapshot.tcp_time_wait);
+    stats.tcp_fin_wait = stats.tcp_fin_wait.saturating_sub(snapshot.tcp_fin_wait);
+    stats.udp_sockets = stats.udp_sockets.saturating_sub(snapshot.udp_sockets);
+    stats.bytes_sent = stats.bytes_sent.saturating_sub(snapshot.bytes_sent);
+    stats.bytes_recv = stats.bytes_recv.saturating_sub(snapshot.bytes_recv);
+    stats.packets_sent = stats.packets_sent.saturating_sub(snapshot.packets_sent);
+    stats.packets_recv = stats.packets_recv.saturating_sub(snapshot.packets_recv);
 }
 
 // Fully-owned per-PID data gathered during the blocking scan phase, so the reporting
@@ -211,10 +292,134 @@ pub fn prune_dead_pids(net_stats: &SharedNetStats, dead_pids: Vec<u32>) {
     if dead_pids.is_empty() {
         return;
     }
-    let mut map = net_stats.lock().unwrap();
+    let mut map = lock_state(net_stats);
+    let mut identity = lock_state(&NET_IDENTITY);
+    let identity = identity.get_or_insert_with(HashMap::new);
     for pid in dead_pids {
         map.remove(&pid);
+        identity.remove(&pid);
     }
+}
+
+/// Outcome of checking one `SharedNetStats` entry against its live process.
+#[derive(Debug, PartialEq, Eq)]
+pub enum NetIdentityCheck {
+    /// Same process as before (or first sight): keep the accumulated stats.
+    Same,
+    /// The pid now belongs to a different process: the accumulated stats are stale.
+    Reused,
+}
+
+/// Pin `pid`'s entry to `key.starttime`, reporting whether the pid was reused since the
+/// stats were first attributed to it.
+pub fn check_net_identity(
+    identity: &mut HashMap<u32, NetIdentity>,
+    key: ProcKey,
+    seq: u64,
+) -> NetIdentityCheck {
+    let entry = identity.entry(key.pid).or_default();
+    let result = match entry.starttime {
+        Some(st) if st != key.starttime => NetIdentityCheck::Reused,
+        _ => NetIdentityCheck::Same,
+    };
+    entry.starttime = Some(key.starttime);
+    entry.last_seen = seq;
+    result
+}
+
+/// Readlink target of /proc/<pid>/ns/net, e.g. "net:[4026531840]", parsed to the
+/// namespace inode.
+pub fn parse_netns_link(link: &str) -> Option<u64> {
+    link.strip_prefix("net:[")?.strip_suffix(']')?.parse().ok()
+}
+
+fn netns_inode(pid: u32) -> Option<u64> {
+    let link = std::fs::read_link(format!("/proc/{}/ns/net", pid)).ok()?;
+    parse_netns_link(link.to_str()?)
+}
+
+/// socket inode -> local address, from one read of a namespace's
+/// /proc/<pid>/net/{tcp,tcp6,udp,udp6}. TCP entries take precedence over UDP ones.
+pub type SocketTable = HashMap<u64, IpAddr>;
+
+fn read_socket_table(proc: &Process) -> SocketTable {
+    let mut table = SocketTable::new();
+    let udp = proc
+        .udp()
+        .unwrap_or_default()
+        .into_iter()
+        .chain(proc.udp6().unwrap_or_default())
+        .map(|e| (e.inode, e.local_address.ip()));
+    table.extend(udp);
+    let tcp = proc
+        .tcp()
+        .unwrap_or_default()
+        .into_iter()
+        .chain(proc.tcp6().unwrap_or_default())
+        .map(|e| (e.inode, e.local_address.ip()));
+    table.extend(tcp);
+    table
+}
+
+/// Socket tables for the network namespaces seen during one poll, keyed by namespace
+/// inode. Built fresh each poll and dropped at its end (no carry-over), so it's bounded
+/// by the number of namespaces with active pids and can't go stale.
+#[derive(Default)]
+pub struct NetnsTables {
+    tables: HashMap<u64, SocketTable>,
+}
+
+impl NetnsTables {
+    pub fn len(&self) -> usize {
+        self.tables.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tables.is_empty()
+    }
+
+    /// Insert a pre-built table (for tests).
+    pub fn insert(&mut self, netns: u64, table: SocketTable) {
+        self.tables.insert(netns, table);
+    }
+
+    /// The table for `netns`, reading it via `proc` on first use this poll.
+    fn get_or_read(&mut self, netns: u64, proc: &Process) -> &SocketTable {
+        self.tables
+            .entry(netns)
+            .or_insert_with(|| read_socket_table(proc))
+    }
+}
+
+/// Interface name and address reported for a process whose sockets are bound to the
+/// wildcard address (0.0.0.0 / ::), i.e. listening on every interface.
+pub const ANY_INTERFACE: (&str, &str) = ("any", "*");
+
+/// First non-loopback local address among `owned_inodes` that belongs to a known
+/// interface; failing that, `ANY_INTERFACE` if one of them is bound to the wildcard
+/// address.
+pub fn match_owned_sockets(
+    owned_inodes: &[u64],
+    table: &SocketTable,
+    interfaces: &[NetworkInterface],
+) -> Option<(String, String)> {
+    // an IPv4-mapped IPv6 address (::ffff:a.b.c.d, a v4 peer on a dual-stack socket)
+    // is matched as the IPv4 address it stands for
+    let addrs: Vec<IpAddr> = owned_inodes
+        .iter()
+        .filter_map(|inode| table.get(inode))
+        .map(|ip| ip.to_canonical())
+        .collect();
+    addrs
+        .iter()
+        .filter(|ip| !ip.is_loopback())
+        .find_map(|ip| ip_to_interface(*ip, interfaces))
+        .or_else(|| {
+            addrs
+                .iter()
+                .any(|ip| ip.is_unspecified())
+                .then(|| (ANY_INTERFACE.0.to_string(), ANY_INTERFACE.1.to_string()))
+        })
 }
 
 /// Network monitoring main function
@@ -242,10 +447,13 @@ pub async fn monitor_network_usage(
         // scan below - the ring-buffer consumer task keeps folding new deltas into
         // this map concurrently, and we don't want to block it (or hold a lock across
         // blocking syscalls) for the whole scan.
-        let snapshot: Vec<(u32, NetStats)> = {
-            let map = net_stats.lock().unwrap();
-            map.iter().map(|(&pid, &stats)| (pid, stats)).collect()
-        };
+        let snapshot = snapshot_net_stats(net_stats);
+        let seq = next_poll_seq();
+        let pid_set: Option<HashSet<u32>> = pid_list.as_ref().map(|p| p.iter().copied().collect());
+        // Per-namespace socket tables, rebuilt each poll (see NetnsTables).
+        let mut netns_tables = NetnsTables::default();
+        // pids whose stats predate a pid reuse, reset below.
+        let mut reused_pids: Vec<(u32, NetStats)> = Vec::new();
 
         // Fetch the interface list once per poll cycle instead of once (or twice) per PID.
         let interfaces = NetworkInterface::show().unwrap_or_default();
@@ -254,33 +462,54 @@ pub async fn monitor_network_usage(
         // the scan is done. Without this, a pid that ever sent/received data would stay
         // in the map forever, growing it unboundedly on a long-running host.
         let mut dead_pids = Vec::new();
-        // Cache of uid -> username, scoped to this single poll, so N processes owned by
-        // the same user cost one username lookup instead of N when --verbose is set --
-        // this can hit network-backed NSS (LDAP).
+        // Cache of uid -> username, scoped to this single poll (dropped when it ends),
+        // so N processes owned by the same user cost one username lookup instead of N
+        // when --verbose is set -- this can hit network-backed NSS (LDAP).
         let mut username_cache: HashMap<u32, String> = HashMap::new();
-        // Cache of ppid -> parent comm, scoped to this single poll, so N processes
-        // sharing the same parent (common: many children of one shell/container-init)
-        // cost one /proc/<ppid>/stat read instead of N when --verbose is set.
+        // Cache of ppid -> parent comm, scoped to this single poll (dropped when it
+        // ends), so N processes sharing the same parent cost one /proc/<ppid>/stat read
+        // instead of N when --verbose is set.
         let mut parent_comm_cache: HashMap<u32, String> = HashMap::new();
 
         for (pid, stats) in snapshot {
-            // Skip entries with no activity
+            // Liveness first, so idle entries for exited pids are pruned too. Only a
+            // definite "no such process" counts as dead; other errors (e.g. a transient
+            // read failure) leave the entry alone.
+            let proc = match i32::try_from(pid).map(Process::new) {
+                Ok(Ok(proc)) => proc,
+                Ok(Err(ProcError::NotFound(_))) | Err(_) => {
+                    dead_pids.push(pid);
+                    continue;
+                }
+                Ok(Err(_)) => continue,
+            };
+            let stat = match proc.stat() {
+                Ok(stat) => stat,
+                Err(ProcError::NotFound(_)) => {
+                    dead_pids.push(pid);
+                    continue;
+                }
+                Err(_) => continue,
+            };
+
+            let key = ProcKey::new(pid, stat.starttime);
+            let reused = {
+                let mut identity = lock_state(&NET_IDENTITY);
+                check_net_identity(identity.get_or_insert_with(HashMap::new), key, seq)
+            };
+            if reused == NetIdentityCheck::Reused {
+                // The stats belong to a previous holder of this pid.
+                reused_pids.push((pid, stats));
+                continue;
+            }
+
             if !stats.has_activity() {
                 continue;
             }
 
-            // Get process information from procfs
-            let Ok(proc) = Process::new(pid.try_into().unwrap()) else {
-                dead_pids.push(pid);
-                continue;
-            };
-            let Ok(stat) = proc.stat() else {
-                continue;
-            };
-
             // apply PID filter if provided
-            if let Some(pids) = pid_list
-                && !pids.contains(&(stat.pid as u32))
+            if let Some(pids) = &pid_set
+                && !pids.contains(&pid)
             {
                 continue;
             }
@@ -315,7 +544,8 @@ pub async fn monitor_network_usage(
                 (None, None, None)
             };
 
-            let (nic, ip, mac) = get_network_info(pid, &interfaces);
+            let (nic, ip, mac) =
+                network_info_with_tables(&proc, pid, &interfaces, &mut netns_tables);
 
             entries.push(NetworkEntry {
                 pid,
@@ -333,6 +563,21 @@ pub async fn monitor_network_usage(
         }
 
         prune_dead_pids(net_stats, dead_pids);
+        {
+            let mut map = lock_state(net_stats);
+            let mut identity = lock_state(&NET_IDENTITY);
+            let identity = identity.get_or_insert_with(HashMap::new);
+            for (pid, old) in reused_pids {
+                // drop the previous holder's totals but keep deltas that arrived since
+                // the snapshot, and the new pinned identity
+                if let Some(stats) = map.get_mut(&pid) {
+                    subtract_net_snapshot(stats, &old);
+                }
+            }
+            // identities whose stats are gone (pruned/evicted) are dropped too
+            identity.retain(|pid, _| map.contains_key(pid));
+            enforce_net_cap(&mut map, identity, tracking_cap());
+        }
 
         entries
     });
@@ -512,29 +757,46 @@ async fn report_network_stats(
 
 // Get network info for a PID (interface, ip, mac)
 pub fn get_network_info(pid: u32, interfaces: &[NetworkInterface]) -> (String, String, String) {
-    // Try to match process connection to interface
-    if let Some((iface_name, ip)) = get_active_connection_info(pid, interfaces)
-        && let Some(iface) = interfaces.iter().find(|i| i.name == iface_name)
-    {
-        let mac = iface
-            .mac_addr
-            .clone()
-            .unwrap_or_else(|| "00:00:00:00:00:00".to_string());
-        return (iface_name, ip, mac);
-    }
+    let connection = get_active_connection_info(pid, interfaces);
+    network_info_from_connection(connection, interfaces)
+}
 
-    // Fallback: use default interface
-    for iface in interfaces {
-        if iface.name != "lo" && !iface.addr.is_empty() {
-            let ip = iface.addr[0].ip().to_string();
-            let mac = iface
-                .mac_addr
-                .clone()
-                .unwrap_or_else(|| "00:00:00:00:00:00".to_string());
-            return (iface.name.clone(), ip, mac);
+/// `get_network_info` for an already-open process, sharing socket tables across all
+/// pids of the same network namespace within one poll.
+fn network_info_with_tables(
+    proc: &Process,
+    pid: u32,
+    interfaces: &[NetworkInterface],
+    tables: &mut NetnsTables,
+) -> (String, String, String) {
+    let connection = connection_info_with_tables(proc, pid, interfaces, Some(tables));
+    network_info_from_connection(connection, interfaces)
+}
+
+fn network_info_from_connection(
+    connection: Option<(String, String)>,
+    interfaces: &[NetworkInterface],
+) -> (String, String, String) {
+    match connection {
+        Some((iface_name, ip)) if (iface_name.as_str(), ip.as_str()) == ANY_INTERFACE => {
+            (iface_name, ip, "*".into())
         }
+        Some((iface_name, ip)) => match interfaces.iter().find(|i| i.name == iface_name) {
+            Some(iface) => {
+                let mac = iface
+                    .mac_addr
+                    .clone()
+                    .unwrap_or_else(|| "00:00:00:00:00:00".to_string());
+                (iface_name, ip, mac)
+            }
+            None => unknown_network_info(),
+        },
+        // No socket with a known local address: don't guess an interface.
+        None => unknown_network_info(),
     }
+}
 
+fn unknown_network_info() -> (String, String, String) {
     (
         "unknown".into(),
         "0.0.0.0".into(),
@@ -554,10 +816,19 @@ pub(crate) fn get_active_connection_info(
     interfaces: &[NetworkInterface],
 ) -> Option<(String, String)> {
     let proc = Process::new(pid.try_into().ok()?).ok()?;
+    connection_info_with_tables(&proc, pid, interfaces, None)
+}
 
-    let owned_inodes: HashSet<u64> = proc
+fn connection_info_with_tables(
+    proc: &Process,
+    pid: u32,
+    interfaces: &[NetworkInterface],
+    tables: Option<&mut NetnsTables>,
+) -> Option<(String, String)> {
+    let owned_inodes: Vec<u64> = proc
         .fd()
         .ok()?
+        .take(crate::monitor_io_usage::MAX_FDINFO_READS)
         .filter_map(|fd| fd.ok())
         .filter_map(|fd| match fd.target {
             FDTarget::Socket(inode) => Some(inode),
@@ -569,25 +840,14 @@ pub(crate) fn get_active_connection_info(
         return None;
     }
 
-    let tcp_ips = proc
-        .tcp()
-        .unwrap_or_default()
-        .into_iter()
-        .chain(proc.tcp6().unwrap_or_default())
-        .filter(|e| owned_inodes.contains(&e.inode))
-        .map(|e| e.local_address.ip());
-    let udp_ips = proc
-        .udp()
-        .unwrap_or_default()
-        .into_iter()
-        .chain(proc.udp6().unwrap_or_default())
-        .filter(|e| owned_inodes.contains(&e.inode))
-        .map(|e| e.local_address.ip());
-
-    tcp_ips
-        .chain(udp_ips)
-        .filter(|ip| !ip.is_loopback())
-        .find_map(|ip| ip_to_interface(ip, interfaces))
+    // The tables are per network namespace, so read them once per namespace per poll;
+    // fall back to reading them for just this pid if its namespace can't be resolved.
+    match (tables, netns_inode(pid)) {
+        (Some(tables), Some(netns)) => {
+            match_owned_sockets(&owned_inodes, tables.get_or_read(netns, proc), interfaces)
+        }
+        _ => match_owned_sockets(&owned_inodes, &read_socket_table(proc), interfaces),
+    }
 }
 
 // Match an IP address (from either address family) to the interface that owns it.

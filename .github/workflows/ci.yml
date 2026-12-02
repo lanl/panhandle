@@ -29,28 +29,54 @@ jobs:
       fail-fast: false
       matrix:
         config:
+          - os_image: 'almalinux:8'
+            shortname: 'el8'
+            dist: 'el8'
+            runs_on: 'ubuntu-latest'
+            architecture: 'x86_64'
+          - os_image: 'almalinux:8'
+            shortname: 'el8'
+            dist: 'el8'
+            runs_on: 'ubuntu-24.04-arm'
+            architecture: 'aarch64'
           - os_image: 'almalinux:9'
             shortname: 'el9'
+            dist: 'el9'
             runs_on: 'ubuntu-latest'
             architecture: 'x86_64'
           - os_image: 'almalinux:9'
             shortname: 'el9'
+            dist: 'el9'
             runs_on: 'ubuntu-24.04-arm'
             architecture: 'aarch64'
           - os_image: 'almalinux:10'
             shortname: 'el10'
+            dist: 'el10'
             runs_on: 'ubuntu-latest'
             architecture: 'x86_64'
           - os_image: 'almalinux:10'
             shortname: 'el10'
+            dist: 'el10'
             runs_on: 'ubuntu-24.04-arm'
             architecture: 'aarch64'
           - os_image: 'registry.suse.com/suse/sle15:15.5'
             shortname: 'sles'
+            dist: 'sle15-5'
             runs_on: 'ubuntu-latest'
             architecture: 'x86_64'
           - os_image: 'registry.suse.com/suse/sle15:15.5'
             shortname: 'sles'
+            dist: 'sle15-5'
+            runs_on: 'ubuntu-24.04-arm'
+            architecture: 'aarch64'
+          - os_image: 'registry.suse.com/suse/sle15:15.7'
+            shortname: 'sles'
+            dist: 'sle15-7'
+            runs_on: 'ubuntu-latest'
+            architecture: 'x86_64'
+          - os_image: 'registry.suse.com/suse/sle15:15.7'
+            shortname: 'sles'
+            dist: 'sle15-7'
             runs_on: 'ubuntu-24.04-arm'
             architecture: 'aarch64'
         package: ["panhandle"]
@@ -125,7 +151,7 @@ jobs:
           if command -v zypper &> /dev/null; then
               zypper install -y gcc gcc7
           fi
-      
+
       - name: Point bindgen at GCC builtin headers (SLES)
         if: matrix.config.shortname == 'sles'
         run: |
@@ -173,17 +199,17 @@ jobs:
           . "$HOME/.cargo/env"
           cd ${{ matrix.package }}
           export CARGO_TARGET_DIR="./target/${{ matrix.config.architecture }}-unknown-linux-gnu"
-          cargo build --target ${{ matrix.config.architecture }}-unknown-linux-gnu --bin ${{ matrix.package }} --release --all-features
+          cargo build --locked --target ${{ matrix.config.architecture }}-unknown-linux-gnu --bin ${{ matrix.package }} --release --all-features
           echo $CARGO_TARGET_DIR
           ls -al $CARGO_TARGET_DIR/${{ matrix.config.architecture }}-unknown-linux-gnu/release/panhandle
           strip -s $CARGO_TARGET_DIR/${{ matrix.config.architecture }}-unknown-linux-gnu/release/panhandle
-          cargo generate-rpm --package ${{ matrix.package }} --target ${{ matrix.config.architecture }}-unknown-linux-gnu --output ../rpmbuild/${{ matrix.config.shortname }}/
+          cargo generate-rpm --package ${{ matrix.package }} -s "release = \"${{ env.PACKAGE_RELEASE }}.${{ matrix.config.dist }}\"" --target ${{ matrix.config.architecture }}-unknown-linux-gnu --output ../rpmbuild/${{ matrix.config.shortname }}/
 
       - name: Upload Build Artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.package }}-${{ env.PACKAGE_VERSION }}-${{ env.PACKAGE_RELEASE }}.${{ matrix.config.shortname }}.${{ matrix.config.architecture }}.rpm
-          path: rpmbuild/${{ matrix.config.shortname }}
+          name: ${{ matrix.package }}-${{ env.PACKAGE_VERSION }}-${{ env.PACKAGE_RELEASE }}.${{ matrix.config.dist }}.${{ matrix.config.architecture }}.rpm
+          path: rpmbuild/${{ matrix.config.shortname }}/*${{ matrix.config.dist }}*.rpm
 
   deb-build:
     runs-on: ${{ matrix.config.runs_on }}

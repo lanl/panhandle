@@ -598,3 +598,153 @@ fn test_config_exclude_uid_range_inverted_rejected() {
         combined
     );
 }
+
+fn repo_file(rel: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(rel)
+}
+
+/// Run with `--config <path>` as a normal user: a config that passes every check stops at
+/// the root check, which comes after argument validation. Never as root: cargo runs these
+/// tests through `sudo -E`, and as root panhandle would start enforcing whatever blocking
+/// the config sets up, machine-wide. So under root the binary runs as `nobody`, and the
+/// check is skipped if `nobody` can't execute it (e.g. a home directory it can't enter).
+fn assert_config_valid(path: &std::path::Path) {
+    use std::os::unix::process::CommandExt;
+    let mut cmd = panhandle_bin();
+    cmd.args(["--config", path.to_str().unwrap()]);
+    if is_root() {
+        cmd.uid(NOBODY).gid(NOBODY);
+    }
+    let output = match cmd.output() {
+        Ok(output) => output,
+        Err(e) if is_root() => {
+            eprintln!("skipping: can't run panhandle as nobody: {e}");
+            return;
+        }
+        Err(e) => panic!("Failed to execute panhandle: {e}"),
+    };
+    let all = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if is_root() && (all.contains("ermission denied") || output.status.code() == Some(126)) {
+        eprintln!("skipping: nobody can't execute panhandle: {all}");
+        return;
+    }
+    assert!(
+        all.contains("must run as root"),
+        "{} should pass validation, got: {all}",
+        path.display()
+    );
+}
+
+const NOBODY: u32 = 65534;
+
+fn is_root() -> bool {
+    // SAFETY: geteuid has no preconditions
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// The config shipped as /opt/panhandle/panhandle.yaml is valid as installed.
+#[test]
+fn test_shipped_config_is_valid() {
+    assert_config_valid(&repo_file("files/config.yaml"));
+}
+
+/// Every top-level option the shipped config shows commented out is a valid key with a
+/// valid example value, so uncommenting one never breaks the service.
+#[test]
+fn test_shipped_config_examples_are_valid() {
+    let text = fs::read_to_string(repo_file("files/config.yaml")).unwrap();
+    let uncommented: String = text
+        .lines()
+        .map(|line| match line.strip_prefix("# ") {
+            // only top-level keys; prose comments have no "key:" form
+            Some(rest)
+                if rest.split_once(':').is_some_and(|(k, _)| {
+                    !k.is_empty() && k.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+                }) =>
+            {
+                // the cgroup example needn't exist on the test host
+                if rest.starts_with("cgroup:") {
+                    String::new()
+                } else {
+                    rest.to_string()
+                }
+            }
+            _ => line.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(uncommented.contains("\nallow_system_wide:"));
+    let path = temp_config_path("config_examples.yaml");
+    fs::write(&path, uncommented).unwrap();
+    assert_config_valid(&path);
+}
+
+/// Every config-file key appears in the shipped example config.
+#[test]
+fn test_shipped_config_lists_every_key() {
+    let text = fs::read_to_string(repo_file("files/config.yaml")).unwrap();
+    let help = String::from_utf8_lossy(&panhandle_bin().arg("--help").output().unwrap().stdout)
+        .to_string();
+    for flag in long_flags(&help) {
+        if ["config", "help", "version"].contains(&flag.as_str()) {
+            continue;
+        }
+        let key = flag.replace('-', "_");
+        assert!(
+            text.contains(&format!("{key}:")),
+            "files/config.yaml doesn't mention `{key}`"
+        );
+    }
+}
+
+fn long_flags(help: &str) -> Vec<String> {
+    let mut flags: Vec<String> = help
+        .split_whitespace()
+        .filter_map(|w| w.strip_prefix("--"))
+        .map(|w| {
+            w.trim_end_matches(|c: char| !c.is_ascii_alphanumeric())
+                .to_string()
+        })
+        .filter(|w| !w.is_empty() && w.chars().all(|c| c.is_ascii_lowercase() || c == '-'))
+        .collect();
+    flags.sort();
+    flags.dedup();
+    flags
+}
+
+/// Every long option in `--help` and `output --help` is documented in the man page.
+#[test]
+fn test_man_page_documents_every_option() {
+    let man = fs::read_to_string(repo_file("files/panhandle.man")).unwrap();
+    for args in [vec!["--help"], vec!["output", "--help"]] {
+        let help = String::from_utf8_lossy(&panhandle_bin().args(&args).output().unwrap().stdout)
+            .to_string();
+        for flag in long_flags(&help) {
+            if flag == "help" {
+                continue;
+            }
+            assert!(
+                man.contains(&format!("--{flag}")),
+                "man page doesn't document --{flag}"
+            );
+        }
+    }
+}
+
+/// The man page header carries the crate version.
+#[test]
+fn test_man_page_version_matches_crate() {
+    let man = fs::read_to_string(repo_file("files/panhandle.man")).unwrap();
+    let header = man.lines().next().unwrap();
+    assert!(
+        header.contains(&format!("panhandle {}", env!("CARGO_PKG_VERSION"))),
+        "man page header `{header}` should name version {}",
+        env!("CARGO_PKG_VERSION")
+    );
+}

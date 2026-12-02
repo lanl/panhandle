@@ -52,9 +52,9 @@ fn record_recv_start(thread_id: u32) {
 // happen to run on the thread-group leader. TCP and UDP wait time both report under
 // the same pid, since "Network_Wait" is meant to be protocol-agnostic time spent
 // waiting on any socket read; userspace folds both into one accumulator per process.
-// tcp_recvmsg and udp_recvmsg have 6 parameters before 5.19 and 5 after (`nonblock`
-// was dropped), and an fexit program finds the return value in the context slot after
-// the arguments. Reading it there instead of through bpf_get_func_ret keeps --bound
+// tcp_recvmsg and udp_recvmsg have 6 parameters before 5.19, 5 from then (`nonblock`
+// was dropped) and 4 on kernels from 2026 (`addr_len` was dropped), and an fexit
+// program finds the return value in the context slot after the arguments. Reading it there instead of through bpf_get_func_ret keeps --bound
 // working before 5.17. Each exit program comes in one variant per parameter count,
 // since the verifier only accepts a constant context offset; userspace attaches the
 // one matching the running kernel's BTF, or the `_any` variant (which records every
@@ -112,6 +112,7 @@ macro_rules! recv_exit {
     };
 }
 
+recv_exit!(tcp_recvmsg_exit_4, "tcp_recvmsg", 4);
 recv_exit!(tcp_recvmsg_exit_5, "tcp_recvmsg", 5);
 recv_exit!(tcp_recvmsg_exit_6, "tcp_recvmsg", 6);
 recv_exit!(tcp_recvmsg_exit_any, "tcp_recvmsg", 0);
@@ -122,6 +123,7 @@ pub fn udp_recvmsg_entry(_ctx: FEntryContext) -> u32 {
     0
 }
 
+recv_exit!(udp_recvmsg_exit_4, "udp_recvmsg", 4);
 recv_exit!(udp_recvmsg_exit_5, "udp_recvmsg", 5);
 recv_exit!(udp_recvmsg_exit_6, "udp_recvmsg", 6);
 recv_exit!(udp_recvmsg_exit_any, "udp_recvmsg", 0);

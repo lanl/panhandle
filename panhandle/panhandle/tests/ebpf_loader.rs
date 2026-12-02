@@ -431,9 +431,13 @@ fn test_blocking_offsets_match_globals() {
 #[test]
 fn test_recvmsg_exit_variant() {
     for func in ["tcp_recvmsg", "udp_recvmsg"] {
-        assert_eq!(recvmsg_exit_variant(func, Ok(5)), format!("{func}_exit_5"));
-        assert_eq!(recvmsg_exit_variant(func, Ok(6)), format!("{func}_exit_6"));
-        for n in [0, 4, 7] {
+        for n in [4, 5, 6] {
+            assert_eq!(
+                recvmsg_exit_variant(func, Ok(n)),
+                format!("{func}_exit_{n}")
+            );
+        }
+        for n in [0, 3, 7] {
             assert_eq!(
                 recvmsg_exit_variant(func, Ok(n)),
                 format!("{func}_exit_any")
@@ -446,13 +450,17 @@ fn test_recvmsg_exit_variant() {
     }
 }
 
-/// Parameter counts of a 5.14 kernel (RHEL 9) and of 6.12, for the functions
-/// socket_probes looks up.
-fn kernel_params(modern: bool) -> impl Fn(&str) -> Result<u32, String> {
+/// Parameter counts of a 5.14 kernel (RHEL 9), of 6.12, and of a kernel without
+/// recvmsg's addr_len (`newest`), for the functions socket_probes looks up.
+fn kernel_params(modern: bool, newest: bool) -> impl Fn(&str) -> Result<u32, String> {
     move |func| {
         let n = match func {
             "inet_csk_accept" => Some(if modern { 2 } else { 4 }),
-            "tcp_recvmsg" | "udp_recvmsg" | "udpv6_recvmsg" => Some(if modern { 5 } else { 6 }),
+            "tcp_recvmsg" | "udp_recvmsg" | "udpv6_recvmsg" => Some(match (modern, newest) {
+                (_, true) => 4,
+                (true, false) => 5,
+                (false, false) => 6,
+            }),
             "tcp_sendpage" => (!modern).then_some(5),
             "udpv6_init_sock" | "__inet_csk_reqsk_queue_drop" => modern.then_some(1),
             "udpv6_sendmsg" | "udpv6_destroy_sock" | "tcp_v6_connect" => Some(3),
@@ -464,10 +472,14 @@ fn kernel_params(modern: bool) -> impl Fn(&str) -> Result<u32, String> {
 
 #[test]
 fn test_socket_probes_follow_kernel() {
-    for modern in [false, true] {
-        let (probes, udp_skip_inet6) = socket_probes(kernel_params(modern));
+    for (modern, newest) in [(false, false), (true, false), (true, true)] {
+        let (probes, udp_skip_inet6) = socket_probes(kernel_params(modern, newest));
         let programs: Vec<_> = probes.iter().map(|p| p.program).collect();
-        let suffix = if modern { "5" } else { "6" };
+        let suffix = match (modern, newest) {
+            (_, true) => "4",
+            (true, false) => "5",
+            (false, false) => "6",
+        };
         for recv in ["tcp_recvmsg", "udp_recvmsg", "udpv6_recvmsg"] {
             assert!(
                 programs.contains(&format!("sock_{recv}_{suffix}").as_str()),

@@ -333,7 +333,7 @@ mod tests {
         );
     }
 
-    // tcp_recvmsg has had 5 or 6 parameters depending on the kernel
+    // tcp_recvmsg has had 4, 5 or 6 parameters depending on the kernel
     #[test]
     fn kernel_recvmsg_param_counts_are_plausible() {
         let Ok(btf) = std::fs::read(KERNEL_BTF_PATH) else {
@@ -341,7 +341,7 @@ mod tests {
         };
         for func in ["tcp_recvmsg", "udp_recvmsg"] {
             let n = func_param_count(&btf, func).expect(func);
-            assert!((5..=6).contains(&n), "{func} has {n} parameters");
+            assert!((4..=6).contains(&n), "{func} has {n} parameters");
         }
     }
 

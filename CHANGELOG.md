@@ -28,6 +28,10 @@
     6.5 was not counted.
   - `UDP` is now the number of open UDP sockets (IPv4 and IPv6), not a flag
     for a UDP send during the poll.
+- Fixed: on kernels where `tcp_recvmsg`/`udp_recvmsg` no longer take
+  `addr_len` (4 parameters, e.g. the GitHub runners' kernel), `--socket`
+  dropped received bytes and `--bound` counted failed receives as waits.
+  Both now have a 4-parameter variant.
 - CI: the lint job installs clippy for nightly (the eBPF crate's lint failed
   without it), and tests that load the eBPF object skip when creating BPF maps
   isn't permitted (CI's container runs as root but can't), instead of only when

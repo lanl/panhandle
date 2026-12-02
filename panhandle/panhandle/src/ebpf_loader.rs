@@ -185,17 +185,29 @@ pub fn socket_probes(
         (
             "tcp_recvmsg",
             false,
-            &[(5, "sock_tcp_recvmsg_5"), (6, "sock_tcp_recvmsg_6")],
+            &[
+                (4, "sock_tcp_recvmsg_4"),
+                (5, "sock_tcp_recvmsg_5"),
+                (6, "sock_tcp_recvmsg_6"),
+            ],
         ),
         (
             "udp_recvmsg",
             false,
-            &[(5, "sock_udp_recvmsg_5"), (6, "sock_udp_recvmsg_6")],
+            &[
+                (4, "sock_udp_recvmsg_4"),
+                (5, "sock_udp_recvmsg_5"),
+                (6, "sock_udp_recvmsg_6"),
+            ],
         ),
         (
             "udpv6_recvmsg",
             true,
-            &[(5, "sock_udpv6_recvmsg_5"), (6, "sock_udpv6_recvmsg_6")],
+            &[
+                (4, "sock_udpv6_recvmsg_4"),
+                (5, "sock_udpv6_recvmsg_5"),
+                (6, "sock_udpv6_recvmsg_6"),
+            ],
         ),
     ];
     for (function, optional, by_count) in variants {
@@ -245,13 +257,15 @@ pub struct LoadedEbpf {
 /// a warning, to the `_any` variant, which can't skip failed receives.
 pub fn recvmsg_exit_variant(func: &str, nargs: std::result::Result<u32, String>) -> &'static str {
     match (func, nargs) {
+        ("tcp_recvmsg", Ok(4)) => "tcp_recvmsg_exit_4",
         ("tcp_recvmsg", Ok(5)) => "tcp_recvmsg_exit_5",
         ("tcp_recvmsg", Ok(6)) => "tcp_recvmsg_exit_6",
+        ("udp_recvmsg", Ok(4)) => "udp_recvmsg_exit_4",
         ("udp_recvmsg", Ok(5)) => "udp_recvmsg_exit_5",
         ("udp_recvmsg", Ok(6)) => "udp_recvmsg_exit_6",
         (func, result) => {
             let why = match result {
-                Ok(n) => format!("{func} has {n} parameters, expected 5 or 6"),
+                Ok(n) => format!("{func} has {n} parameters, expected 4, 5 or 6"),
                 Err(e) => e,
             };
             log::warn!("--bound: {why}; failed {func} calls will be counted as waits");

@@ -486,28 +486,32 @@ pub fn sock_udpv6_sendmsg(ctx: FExitContext) -> u32 {
     0
 }
 
-// tcp_recvmsg/udp_recvmsg/udpv6_recvmsg(sk, msg, len, [nonblock,] flags, addr_len) ->
-// bytes copied, or -errno. `nonblock` was dropped in 5.19, so there's one program per
-// parameter count; flags is two slots before the return value either way. A MSG_PEEK
-// read leaves the data to be read again, so it isn't counted.
+// tcp_recvmsg/udp_recvmsg/udpv6_recvmsg(sk, msg, len, [nonblock,] flags, [addr_len]) ->
+// bytes copied, or -errno. `nonblock` was dropped in 5.19 and `addr_len` in 2026 (also
+// in some stable kernels), so there's one program per parameter count, with flags at
+// slot 4, 3 or 3 and the return value after the arguments. A MSG_PEEK read leaves the data to be read again, so it
+// isn't counted.
 macro_rules! recv_exit {
-    ($name:ident, $func:literal, $kind:expr, $slot:literal) => {
+    ($name:ident, $func:literal, $kind:expr, $flags_slot:literal, $ret_slot:literal) => {
         #[fexit(function = $func)]
         pub fn $name(ctx: FExitContext) -> u32 {
-            if ctx.arg::<i64>($slot - 2) & MSG_PEEK == 0 {
-                process_io(ctx.arg(0), $kind, 0, ctx.arg::<i64>($slot) as i32);
+            if ctx.arg::<i64>($flags_slot) & MSG_PEEK == 0 {
+                process_io(ctx.arg(0), $kind, 0, ctx.arg::<i64>($ret_slot) as i32);
             }
             0
         }
     };
 }
 
-recv_exit!(sock_tcp_recvmsg_5, "tcp_recvmsg", KIND_TCP, 5);
-recv_exit!(sock_tcp_recvmsg_6, "tcp_recvmsg", KIND_TCP, 6);
-recv_exit!(sock_udp_recvmsg_5, "udp_recvmsg", KIND_UDP, 5);
-recv_exit!(sock_udp_recvmsg_6, "udp_recvmsg", KIND_UDP, 6);
-recv_exit!(sock_udpv6_recvmsg_5, "udpv6_recvmsg", KIND_UDP, 5);
-recv_exit!(sock_udpv6_recvmsg_6, "udpv6_recvmsg", KIND_UDP, 6);
+recv_exit!(sock_tcp_recvmsg_4, "tcp_recvmsg", KIND_TCP, 3, 4);
+recv_exit!(sock_tcp_recvmsg_5, "tcp_recvmsg", KIND_TCP, 3, 5);
+recv_exit!(sock_tcp_recvmsg_6, "tcp_recvmsg", KIND_TCP, 4, 6);
+recv_exit!(sock_udp_recvmsg_4, "udp_recvmsg", KIND_UDP, 3, 4);
+recv_exit!(sock_udp_recvmsg_5, "udp_recvmsg", KIND_UDP, 3, 5);
+recv_exit!(sock_udp_recvmsg_6, "udp_recvmsg", KIND_UDP, 4, 6);
+recv_exit!(sock_udpv6_recvmsg_4, "udpv6_recvmsg", KIND_UDP, 3, 4);
+recv_exit!(sock_udpv6_recvmsg_5, "udpv6_recvmsg", KIND_UDP, 3, 5);
+recv_exit!(sock_udpv6_recvmsg_6, "udpv6_recvmsg", KIND_UDP, 4, 6);
 
 // tcp_read_sock(sk, desc, recv_actor) -> bytes consumed: splice() out of a TCP socket,
 // and in-kernel readers (kTLS, sockmap) that may run in softirq or a worker, so the

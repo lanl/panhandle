@@ -129,7 +129,7 @@ build-rpm-el8_x86_64:
     - export CARGO_TARGET_DIR="./target/x86_64-unknown-linux-gnu"
     - strip -s target/x86_64-unknown-linux-gnu/release/panhandle
     - ~/.cargo/bin/cargo generate-rpm --arch x86_64 --package panhandle -s 'release = "'"$RELEASE.el8"'"' --output $CI_PROJECT_DIR/rpmbuild/el8/
-    - mv $CI_PROJECT_DIR/rpmbuild/el8/panhandle-*.x86_64.rpm $CI_PROJECT_DIR/rpmbuild/el8/panhandle-$VERSION-$RELEASE.el8.x86_64.rpm
+    - for f in $CI_PROJECT_DIR/rpmbuild/el8/panhandle-*.x86_64.rpm; do [ "$f" -ef "$CI_PROJECT_DIR/rpmbuild/el8/panhandle-$VERSION-$RELEASE.el8.x86_64.rpm" ] || mv "$f" "$CI_PROJECT_DIR/rpmbuild/el8/panhandle-$VERSION-$RELEASE.el8.x86_64.rpm"; done
     # clean
     - ~/.cargo/bin/cargo clean
   artifacts:
@@ -161,7 +161,7 @@ build-rpm-el8_aarch64:
     - export CARGO_TARGET_DIR="./target/aarch64-unknown-linux-gnu"
     - strip -s $CARGO_TARGET_DIR/release/panhandle
     - ~/.cargo/bin/cargo  generate-rpm --arch aarch64 --package panhandle -s 'release = "'"$RELEASE.el8"'"' --output $CI_PROJECT_DIR/rpmbuild/el8/
-    - mv $CI_PROJECT_DIR/rpmbuild/el8/panhandle-*.aarch64.rpm $CI_PROJECT_DIR/rpmbuild/el8/panhandle-$VERSION-$RELEASE.el8.aarch64.rpm
+    - for f in $CI_PROJECT_DIR/rpmbuild/el8/panhandle-*.aarch64.rpm; do [ "$f" -ef "$CI_PROJECT_DIR/rpmbuild/el8/panhandle-$VERSION-$RELEASE.el8.aarch64.rpm" ] || mv "$f" "$CI_PROJECT_DIR/rpmbuild/el8/panhandle-$VERSION-$RELEASE.el8.aarch64.rpm"; done
     # clean
     - ~/.cargo/bin/cargo clean
   artifacts:
@@ -197,7 +197,7 @@ build-rpm-el9_x86_64:
     - export CARGO_TARGET_DIR="./target/x86_64-unknown-linux-gnu"
     - strip -s $CARGO_TARGET_DIR/release/panhandle
     - ~/.cargo/bin/cargo generate-rpm --arch x86_64 --package panhandle -s 'release = "'"$RELEASE.el9"'"' --output $CI_PROJECT_DIR/rpmbuild/el9/
-    - mv $CI_PROJECT_DIR/rpmbuild/el9/panhandle-*.x86_64.rpm $CI_PROJECT_DIR/rpmbuild/el9/panhandle-$VERSION-$RELEASE.el9.x86_64.rpm
+    - for f in $CI_PROJECT_DIR/rpmbuild/el9/panhandle-*.x86_64.rpm; do [ "$f" -ef "$CI_PROJECT_DIR/rpmbuild/el9/panhandle-$VERSION-$RELEASE.el9.x86_64.rpm" ] || mv "$f" "$CI_PROJECT_DIR/rpmbuild/el9/panhandle-$VERSION-$RELEASE.el9.x86_64.rpm"; done
     # clean
     - ~/.cargo/bin/cargo clean
   artifacts:
@@ -229,7 +229,7 @@ build-rpm-el9_aarch64:
     - export CARGO_TARGET_DIR="./target/aarch64-unknown-linux-gnu"
     - strip -s $CARGO_TARGET_DIR/release/panhandle
     - ~/.cargo/bin/cargo  generate-rpm --arch aarch64 --package panhandle -s 'release = "'"$RELEASE.el9"'"' --output $CI_PROJECT_DIR/rpmbuild/el9/
-    - mv $CI_PROJECT_DIR/rpmbuild/el9/panhandle-*.aarch64.rpm $CI_PROJECT_DIR/rpmbuild/el9/panhandle-$VERSION-$RELEASE.el9.aarch64.rpm
+    - for f in $CI_PROJECT_DIR/rpmbuild/el9/panhandle-*.aarch64.rpm; do [ "$f" -ef "$CI_PROJECT_DIR/rpmbuild/el9/panhandle-$VERSION-$RELEASE.el9.aarch64.rpm" ] || mv "$f" "$CI_PROJECT_DIR/rpmbuild/el9/panhandle-$VERSION-$RELEASE.el9.aarch64.rpm"; done
     # clean
     - ~/.cargo/bin/cargo clean
   artifacts:
@@ -265,7 +265,7 @@ build-rpm-el10_x86_64:
     - export CARGO_TARGET_DIR="./target/x86_64-unknown-linux-gnu"
     - strip -s $CARGO_TARGET_DIR/release/panhandle
     - ~/.cargo/bin/cargo generate-rpm --arch x86_64 --package panhandle -s 'release = "'"$RELEASE.el10"'"' --output $CI_PROJECT_DIR/rpmbuild/el10/
-    - mv $CI_PROJECT_DIR/rpmbuild/el10/panhandle-*.x86_64.rpm $CI_PROJECT_DIR/rpmbuild/el10/panhandle-$VERSION-$RELEASE.el10.x86_64.rpm
+    - for f in $CI_PROJECT_DIR/rpmbuild/el10/panhandle-*.x86_64.rpm; do [ "$f" -ef "$CI_PROJECT_DIR/rpmbuild/el10/panhandle-$VERSION-$RELEASE.el10.x86_64.rpm" ] || mv "$f" "$CI_PROJECT_DIR/rpmbuild/el10/panhandle-$VERSION-$RELEASE.el10.x86_64.rpm"; done
     # clean
     - ~/.cargo/bin/cargo clean
   artifacts:
@@ -297,7 +297,7 @@ build-rpm-el10_aarch64:
     - export CARGO_TARGET_DIR="./target/aarch64-unknown-linux-gnu"
     - strip -s $CARGO_TARGET_DIR/release/panhandle
     - ~/.cargo/bin/cargo  generate-rpm --arch aarch64 --package panhandle -s 'release = "'"$RELEASE.el10"'"' --output $CI_PROJECT_DIR/rpmbuild/el10/
-    - mv $CI_PROJECT_DIR/rpmbuild/el10/panhandle-*.aarch64.rpm $CI_PROJECT_DIR/rpmbuild/el10/panhandle-$VERSION-$RELEASE.el10.aarch64.rpm
+    - for f in $CI_PROJECT_DIR/rpmbuild/el10/panhandle-*.aarch64.rpm; do [ "$f" -ef "$CI_PROJECT_DIR/rpmbuild/el10/panhandle-$VERSION-$RELEASE.el10.aarch64.rpm" ] || mv "$f" "$CI_PROJECT_DIR/rpmbuild/el10/panhandle-$VERSION-$RELEASE.el10.aarch64.rpm"; done
     # clean
     - ~/.cargo/bin/cargo clean
   artifacts:
@@ -337,7 +337,7 @@ build-rpm-suse-15.5_x86_64:
     - export CARGO_TARGET_DIR="./target/x86_64-unknown-linux-gnu"
     - strip -s $CARGO_TARGET_DIR/release/panhandle
     - ~/.cargo/bin/cargo generate-rpm --arch x86_64 --package panhandle -s 'release = "'"$RELEASE.sle15-5"'"' --output $CI_PROJECT_DIR/rpmbuild/sles/
-    - mv $CI_PROJECT_DIR/rpmbuild/sles/panhandle-*.x86_64.rpm $CI_PROJECT_DIR/rpmbuild/sles/panhandle-$VERSION-$RELEASE.sle15-5.x86_64.rpm
+    - for f in $CI_PROJECT_DIR/rpmbuild/sles/panhandle-*.x86_64.rpm; do [ "$f" -ef "$CI_PROJECT_DIR/rpmbuild/sles/panhandle-$VERSION-$RELEASE.sle15-5.x86_64.rpm" ] || mv "$f" "$CI_PROJECT_DIR/rpmbuild/sles/panhandle-$VERSION-$RELEASE.sle15-5.x86_64.rpm"; done
     # clean
     - ~/.cargo/bin/cargo clean
   artifacts:
@@ -373,7 +373,7 @@ build-rpm-suse-15.5_aarch64:
     - export CARGO_TARGET_DIR="./target/aarch64-unknown-linux-gnu"
     - strip -s $CARGO_TARGET_DIR/release/panhandle
     - ~/.cargo/bin/cargo  generate-rpm --arch aarch64 --package panhandle -s 'release = "'"$RELEASE.sle15-5"'"' --output $CI_PROJECT_DIR/rpmbuild/sles/
-    - mv $CI_PROJECT_DIR/rpmbuild/sles/panhandle-*.aarch64.rpm $CI_PROJECT_DIR/rpmbuild/sles/panhandle-$VERSION-$RELEASE.sle15-5.aarch64.rpm
+    - for f in $CI_PROJECT_DIR/rpmbuild/sles/panhandle-*.aarch64.rpm; do [ "$f" -ef "$CI_PROJECT_DIR/rpmbuild/sles/panhandle-$VERSION-$RELEASE.sle15-5.aarch64.rpm" ] || mv "$f" "$CI_PROJECT_DIR/rpmbuild/sles/panhandle-$VERSION-$RELEASE.sle15-5.aarch64.rpm"; done
     # clean
     - ~/.cargo/bin/cargo clean
   artifacts:
@@ -413,7 +413,7 @@ build-rpm-suse-15.7_x86_64:
     - export CARGO_TARGET_DIR="./target/x86_64-unknown-linux-gnu"
     - strip -s $CARGO_TARGET_DIR/release/panhandle
     - ~/.cargo/bin/cargo generate-rpm --arch x86_64 --package panhandle -s 'release = "'"$RELEASE.sle15-7"'"' --output $CI_PROJECT_DIR/rpmbuild/sles/
-    - mv $CI_PROJECT_DIR/rpmbuild/sles/panhandle-*.x86_64.rpm $CI_PROJECT_DIR/rpmbuild/sles/panhandle-$VERSION-$RELEASE.sle15-7.x86_64.rpm
+    - for f in $CI_PROJECT_DIR/rpmbuild/sles/panhandle-*.x86_64.rpm; do [ "$f" -ef "$CI_PROJECT_DIR/rpmbuild/sles/panhandle-$VERSION-$RELEASE.sle15-7.x86_64.rpm" ] || mv "$f" "$CI_PROJECT_DIR/rpmbuild/sles/panhandle-$VERSION-$RELEASE.sle15-7.x86_64.rpm"; done
     # clean
     - ~/.cargo/bin/cargo clean
   artifacts:
@@ -449,7 +449,7 @@ build-rpm-suse-15.7_aarch64:
     - export CARGO_TARGET_DIR="./target/aarch64-unknown-linux-gnu"
     - strip -s $CARGO_TARGET_DIR/release/panhandle
     - ~/.cargo/bin/cargo  generate-rpm --arch aarch64 --package panhandle -s 'release = "'"$RELEASE.sle15-7"'"' --output $CI_PROJECT_DIR/rpmbuild/sles/
-    - mv $CI_PROJECT_DIR/rpmbuild/sles/panhandle-*.aarch64.rpm $CI_PROJECT_DIR/rpmbuild/sles/panhandle-$VERSION-$RELEASE.sle15-7.aarch64.rpm
+    - for f in $CI_PROJECT_DIR/rpmbuild/sles/panhandle-*.aarch64.rpm; do [ "$f" -ef "$CI_PROJECT_DIR/rpmbuild/sles/panhandle-$VERSION-$RELEASE.sle15-7.aarch64.rpm" ] || mv "$f" "$CI_PROJECT_DIR/rpmbuild/sles/panhandle-$VERSION-$RELEASE.sle15-7.aarch64.rpm"; done
     # clean
     - ~/.cargo/bin/cargo clean
   artifacts:

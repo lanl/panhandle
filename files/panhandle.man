@@ -20,10 +20,10 @@ On/off options (such as \fB--json\fP, \fB--quiet\fP, \fB--cpu\fP or \fB--bash\fP
 In a config file, \fBsyslog:\fP with no value (or an empty string) means local syslog (\fI/dev/log\fP), the same as a bare \fB--syslog\fP.
 .TP
 \fB-d, --debug\fP
-Debug logging: eBPF load/attach details, config-merge provenance and per-poll scan summaries. Events are logged locally in JSON form.
+Debug logging: eBPF load/attach details, config-merge provenance and per-poll scan summaries. The periodic monitor reports (cpu, gpu, io, memory, socket, faults, bound) are logged locally in JSON form; execve and shell events follow \fB--json\fP.
 .TP
 \fB-e, --executables\fI <EXECUTABLES>\fR
-Specify a comma separated list of absolute executable paths to exclusively monitor. Maximum limit is 20 paths as listed; the canonical form of each path (e.g. /usr/bin/ls for /bin/ls) is added automatically and does not count against the limit. Empty entries are rejected. Applies to execve events only; \fB--bash\fP and \fB--zsh\fP shell lines are always reported.
+Specify a comma separated list of absolute executable paths to exclusively monitor; a relative path is an error. Maximum limit is 20 paths as listed; the canonical form of each path (e.g. /usr/bin/ls for /bin/ls) is added automatically and does not count against the limit. Empty entries are rejected. Applies to execve events only; \fB--bash\fP and \fB--zsh\fP shell lines are always reported.
 .TP
 \fB--pid-list\fI <PIDS>\fR
 Specify a list of PIDs to track when using the following metric collection options: CPU, GPU, memory, memory_faults, socket, io, bound. Leaving empty defaults to showing global (all PIDs) usage.
@@ -62,16 +62,16 @@ Report network and socket information, such as open TCP connections, states, and
 Receive a report of CPU usage over time. Nothing is reported on the first poll, and a new process is reported from its second sample on. Kernel threads are skipped unless listed in --pid-list. Filter by pid using --pid-list. Specify information polling interval with --poll.
 .TP
 \fB--gpu\fP
-Receive a report of NVIDIA GPU usage over time, via NVML (the NVIDIA driver). Without a driver a warning is logged and nothing is reported. Fields a GPU doesn't support (e.g. encoder/decoder on A100/H100) are 0. Filter by pid using --pid-list. Specify information polling interval with --poll.
+Receive a report of NVIDIA GPU usage over time, via NVML (the NVIDIA driver). Without a driver a warning is logged and nothing is reported. Each process line includes its SM (streaming multiprocessor) utilization, averaged with VRAM, encoder and decoder over the samples NVML took since the previous poll. Each GPU summary includes its index and UUID (JSON \fBGPU_Index\fP and \fBGPU_UUID\fP). Fields a GPU doesn't support (e.g. encoder/decoder on A100/H100) are 0, except the temperature, which is left out when unavailable. If the driver stops responding (e.g. a lost GPU or a driver reload), a warning is logged and NVML is reinitialized every 10 polls until it works again. Filter by pid using --pid-list. Specify information polling interval with --poll.
 .TP
 \fB--memory\fP
 Receive a report of per-PID memory usage over time, such as RSS and stack usage. Filter by pid using --pid-list. Specify information polling interval with --poll.
 .TP
 \fB--io\fP
-Receive a report of per-PID I/O usage over time, such as disk reads/writes, open fds and unique inodes. Processes with no I/O and no open fds, and kernel threads, are skipped. Unique inodes need kernel 5.14+ (n/a otherwise) and are counted over at most 4096 fds per process; past that the count is a lower bound. Filter by pid using --pid-list. Specify information polling interval with --poll.
+Receive a report of per-PID I/O usage over time, such as disk reads/writes, open fds and unique inodes. Processes with no I/O and no open fds, and kernel threads, are skipped. Unique inodes need kernel 5.14+ (n/a otherwise) and are counted over at most 4096 fds per process; past that the count is a lower bound. They are recounted when a process's number of open fds changes, and otherwise every 10 polls. If a scan takes longer than the poll interval (at least 30 seconds), e.g. on a hung network filesystem, "io scan stalled" is logged and io polls are skipped until it finishes. Filter by pid using --pid-list. Specify information polling interval with --poll.
 .TP
 \fB--bound\fP
-Receive a report of what processes are bound by through per process delay counts and delay times. Includes memory, cpu, io, and network. Requires kernel BTF; network wait times need fentry/fexit (5.5+). Block I/O, swap-in and page waits need delay accounting (kernel.task_delayacct=1 or the delayacct boot option) and are n/a without it. If taskstats doesn't work on the kernel, only network waits are reported.
+Receive a report of what processes are bound by through per process delay counts and delay times. Includes memory, cpu, io, and network. Requires kernel BTF; network wait times need fentry/fexit (5.5+). Block I/O, swap-in and page waits need delay accounting (kernel.task_delayacct=1 or the delayacct boot option) and are n/a without it. If taskstats queries fail, only network waits are reported and taskstats is tried again every 10 polls.
 .TP
 \fB-v, --verbose\fP
 Verbose output: adds parent process (PPID/Parent_Comm), owner (UID/Username), and process state to the periodic cpu/gpu/io/memory/socket/fault reports. Also prints the effective arguments at startup.
@@ -97,10 +97,10 @@ With no \fB--comm-allow\fP or \fB--comm-deny\fP, nothing is blocked (panhandle w
 Specify a comma separated list of file paths to be blocked when blocking processes using --syscalls. Provide comm_allow or comm_deny to control which processes are blocked. Paths are matched on the file actually opened, so symlinks in a path (e.g. /bin -> /usr/bin) are resolved at startup; a path that does not exist yet is matched as written. Maximum 64 paths, 255 bytes each; a path that resolves to more than 255 bytes is rejected.
 .TP
 \fB--comm-allow\fI <COMMS>\fR
-Specify a comma separated list of process names (comm) that will be allowed to execute the syscalls specified in --syscalls. For execve, the name matched is the program being started (its file name, truncated to 15 characters), not the process starting it; a script also needs its interpreter listed. Without \fB--cgroup\fP this applies machine-wide and needs \fB--allow-system-wide\fP. \fB--comm-allow\fP and \fB--comm-deny\fP cannot be used together. Maximum 64 process names, 15 bytes each.
+Specify a comma separated list of process names (comm) that will be allowed to execute the syscalls specified in --syscalls. For execve, the name matched is the program being started (its file name, truncated to 15 characters), not the process starting it; a script also needs its interpreter listed. Without \fB--cgroup\fP this applies machine-wide and needs \fB--allow-system-wide\fP. \fB--comm-allow\fP and \fB--comm-deny\fP cannot be used together. Given on the command line, it replaces a \fBcomm_allow\fP or \fBcomm_deny\fP list from the config file. Maximum 64 process names, 15 bytes each.
 .TP
 \fB--comm-deny\fI <COMMS>\fR
-Specify a comma separated list of process names (comm) that will be denied from executing the syscalls specified in --syscalls. For execve, a listed name is blocked both from being started (matched on the program's file name, or a script's interpreter) and from starting other programs, including through a file descriptor (/dev/fd/N, fexecve). Maximum 64 process names, 15 bytes each.
+Specify a comma separated list of process names (comm) that will be denied from executing the syscalls specified in --syscalls. For execve, a listed name is blocked both from being started (matched on the program's file name, or a script's interpreter) and from starting other programs, including through a file descriptor (/dev/fd/N, fexecve). Given on the command line, it replaces a \fBcomm_allow\fP or \fBcomm_deny\fP list from the config file. Maximum 64 process names, 15 bytes each.
 .IP
 The comm is the kernel's short process name: the file name the process was started from, truncated to 15 characters. It is not the target of a symlink, so \fB/usr/bin/python3\fP (a link to python3.9) runs with comm "python3" while \fB/usr/bin/python3.9\fP runs with comm "python3.9". A script started directly (e.g. \fB./job.py\fP with a \fB#!/usr/bin/python3\fP line) runs with the script's name as its comm, not the interpreter's. Check a running process's comm in \fB/proc/<PID>/comm\fP. A process is matched on its main thread's comm, so threads that rename themselves (e.g. io_uring workers) are still matched as their process.
 .IP
@@ -117,7 +117,7 @@ start without it).
 \fB--allow-system-wide\fR
 Confirm that \fB--comm-allow\fP without \fB--cgroup\fP should apply to the whole machine. An allow list blocks every program not on it, including system services and login shells, so panhandle refuses to start one system-wide unless this is given.
 .IP
-\fB--cgroup\fP, \fB--comm-allow\fP, \fB--comm-deny\fP, \fB--block-paths\fP and \fB--allow-system-wide\fP only take effect together with \fB--syscalls\fP; panhandle prints a warning when they are given without it. Empty list entries are rejected.
+\fB--cgroup\fP, \fB--comm-allow\fP, \fB--comm-deny\fP, \fB--block-paths\fP and \fB--allow-system-wide\fP only take effect together with \fB--syscalls\fP; panhandle prints a warning when they are given without it. Empty list entries are rejected; spaces around list entries (e.g. \fB"a, b"\fP) are ignored.
 .SS "output subcommand"
 Output destinations are only available via the \fBoutput\fP subcommand, placed after any
 other options on the command line (e.g. \fBpanhandle --bash output --file /var/log/panhandle.log\fP).
@@ -125,10 +125,10 @@ With no \fBoutput\fP subcommand given, events are only written to stdout (unless
 is set). All three destinations below may be combined.
 .TP
 \fB--file\fI <FILE>\fR
-Specify the absolute path to the desired log file. A new log file is created with mode 0600; an existing file readable or writable by group or others is changed to 0600 (with a warning). The path must not be a symbolic link. Log timestamps (terminal and file) are in UTC.
+Specify the absolute path to the desired log file. A new log file is created with mode 0600; an existing file readable or writable by group or others is changed to 0600 (with a warning). The path must not be a symbolic link, and must be a regular file (not a FIFO or device). Log timestamps (terminal and file) are in UTC.
 .TP
 \fB--http\fI <URL>\fR
-Output events to the specified HTTP endpoint. Each event is sent as a POST (\fIapplication/json\fP with \fB--json\fP, otherwise \fItext/plain\fP); any non-2xx response counts as a failure, and requests time out after 3 seconds, and connection and request errors, timeouts and 5xx responses are retried twice (after 200 ms, then 400 ms). Only http:// and https:// URLs are accepted. Credentials and query-string values in the URL are masked in \fB--verbose\fP output and never logged; HTTP errors are logged at most every 10 seconds. After 3 failed events in a row the endpoint is considered down and events are not sent to it (they count as dropped) for 1 second, doubling up to 1 minute while it stays down.
+Output events to the specified HTTP endpoint. Each event is sent as a POST (\fIapplication/json\fP with \fB--json\fP, otherwise \fItext/plain\fP); any non-2xx response counts as a failure (redirects are not followed), connecting times out after 2 seconds and requests after 3 seconds, and connection and request errors, timeouts and 5xx responses are retried twice (after 200 ms, then 400 ms). Only http:// and https:// URLs are accepted. Credentials and query-string values in the URL are masked in \fB--verbose\fP output and never logged; path segments are not masked, so do not put secrets in the URL path; HTTP errors are logged at most every 10 seconds. After 3 failed events in a row the endpoint is considered down and events are not sent to it (they count as dropped) for 1 second, doubling up to 1 minute while it stays down.
 .TP
 \fB--syslog\fI [<SYSLOG>]\fR
 Output events to syslog. Local or remote options are supported.
@@ -140,7 +140,7 @@ Remote UDP example: --syslog syslog.example.com:514/udp
 .IP
 At startup a warning is logged if a remote syslog host does not resolve, or a TCP server does not accept a connection within 3 seconds; panhandle still starts and keeps trying to connect. A TCP connect, or the write of one message, times out after 3 seconds. One connection to the syslog server is kept open and reused; after a failure it is reopened, waiting longer between attempts (1 second, doubling up to 1 minute) while the server stays unreachable. Over UDP, messages longer than 1800 bytes are cut and end with "...[truncated]"; execve events with many arguments or environment variables can exceed this, so use TCP to receive them in full.
 .IP
-HTTP and syslog sends happen in the background through a queue of up to 1024 events, so a slow destination does not cause kernel events to be lost. If the queue fills up, new events are not sent to HTTP/syslog (they are still written to the terminal and \fB--file\fP), and a warning with the number of dropped events is logged at most every 10 seconds. Periodic monitor reports go through the same queue. Text output escapes control characters in event fields (a newline as \e\en, others as \e\exNN), so a field can't start a new line. On shutdown (\fBctrl-c\fP, SIGTERM, e.g. \fBsystemctl stop\fP, or SIGHUP) queued events are sent for up to 5 seconds; stopping the monitors and the flush together take at most 8 seconds.
+HTTP and syslog sends happen in the background through a queue of up to 1024 events, so a slow destination does not cause kernel events to be lost. If the queue fills up, new events are not sent to HTTP/syslog (they are still written to the terminal and \fB--file\fP), and a warning with the number of dropped events is logged at most every 10 seconds. Periodic monitor reports have a separate queue of the same size, so they can't crowd out events; when it is full a monitor waits up to 1 second for room before dropping the report (counted separately in the warning). Queued events are sent before queued reports. Text output escapes control characters in event fields (a newline as \e\en, other ASCII controls as \e\exNN, and Unicode controls and bidirectional overrides as \e\eu{NNNN}), so a field can't start a new line or reorder the text around it. On shutdown (\fBctrl-c\fP, SIGTERM, e.g. \fBsystemctl stop\fP, or SIGHUP) queued events are sent for up to 5 seconds; stopping the monitors and the flush together take at most 8 seconds.
 .IP
 Kernel events reach panhandle through fixed-size ring buffers (8 MiB for execve, 1 MiB for network waits, 256 KiB each for socket and shell events), shared by all CPUs. If panhandle falls behind and one fills, the kernel drops the events and counts them; a warning naming each ring and how many were dropped is logged at most every 10 seconds, and sent to HTTP/syslog when configured.
 .SH CONFIGURATION FILE

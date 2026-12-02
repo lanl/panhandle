@@ -14,7 +14,7 @@ panhandle-common = { path = "../panhandle-common" }
 aya.workspace = true
 aya-log = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "net", "signal", "sync", "time"] }
-simplelog = { version = "0.12.2", features = [ "paris"] }
+simplelog = "0.12.2"
 clap = { version = "4.6.10", features = ["derive"] }
 hostname = "0.4.2"
 reqwest = { version = "0.13.5", features = ["json"] }

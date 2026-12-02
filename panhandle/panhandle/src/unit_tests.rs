@@ -1920,13 +1920,14 @@ mod tests {
             Some("root"),
             0,
             "GPU-1",
+            60,
             25,
             10,
             5,
         );
         assert_eq!(
             verbose,
-            "Type: gpu, PID: 42, Comm: nvidia-smi, Parent PID: 1, Parent Comm: systemd, User ID: 0, User: root, GPU: 0, GPU UUID: GPU-1, VRAM: 25%, Encoder: 10%, Decoder: 5%"
+            "Type: gpu, PID: 42, Comm: nvidia-smi, Parent PID: 1, Parent Comm: systemd, User ID: 0, User: root, GPU: 0, GPU UUID: GPU-1, SM: 60%, VRAM: 25%, Encoder: 10%, Decoder: 5%"
         );
 
         let compact = format_gpu_prose(
@@ -1939,13 +1940,14 @@ mod tests {
             None,
             0,
             "GPU-1",
+            60,
             25,
             10,
             5,
         );
         assert_eq!(
             compact,
-            "Type: gpu, PID: 42, Comm: nvidia-smi, GPU: 0, GPU UUID: GPU-1, VRAM: 25%, Encoder: 10%, Decoder: 5%"
+            "Type: gpu, PID: 42, Comm: nvidia-smi, GPU: 0, GPU UUID: GPU-1, SM: 60%, VRAM: 25%, Encoder: 10%, Decoder: 5%"
         );
     }
 
@@ -1953,7 +1955,7 @@ mod tests {
     // degree symbol and no space before it
     #[test]
     fn test_format_gpu_summary_prose() {
-        let summary = format_gpu_summary_prose("0", 90, 80, 4096, 30, 20, 65);
+        let summary = format_gpu_summary_prose("0", 90, 80, 4096, 30, 20, Some(65));
         assert_eq!(
             summary,
             "Type: gpu, GPU: 0, Utilization: 90%, VRAM: 80%, VRAM Used: 4096 MB, Encoder: 30%, Decoder: 20%, Temperature: 65°C"
@@ -2392,6 +2394,7 @@ mod tests {
             Some("root"),
             0,
             "GPU-1",
+            60,
             25,
             10,
             5,
@@ -2405,14 +2408,14 @@ mod tests {
         assert_eq!(parsed_verbose["GPU_ID"], 0);
 
         let compact = format_gpu_process_json(
-            false, 42, hostile, None, None, None, None, 0, "GPU-1", 25, 10, 5,
+            false, 42, hostile, None, None, None, None, 0, "GPU-1", 60, 25, 10, 5,
         );
         assert_valid_json(&compact);
         let parsed: serde_json::Value = serde_json::from_str(&compact).unwrap();
         assert_eq!(parsed["Comm"], hostile);
 
         let uuid = "GPU-6e6f2c5a-6c1e-8b3a-4a2f-0d2c1b4a9e8f";
-        let summary = format_gpu_summary_json(uuid, 90, 80, 4096, 30, 20, 65);
+        let summary = format_gpu_summary_json(0, uuid, 90, 80, 4096, 30, 20, Some(65));
         assert_valid_json(&summary);
         let parsed: serde_json::Value = serde_json::from_str(&summary).unwrap();
         assert_eq!(parsed["GPU_ID"], uuid);
@@ -2968,7 +2971,7 @@ mod tests {
         assert!(provenance.contains(&"cgroup=cli".to_string()));
     }
 
-    // --- apply_net_wait_event: userspace accumulation of NetWaitEvent deltas, the
+    // --- apply_net_wait_events: userspace accumulation of NetWaitEvent deltas, the
     // fix for network_bound.rs's NET_WAIT cross-CPU lost-update race (see
     // NetWaitEvent's doc comment) ---
 
@@ -2977,9 +2980,9 @@ mod tests {
         let net_wait: SharedNetWaitMap =
             Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
 
-        apply_net_wait_event(&net_wait, &NetWaitEvent::new(42, 1_000_000));
-        apply_net_wait_event(&net_wait, &NetWaitEvent::new(42, 2_000_000));
-        apply_net_wait_event(&net_wait, &NetWaitEvent::new(7, 500_000));
+        apply_net_wait_events(&net_wait, &[NetWaitEvent::new(42, 1_000_000)]);
+        apply_net_wait_events(&net_wait, &[NetWaitEvent::new(42, 2_000_000)]);
+        apply_net_wait_events(&net_wait, &[NetWaitEvent::new(7, 500_000)]);
 
         let map = net_wait.lock().unwrap();
         let stat42 = map.get(&42).expect("pid 42 should have an entry");
@@ -2995,7 +2998,7 @@ mod tests {
     fn test_apply_net_wait_event_unknown_pid_absent() {
         let net_wait: SharedNetWaitMap =
             Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
-        apply_net_wait_event(&net_wait, &NetWaitEvent::new(1, 100));
+        apply_net_wait_events(&net_wait, &[NetWaitEvent::new(1, 100)]);
 
         let map = net_wait.lock().unwrap();
         assert!(map.get(&2).is_none());
@@ -3655,11 +3658,13 @@ mod output_pipeline_tests {
 
     #[test]
     fn test_dropped_messages_report_formats() {
-        let json = dropped_messages_report("node1", true, 7, "ts");
+        let json = dropped_messages_report("node1", true, 7, 2, "ts");
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(value["dropped"], 7);
-        let plain = dropped_messages_report("node1", false, 7, "ts");
-        assert!(plain.contains("7 events dropped"));
+        assert_eq!(value["dropped"], 9);
+        assert_eq!(value["dropped_events"], 7);
+        assert_eq!(value["dropped_reports"], 2);
+        let plain = dropped_messages_report("node1", false, 7, 2, "ts");
+        assert!(plain.contains("7 events dropped, 2 reports dropped"));
     }
 }
 
@@ -3975,7 +3980,7 @@ mod monitor_fix_tests {
         assert_eq!(tables.len(), 1);
     }
 
-    // --- item 6: GPU dedupe ---
+    // --- item 6: GPU dedupe (averaged per interval) ---
 
     #[test]
     fn gpu_processes_are_deduped_by_pid() {
@@ -3993,9 +3998,10 @@ mod monitor_fix_tests {
         ]);
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].pid, 10);
+        // each field is the average of the pid's samples, rounded down
         assert_eq!(
             (out[0].sm, out[0].memory, out[0].encoder, out[0].decoder),
-            (5, 9, 2, 0)
+            (4, 5, 1, 0)
         );
         assert_eq!(out[1].pid, 20);
     }
@@ -4103,7 +4109,7 @@ mod monitor_fix_tests {
     fn bounds_finish_scan_prunes_only_on_success_and_caps() {
         let net_wait: SharedNetWaitMap = Arc::new(Mutex::new(HashMap::new()));
         for pid in 0..10 {
-            apply_net_wait_event(&net_wait, &NetWaitEvent::new(pid, 1));
+            apply_net_wait_events(&net_wait, &[NetWaitEvent::new(pid, 1)]);
         }
         let mut map = net_wait.lock().unwrap();
         let existed: HashSet<u32> = map.keys().copied().collect();
@@ -4497,7 +4503,10 @@ mod output_review_tests {
         let mut delivery =
             RemoteDelivery::new(sinks(format!("http://127.0.0.1:{}/", closed_port())));
         for _ in 0..HTTP_CIRCUIT_FAILURE_THRESHOLD {
-            assert!(delivery.deliver("m").await, "attempted, so not a drop");
+            assert!(
+                !delivery.deliver("m").await,
+                "a failed send is not delivered (counted as a drop)"
+            );
         }
         let start = Instant::now();
         assert!(
@@ -4543,7 +4552,7 @@ mod output_review_tests {
         let err = send_http_post(&client, &url, "m", &false, &false)
             .await
             .unwrap_err();
-        let shown = http_error_for_display(&err);
+        let shown = err.to_string();
         assert!(!shown.contains("s3cret"), "{shown}");
         assert!(!shown.contains("abc123"), "{shown}");
     }
@@ -5106,7 +5115,6 @@ mod monitor_review_tests {
             Arc::new(String::new()),
             Arc::new(String::new()),
         );
-        let client = reqwest::Client::new();
         let (mut busy, mut times, mut stats, mut sampled_at) =
             (None, HashMap::new(), HashMap::new(), None);
         let pid = std::process::id();
@@ -5120,7 +5128,6 @@ mod monitor_review_tests {
                 &hostname,
                 &addr,
                 &url,
-                &client,
                 &false,
                 &mut busy,
                 &mut times,
@@ -5202,12 +5209,12 @@ mod monitor_review_tests {
     #[test]
     fn prune_net_wait_keeps_pids_added_mid_scan() {
         let net_wait: SharedNetWaitMap = Arc::new(Mutex::new(HashMap::new()));
-        apply_net_wait_event(&net_wait, &NetWaitEvent::new(1, 1_000_000));
-        apply_net_wait_event(&net_wait, &NetWaitEvent::new(2, 1_000_000));
+        apply_net_wait_events(&net_wait, &[NetWaitEvent::new(1, 1_000_000)]);
+        apply_net_wait_events(&net_wait, &[NetWaitEvent::new(2, 1_000_000)]);
         let existed: HashSet<u32> = net_wait.lock().unwrap().keys().copied().collect();
 
         // pid 3 was born after readdir went past it, and recorded a wait mid-scan
-        apply_net_wait_event(&net_wait, &NetWaitEvent::new(3, 1_000_000));
+        apply_net_wait_events(&net_wait, &[NetWaitEvent::new(3, 1_000_000)]);
         let scan = BoundsScan {
             listed: HashSet::from([1]),
             starttimes: HashMap::from([(1, 5)]),
@@ -5300,12 +5307,15 @@ mod monitor_review_tests {
             counts.set(counts.get() + 1);
             UniqueInodes::Exact(5)
         };
-        state.inodes(key, [1, 1, 0, 0], 5, 1, count);
-        state.inodes(key, [1, 1, 0, 0], 5, 2, count);
-        assert_eq!(counts.get(), 1, "unchanged process isn't recounted");
-        state.inodes(key, [2, 1, 0, 0], 5, 3, count);
-        state.inodes(key, [2, 1, 0, 0], 6, 4, count);
-        assert_eq!(counts.get(), 3);
+        state.inodes(key, 5, 1, count);
+        state.inodes(key, 5, 2, count);
+        assert_eq!(counts.get(), 1, "unchanged fd count isn't recounted");
+        state.inodes(key, 6, 3, count);
+        assert_eq!(counts.get(), 2, "a changed fd count is recounted");
+        for seq in 4..4 + INODE_RECOUNT_POLLS as u64 {
+            state.inodes(key, 6, seq, count);
+        }
+        assert_eq!(counts.get(), 3, "recounted every INODE_RECOUNT_POLLS polls");
         state.finish_scan(Some(&HashSet::new()), 100);
         assert!(state.is_empty());
     }
@@ -5411,7 +5421,7 @@ mod monitor_review_tests {
         assert_eq!(s.uuid, "GPU-abc");
         assert_eq!((s.gpu_percent, s.vram_percent, s.vram_mb), (40, 30, 2048));
         assert_eq!((s.encoder_percent, s.decoder_percent), (0, 0));
-        assert_eq!(s.temperature, 55);
+        assert_eq!(s.temperature, Some(55));
         assert!(s.processes.is_empty());
 
         // everything failing still gives a report, keyed by index
@@ -5431,15 +5441,19 @@ mod monitor_review_tests {
         assert_eq!(s.uuid, "3");
         assert_eq!((s.gpu_percent, s.vram_mb, s.encoder_percent), (0, 0, 12));
         assert_eq!(s.processes.len(), 2, "deduped by pid");
-        assert_eq!((s.processes[0].pid, s.processes[0].sm), (7, 30));
+        assert_eq!(
+            (s.processes[0].pid, s.processes[0].sm),
+            (7, 20),
+            "averaged over the interval's samples"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn gpu_monitor_runs_with_or_without_a_driver() {
-        let monitor = GpuMonitor::new();
+        let mut monitor = GpuMonitor::new();
         let s = Arc::new(String::new());
         monitor_gpu_usage(
-            &monitor,
+            &mut monitor,
             &false,
             &false,
             &false,
@@ -5448,7 +5462,6 @@ mod monitor_review_tests {
             &s,
             &s,
             &s,
-            &reqwest::Client::new(),
             &own_pid_list(),
         )
         .await
@@ -5473,6 +5486,8 @@ mod monitor_review_tests {
             delayacct: true,
             taskstats_disabled: false,
             taskstats_checked: false,
+            taskstats_permanently_disabled: false,
+            polls_until_reprobe: 0,
         };
         let mut state = fresh();
         state.finish_taskstats_check(0, 0);
@@ -5556,7 +5571,7 @@ mod monitor_review_tests {
         let client = reqwest::Client::new();
         let mine = own_pid_list();
         for pid_list in [&mine, &None] {
-            let mut io_state = IoMonitorState::default();
+            let mut io_monitor = IoMonitor::new(std::time::Duration::from_secs(1));
             monitor_io_usage(
                 &false,
                 &false,
@@ -5566,14 +5581,16 @@ mod monitor_review_tests {
                 &s,
                 &s,
                 &s,
-                &client,
                 pid_list,
-                &mut io_state,
+                &mut io_monitor,
             )
             .await
             .unwrap();
             if pid_list.is_some() {
-                assert!(!io_state.is_empty(), "our own process has open fds");
+                assert!(
+                    !io_monitor.state().unwrap().is_empty(),
+                    "our own process has open fds"
+                );
             }
             get_major_faults(
                 u64::MAX,
@@ -5584,15 +5601,12 @@ mod monitor_review_tests {
                 &s,
                 &s,
                 &s,
-                &client,
                 &false,
                 pid_list,
             )
             .await;
-            get_all_memory_usage(
-                &false, &false, &false, &false, &s, &s, &s, &client, &false, pid_list,
-            )
-            .await;
+            get_all_memory_usage(&false, &false, &false, &false, &s, &s, &s, &false, pid_list)
+                .await;
         }
 
         // bounds needs the taskstats netlink family; without privileges it reports
@@ -5600,8 +5614,7 @@ mod monitor_review_tests {
         let net_wait: SharedNetWaitMap = Arc::new(Mutex::new(HashMap::new()));
         let mut state = BoundMonitorState::new();
         monitor_process_bounds(
-            &false, &false, &false, &false, &s, &s, &s, &client, &false, &net_wait, &mine,
-            &mut state,
+            &false, &false, &false, &false, &s, &s, &s, &false, &net_wait, &mine, &mut state,
         )
         .await;
 
@@ -5621,5 +5634,706 @@ mod monitor_review_tests {
             0,
             "flag reset by the poll"
         );
+    }
+}
+
+// =====================================================================================
+// Round 3: monitor and output/config review fixes
+// =====================================================================================
+#[cfg(test)]
+mod round3_review_tests {
+    use std::{
+        collections::HashMap,
+        io::Write,
+        net::{IpAddr, Ipv4Addr},
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
+    use nvml_wrapper::{error::NvmlError, struct_wrappers::device::ProcessUtilizationSample};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use crate::{
+        helpers::*, input_configs::*, monitor_cpu_usage::*, monitor_gpu_usage::*,
+        monitor_io_usage::*, monitor_network_usage::*, monitor_process_bounds::*,
+    };
+    use panhandle::error::PanhandleError;
+    use panhandle::procfs_helpers::ProcKey;
+
+    // ---- O1: log text is not interpreted as colour markup ----
+
+    #[derive(Clone, Default)]
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn log_markup_like_text_is_written_unchanged() {
+        use log::Log;
+        let buf = SharedBuf::default();
+        let logger = simplelog::WriteLogger::new(
+            log::LevelFilter::Info,
+            simplelog::Config::default(),
+            buf.clone(),
+        );
+        let message = "argv: <red>rm</red> <hidden>secret</hidden> <bold>";
+        logger.log(
+            &log::Record::builder()
+                .level(log::Level::Info)
+                .args(format_args!("{}", message))
+                .build(),
+        );
+        logger.flush();
+        let written = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(written.contains(message), "{written:?}");
+    }
+
+    // ---- M1: separate event and report lanes ----
+
+    struct Recording {
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl OutputDelivery for Recording {
+        async fn deliver(&mut self, message: &str) -> bool {
+            self.seen.lock().unwrap().push(message.to_string());
+            true
+        }
+    }
+
+    struct Stalled;
+
+    impl OutputDelivery for Stalled {
+        async fn deliver(&mut self, _message: &str) -> bool {
+            std::future::pending::<()>().await;
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_events_are_sent_before_queued_reports() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (queue, worker) = spawn_output_worker_with(
+            Recording { seen: seen.clone() },
+            Arc::new("node1".to_string()),
+            false,
+            16,
+            Duration::from_secs(5),
+        );
+        // the current-thread runtime doesn't run the worker until this test yields
+        for i in 0..3 {
+            assert!(queue.push_report(format!("report {i}")).await);
+        }
+        for i in 0..3 {
+            assert!(queue.push(format!("event {i}")));
+        }
+        assert_eq!((queue.queued_events(), queue.queued_reports()), (3, 3));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        worker.request_shutdown();
+        worker.join.await.unwrap();
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            [
+                "event 0", "event 1", "event 2", "report 0", "report 1", "report 2"
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_report_lane_waits_then_drops_and_counts_separately() {
+        let (queue, worker) = spawn_output_worker_with(
+            Stalled,
+            Arc::new("node1".to_string()),
+            false,
+            2,
+            Duration::from_secs(1),
+        );
+        assert!(queue.push_report("r0".to_string()).await);
+        // r0 is taken by the worker (and stalls there); two more fill the lane
+        tokio::task::yield_now().await;
+        assert!(queue.push_report("r1".to_string()).await);
+        assert!(queue.push_report("r2".to_string()).await);
+        let start = tokio::time::Instant::now();
+        assert!(!queue.push_report("r3".to_string()).await);
+        assert!(start.elapsed() >= REPORT_SEND_TIMEOUT, "waited for room");
+        // right after a timeout, reports don't wait again
+        let start = tokio::time::Instant::now();
+        assert!(!queue.push_report("r4".to_string()).await);
+        assert!(start.elapsed() < REPORT_SEND_TIMEOUT);
+        assert_eq!(queue.dropped_reports(), 2);
+        // the event lane is separate: still has room, nothing counted against it
+        assert!(queue.push("e0".to_string()));
+        assert_eq!(queue.dropped_events(), 0);
+        assert_eq!(queue.dropped(), 2);
+        worker.join.abort();
+    }
+
+    #[test]
+    fn queue_memory_is_bounded_by_both_byte_caps() {
+        const { assert!(REPORT_QUEUE_MAX_BYTES <= OUTPUT_QUEUE_MAX_BYTES) };
+        const { assert!(OUTPUT_QUEUE_MAX_BYTES + REPORT_QUEUE_MAX_BYTES <= 32 * 1024 * 1024) };
+        assert!(REPORT_SEND_TIMEOUT < Duration::from_secs(5));
+    }
+
+    // ---- M2/M3/M4/M11/M25: GPU ----
+
+    #[test]
+    fn gpu_process_lines_include_sm() {
+        let plain = format_gpu_prose(
+            false, 1, "train", None, None, None, None, 0, "GPU-a", 77, 10, 0, 0,
+        );
+        assert!(plain.contains("SM: 77%, VRAM: 10%"), "{plain}");
+        let json = format_gpu_process_json(
+            false, 1, "train", None, None, None, None, 0, "GPU-a", 77, 10, 0, 0,
+        );
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["SM_Percent"], 77);
+    }
+
+    #[test]
+    fn gpu_summary_has_index_and_uuid_and_omits_unknown_temperature() {
+        let json = format_gpu_summary_json(2, "GPU-x", 1, 2, 3, 4, 5, None);
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["GPU_ID"], "GPU-x");
+        assert_eq!(v["GPU_UUID"], "GPU-x");
+        assert_eq!(v["GPU_Index"], 2);
+        assert!(v.get("Temperature_C").is_none());
+        let plain = format_gpu_summary_prose("GPU-x", 1, 2, 3, 4, 5, None);
+        assert!(!plain.contains("Temperature"), "{plain}");
+        assert!(!plain.contains("0°C"));
+    }
+
+    fn sample(pid: u32, timestamp: u64) -> ProcessUtilizationSample {
+        ProcessUtilizationSample {
+            pid,
+            timestamp,
+            sm_util: 0,
+            mem_util: 0,
+            enc_util: 0,
+            dec_util: 0,
+        }
+    }
+
+    #[test]
+    fn gpu_last_seen_timestamp_advances() {
+        assert_eq!(newest_sample_timestamp(None, &Ok(vec![])), None);
+        assert_eq!(
+            newest_sample_timestamp(None, &Ok(vec![sample(1, 5), sample(2, 9)])),
+            Some(9)
+        );
+        assert_eq!(
+            newest_sample_timestamp(Some(12), &Ok(vec![sample(1, 5)])),
+            Some(12)
+        );
+        assert_eq!(
+            newest_sample_timestamp(Some(12), &Err(NvmlError::NotFound)),
+            Some(12)
+        );
+    }
+
+    #[test]
+    fn nvml_retry_and_reinit_classification() {
+        assert!(nvml_error_needs_reinit(&NvmlError::Uninitialized));
+        assert!(nvml_error_needs_reinit(&NvmlError::DriverNotLoaded));
+        assert!(nvml_error_needs_reinit(&NvmlError::GpuLost));
+        assert!(nvml_error_needs_reinit(&NvmlError::Unknown));
+        assert!(!nvml_error_needs_reinit(&NvmlError::NotSupported));
+        assert!(!nvml_error_needs_reinit(&NvmlError::NotFound));
+
+        let mut retry = NvmlRetry::default();
+        retry.restart();
+        let due: Vec<bool> = (0..NVML_RETRY_POLLS * 2).map(|_| retry.due()).collect();
+        assert_eq!(
+            due.iter().filter(|d| **d).count() as u32,
+            NVML_RETRY_POLLS + 1
+        );
+        assert!(due[NVML_RETRY_POLLS as usize - 1], "due on the 10th poll");
+        assert!(!due[..NVML_RETRY_POLLS as usize - 1].iter().any(|d| *d));
+    }
+
+    // ---- M6/M7: io watchdog, inode recount, staggered starts ----
+
+    #[test]
+    fn io_watchdog_is_at_least_thirty_seconds() {
+        assert_eq!(
+            io_scan_watchdog(Duration::from_secs(5)),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            io_scan_watchdog(Duration::from_secs(60)),
+            Duration::from_secs(60)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn io_monitor_scans_own_process_through_its_handle() {
+        let s = Arc::new(String::new());
+        let mut monitor = IoMonitor::new(Duration::from_secs(1));
+        monitor_io_usage(
+            &false,
+            &false,
+            &false,
+            &false,
+            &false,
+            &s,
+            &s,
+            &s,
+            &Some(vec![std::process::id()]),
+            &mut monitor,
+        )
+        .await
+        .unwrap();
+        assert!(!monitor.is_stalled());
+        assert_eq!(monitor.state().unwrap().len(), 1);
+        let proc = procfs::process::Process::myself().unwrap();
+        assert!(!matches!(
+            count_process_unique_inodes(&proc, MAX_FDINFO_READS),
+            UniqueInodes::Exact(0)
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stalled_io_scan_skips_polls_until_it_finishes() {
+        async fn poll(monitor: &mut IoMonitor) {
+            let s = Arc::new(String::new());
+            monitor_io_usage(
+                &false,
+                &false,
+                &false,
+                &false,
+                &false,
+                &s,
+                &s,
+                &s,
+                &Some(vec![std::process::id()]),
+                monitor,
+            )
+            .await
+            .unwrap();
+        }
+        // a zero watchdog: a scan that doesn't finish immediately counts as stalled
+        let mut monitor = IoMonitor::with_watchdog(Duration::ZERO);
+        poll(&mut monitor).await;
+        if !monitor.is_stalled() {
+            return; // the scan beat the zero timeout; nothing to check
+        }
+        assert!(
+            monitor.state().is_none(),
+            "the stalled scan holds the cache"
+        );
+        // a poll while it's still running is skipped, not overlapped
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        // after it finished, the next poll takes the cache back before scanning again
+        poll(&mut monitor).await;
+        assert!(monitor.is_stalled() || monitor.state().is_some());
+    }
+
+    #[test]
+    fn monitor_starts_are_spread_over_the_poll_period() {
+        assert_eq!(crate::poll_start_offset(7, 0, 7), Duration::ZERO);
+        assert_eq!(crate::poll_start_offset(7, 3, 7), Duration::from_secs(3));
+        assert!(crate::poll_start_offset(10, 6, 7) < Duration::from_secs(10));
+        assert_eq!(crate::poll_start_offset(10, 1, 0), Duration::from_secs(10));
+    }
+
+    // ---- M10: IPv4-mapped IPv6 socket addresses ----
+
+    #[test]
+    fn mapped_ipv6_socket_matches_ipv4_interface() {
+        use network_interface::{Addr, NetworkInterface, V4IfAddr};
+        let eth0 = NetworkInterface {
+            name: "eth0".to_string(),
+            addr: vec![Addr::V4(V4IfAddr {
+                ip: Ipv4Addr::new(10, 1, 2, 3),
+                broadcast: None,
+                netmask: None,
+            })],
+            mac_addr: None,
+            index: 2,
+            internal: false,
+        };
+        let mapped: IpAddr = "::ffff:10.1.2.3".parse().unwrap();
+        let table: SocketTable = HashMap::from([(42u64, mapped)]);
+        assert_eq!(
+            match_owned_sockets(&[42], &table, &[eth0]),
+            Some(("eth0".to_string(), "10.1.2.3".to_string()))
+        );
+    }
+
+    // ---- M12/M13/M15: bounds ----
+
+    #[test]
+    fn taskstats_failure_is_reprobed_but_a_panic_is_final() {
+        let mut state = BoundMonitorState {
+            delayacct: true,
+            taskstats_disabled: false,
+            taskstats_checked: false,
+            taskstats_permanently_disabled: false,
+            polls_until_reprobe: 0,
+        };
+        state.begin_poll();
+        state.finish_taskstats_check(5, 0);
+        assert_eq!(state.fields(), BoundFields::NetworkOnly);
+        for _ in 0..TASKSTATS_REPROBE_POLLS - 1 {
+            state.begin_poll();
+            assert_eq!(state.fields(), BoundFields::NetworkOnly);
+        }
+        state.begin_poll();
+        assert_eq!(state.fields(), BoundFields::All, "re-probed");
+        state.finish_taskstats_check(5, 2);
+        assert_eq!(state.fields(), BoundFields::All);
+
+        state.disable_taskstats();
+        for _ in 0..TASKSTATS_REPROBE_POLLS * 3 {
+            state.begin_poll();
+        }
+        assert_eq!(state.fields(), BoundFields::NetworkOnly, "a panic is final");
+    }
+
+    #[test]
+    fn reused_pid_keeps_the_new_process_net_waits() {
+        let mut map: HashMap<u32, NetWaitStat> = HashMap::new();
+        let net_wait: SharedNetWaitMap = Arc::new(Mutex::new(HashMap::new()));
+        let ev = |ns| panhandle_common::NetWaitEvent::new(7, ns);
+        apply_net_wait_events(&net_wait, &[ev(1_000_000), ev(1_000_000)]);
+        map.extend(net_wait.lock().unwrap().drain());
+        assert_eq!(net_wait_for(&mut map, ProcKey::new(7, 50), 1), (2, 2));
+        // the old process exits, a new one gets pid 7 and waits once before the poll
+        let stat = map.get_mut(&7).unwrap();
+        stat.count += 1;
+        stat.total_ns += 3_000_000;
+        assert_eq!(net_wait_for(&mut map, ProcKey::new(7, 60), 2), (1, 3));
+    }
+
+    #[test]
+    fn net_wait_batch_takes_every_event() {
+        let net_wait: SharedNetWaitMap = Arc::new(Mutex::new(HashMap::new()));
+        let events: Vec<_> = (0..5)
+            .map(|i| panhandle_common::NetWaitEvent::new(i % 2, 10))
+            .collect();
+        apply_net_wait_events(&net_wait, &events);
+        let map = net_wait.lock().unwrap();
+        assert_eq!((map[&0].count, map[&1].count), (3, 2));
+    }
+
+    // ---- M14: caught panics ----
+
+    #[test]
+    fn caught_panics_are_flagged_for_the_panic_hook() {
+        assert!(!panic_is_caught());
+        let inside = catch_unwind_quietly(panic_is_caught);
+        assert_eq!(inside.ok(), Some(true));
+        assert!(catch_unwind_quietly(|| panic!("expected")).is_err());
+        assert!(!panic_is_caught(), "flag cleared afterwards");
+    }
+
+    // ---- M16: steal time ----
+
+    #[test]
+    fn system_busy_excludes_steal_and_idle() {
+        let line = "cpu  100 10 50 1000 20 5 5 400 0 0\ncpu0 100 10 50 1000 20 5 5 400 0 0\n";
+        let text = format!(
+            "{line}intr 0\nctxt 0\nbtime 0\nprocesses 0\nprocs_running 1\nprocs_blocked 0\n"
+        );
+        let stats = <procfs::KernelStats as procfs::FromReadSI>::from_read(
+            text.as_bytes(),
+            procfs::current_system_info(),
+        )
+        .unwrap();
+        assert_eq!(system_busy_ticks(&stats.total), 100 + 10 + 50 + 5 + 5);
+    }
+
+    // ---- O3/O20: syslog sockets ----
+
+    #[test]
+    fn local_syslog_sockets_get_a_write_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let dgram = dir.path().join("dgram");
+        let _server = std::os::unix::net::UnixDatagram::bind(&dgram).unwrap();
+        match connect_syslog_unix_at(&dgram).unwrap() {
+            syslog::LoggerBackend::Unix(socket) => {
+                assert!(socket.write_timeout().unwrap().is_some())
+            }
+            _ => panic!("expected a datagram socket"),
+        }
+        let stream = dir.path().join("stream");
+        let _listener = std::os::unix::net::UnixListener::bind(&stream).unwrap();
+        match connect_syslog_unix_at(&stream).unwrap() {
+            syslog::LoggerBackend::UnixStream(writer) => {
+                assert!(writer.get_ref().write_timeout().unwrap().is_some())
+            }
+            _ => panic!("expected a stream socket"),
+        }
+        assert!(connect_syslog_unix_at(&dir.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn udp_syslog_binds_in_the_server_address_family() {
+        let v4 = "192.0.2.1:514".parse().unwrap();
+        let v6 = "[2001:db8::1]:514".parse().unwrap();
+        assert!(udp_bind_address(&v4).is_ipv4());
+        assert!(udp_bind_address(&v6).is_ipv6());
+    }
+
+    // ---- O4/O5/O19: HTTP failures, redirects ----
+
+    async fn one_status_server(status: u16) -> (String, Arc<Mutex<usize>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/ingest", listener.local_addr().unwrap());
+        let hits = Arc::new(Mutex::new(0));
+        let counter = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                *counter.lock().unwrap() += 1;
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let response = format!(
+                    "HTTP/1.1 {status} X\r\nLocation: http://127.0.0.1:1/elsewhere\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (url, hits)
+    }
+
+    #[tokio::test]
+    async fn redirects_are_not_followed_and_are_errors() {
+        let (url, hits) = one_status_server(302).await;
+        let err = send_http_post(&build_http_client(), &url, "m", &false, &false)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status().map(|s| s.as_u16()), Some(302));
+        assert!(
+            err.to_string().contains("redirects are not followed"),
+            "{err}"
+        );
+        assert_eq!(*hits.lock().unwrap(), 1, "not retried, not followed");
+        assert!(!http_error_shows_endpoint_up(&err));
+    }
+
+    #[tokio::test]
+    async fn only_a_4xx_status_counts_as_the_endpoint_up() {
+        let (url, _) = one_status_server(403).await;
+        let err = send_http_post(&build_http_client(), &url, "m", &false, &false)
+            .await
+            .unwrap_err();
+        assert!(http_error_shows_endpoint_up(&err));
+        let err = send_http_post(&build_http_client(), "not a url", "m", &false, &false)
+            .await
+            .unwrap_err();
+        assert!(!http_error_shows_endpoint_up(&err), "builder error");
+    }
+
+    #[tokio::test]
+    async fn rejected_http_send_is_not_delivered() {
+        let (url, _) = one_status_server(400).await;
+        let mut delivery = RemoteDelivery::new(OutputSinks {
+            client: build_http_client(),
+            http: true,
+            url: Arc::new(url),
+            syslog: false,
+            syslog_address: Arc::new(String::new()),
+            hostname: Arc::new("node1".to_string()),
+            json: false,
+            debug: false,
+        });
+        assert!(!delivery.deliver("m").await);
+    }
+
+    #[tokio::test]
+    async fn failed_syslog_send_is_not_delivered() {
+        let mut delivery = RemoteDelivery::new(OutputSinks {
+            client: build_http_client(),
+            http: false,
+            url: Arc::new(String::new()),
+            syslog: true,
+            syslog_address: Arc::new("127.0.0.1:1/tcp".to_string()),
+            hostname: Arc::new("node1".to_string()),
+            json: false,
+            debug: false,
+        });
+        assert!(!delivery.deliver("m").await);
+    }
+
+    // ---- O9/O14/O15/O23: config ----
+
+    #[tokio::test]
+    async fn cli_comm_list_replaces_either_config_list() {
+        let cli = RawArgs {
+            comm_deny: Some(vec!["bad".to_string()]),
+            ..Default::default()
+        };
+        let config = ConfigArgs {
+            comm_allow: Some(vec!["good".to_string()]),
+            ..Default::default()
+        };
+        let merged = merge_args(cli, config).await;
+        assert_eq!(merged.comm_deny, Some(vec!["bad".to_string()]));
+        assert_eq!(merged.comm_allow, None);
+
+        // without a CLI list, the config's list is used
+        let config = ConfigArgs {
+            comm_allow: Some(vec!["good".to_string()]),
+            ..Default::default()
+        };
+        let merged = merge_args(RawArgs::default(), config).await;
+        assert_eq!(merged.comm_allow, Some(vec!["good".to_string()]));
+    }
+
+    #[test]
+    fn list_entries_are_trimmed() {
+        use clap::Parser;
+        let args = RawArgs::try_parse_from([
+            "panhandle",
+            "--executables",
+            "/bin/ls, /bin/cat",
+            "--comm-deny",
+            "a, b",
+        ])
+        .unwrap();
+        let mut args = args;
+        trim_list_entries(&mut args);
+        assert_eq!(
+            args.executables,
+            Some(vec!["/bin/ls".to_string(), "/bin/cat".to_string()])
+        );
+        assert_eq!(args.comm_deny, Some(vec!["a".to_string(), "b".to_string()]));
+
+        let mut args = RawArgs {
+            include_uid: Some(vec!["1000".to_string(), " 1001".to_string()]),
+            executables: Some(vec!["/bin/ls ".to_string()]),
+            comm_allow: Some(vec![" x ".to_string()]),
+            ..Default::default()
+        };
+        trim_list_entries(&mut args);
+        assert_eq!(
+            args.include_uid,
+            Some(vec!["1000".to_string(), "1001".to_string()])
+        );
+        assert_eq!(args.executables, Some(vec!["/bin/ls".to_string()]));
+        assert_eq!(args.comm_allow, Some(vec!["x".to_string()]));
+    }
+
+    #[test]
+    fn executables_must_be_absolute() {
+        assert!(validate_executable_paths(&["/bin/ls".to_string()]).is_ok());
+        let err =
+            validate_executable_paths(&["/bin/ls".to_string(), "ls".to_string()]).unwrap_err();
+        assert!(err.contains("absolute") && err.contains("'ls'"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn duplicate_config_outputs_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, body, kind) in [
+            (
+                "two_files.yaml",
+                "output:\n  - file: /tmp/a.log\n  - file: /tmp/b.log\n",
+                "file",
+            ),
+            (
+                "two_http.yaml",
+                "output:\n  - http: http://a/\n  - http: http://b/\n",
+                "http",
+            ),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            let err = load_config_args(path.to_string_lossy().into_owned())
+                .await
+                .unwrap_err();
+            assert!(err.contains(&format!("more than one '{kind}'")), "{err}");
+        }
+        let path = dir.path().join("ok.yaml");
+        std::fs::write(
+            &path,
+            "output:\n  - file: /tmp/a.log\n  - http: http://a/\n",
+        )
+        .unwrap();
+        assert!(
+            load_config_args(path.to_string_lossy().into_owned())
+                .await
+                .is_ok()
+        );
+    }
+
+    // ---- O12: Unicode controls ----
+
+    #[test]
+    fn unicode_controls_and_bidi_overrides_are_escaped() {
+        assert_eq!(escape_control_chars("a\u{85}b"), "a\\u{0085}b");
+        assert_eq!(escape_control_chars("x\u{9b}y"), "x\\u{009b}y");
+        assert_eq!(
+            escape_control_chars("user\u{202E}fdp.exe"),
+            "user\\u{202e}fdp.exe"
+        );
+        assert_eq!(
+            escape_control_chars("\u{2066}\u{2069}"),
+            "\\u{2066}\\u{2069}"
+        );
+        // ordinary non-ASCII text is untouched
+        assert!(matches!(
+            escape_control_chars("naïve 日本 \u{200D}"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
+
+    // ---- O16: log file must be a regular file ----
+
+    #[test]
+    fn log_file_rejects_a_fifo() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo.log");
+        let c_path = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let start = std::time::Instant::now();
+        let err = open_log_file(&fifo).unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(2), "didn't block");
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+
+        // a regular file still works and is left blocking
+        let path = dir.path().join("ok.log");
+        let (file, _) = open_log_file(&path).unwrap();
+        use std::os::fd::AsRawFd;
+        // SAFETY: F_GETFL on an fd we own
+        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+        assert_eq!(flags & libc::O_NONBLOCK, 0);
+    }
+
+    // ---- O17: monotonic error log limiter ----
+
+    #[test]
+    fn error_log_limiter_logs_first_then_suppresses() {
+        let limiter = ErrorLogLimiter::new("R3");
+        assert!(limiter.log(&"one"));
+        assert!(!limiter.log(&"two"));
+    }
+
+    // ---- O24: error equality ----
+
+    #[test]
+    fn io_errors_compare_by_kind_and_message() {
+        let a = PanhandleError::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "a"));
+        let a2 = PanhandleError::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "a"));
+        let b = PanhandleError::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "b"));
+        let c = PanhandleError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "a",
+        ));
+        assert_eq!(a, a2);
+        assert_ne!(a, b);
+        assert_ne!(a, c);
     }
 }

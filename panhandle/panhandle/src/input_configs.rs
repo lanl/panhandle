@@ -29,7 +29,7 @@ pub struct RawArgs {
     #[serde(default)]
     pub bash: bool,
 
-    /// Debug logging: eBPF load/attach details, config-merge provenance and per-poll scan summaries. Events are logged locally in JSON form.
+    /// Debug logging: eBPF load/attach details, config-merge provenance and per-poll scan summaries. The periodic monitor reports (cpu, gpu, io, memory, socket, faults, bound) are logged locally in JSON form; execve and shell events follow --json.
     #[arg(short, long, global = true)]
     #[serde(default)]
     pub debug: bool,
@@ -50,7 +50,7 @@ pub struct RawArgs {
     #[arg(long, value_parser(clap::value_parser!(u32)), global = true)]
     pub exclude_max_uid: Option<u32>,
 
-    /// Specify a comma separated list of absolute executable paths to exclusively monitor. Maximum limit is 20.
+    /// Specify a comma separated list of absolute executable paths to exclusively monitor (a relative path is an error). Maximum limit is 20.
     /// Applies to execve events only; --bash/--zsh shell lines are always reported.
     #[arg(
         short,
@@ -172,6 +172,7 @@ pub struct RawArgs {
     /// For execve, the name matched is the program being started (its file name, truncated to 15
     /// characters), not the process starting it; a script also needs its interpreter listed.
     /// Without --cgroup this applies machine-wide and needs --allow-system-wide.
+    /// Given on the command line, it replaces a comm_deny list from the config file.
     /// Maximum 64 process names, 15 bytes each.
     #[arg(long, value_parser = validate_comm_length, num_args = 1, value_delimiter = ',', global = true)]
     #[serde(default)]
@@ -180,7 +181,8 @@ pub struct RawArgs {
     /// Specify a comma separated list of process names (comm) that will be denied from executing the syscalls specified in --syscalls.
     /// For execve, a listed name is blocked both from being started (matched on the program's file
     /// name, or a script's interpreter) and from starting other programs, including through a
-    /// file descriptor (/dev/fd/N, fexecve). Maximum 64 process names, 15 bytes each.
+    /// file descriptor (/dev/fd/N, fexecve). Given on the command line, it replaces a
+    /// comm_allow list from the config file. Maximum 64 process names, 15 bytes each.
     #[arg(long, value_parser = validate_comm_length, num_args = 1, value_delimiter = ',', global = true)]
     #[serde(default)]
     pub comm_deny: Option<Vec<String>>,
@@ -586,10 +588,10 @@ pub async fn merge_args(cli_args: RawArgs, config_args: ConfigArgs) -> RawArgs {
     if cli_args.block_paths.is_some() {
         final_args.block_paths = cli_args.block_paths.clone();
     }
-    if cli_args.comm_allow.is_some() {
+    // only one comm list mode can be active: a list given on the command line replaces
+    // the config file's list of either kind, instead of conflicting with the other one
+    if cli_args.comm_allow.is_some() || cli_args.comm_deny.is_some() {
         final_args.comm_allow = cli_args.comm_allow.clone();
-    }
-    if cli_args.comm_deny.is_some() {
         final_args.comm_deny = cli_args.comm_deny.clone();
     }
     if cli_args.cgroup.is_some() {
@@ -677,18 +679,42 @@ pub async fn load_config_args(config_path: String) -> Result<ConfigArgs, String>
         .map_err(|e| format!("Failed to read config file {}: {}", path, e))?;
 
     // store deserialized config args
-    match path_ref.extension().and_then(|e| e.to_str()) {
+    let config: ConfigArgs = match path_ref.extension().and_then(|e| e.to_str()) {
         Some("json") => serde_json::from_str(&contents)
             .map_err(|e| format!("Invalid JSON config {}: {}", path, e)),
         Some("yaml") | Some("yml") => yaml_serde::from_str(&contents)
             .map_err(|e| format!("Invalid YAML config {}: {}", path, e)),
         other => Err(format!("Unsupported config type {:?}", other)),
+    }?;
+    validate_config_outputs(&config).map_err(|e| format!("Invalid config {}: {}", path, e))?;
+    Ok(config)
+}
+
+/// Reject a config file `output` list naming the same kind of output twice (two
+/// `file:` or two `http:` entries): only one of each is supported, and silently using
+/// the last one would drop the other without notice.
+pub fn validate_config_outputs(config: &ConfigArgs) -> Result<(), String> {
+    let mut seen: Vec<&'static str> = Vec::new();
+    for output in config.output.iter().flatten() {
+        let kind = match output {
+            OutputConfig::File { .. } => "file",
+            OutputConfig::Http { .. } => "http",
+            OutputConfig::Syslog { .. } => "syslog",
+        };
+        if seen.contains(&kind) {
+            return Err(format!(
+                "output lists more than one '{kind}' entry; only one of each is supported"
+            ));
+        }
+        seen.push(kind);
     }
+    Ok(())
 }
 
 // Clap validation functions for comm and path lengths for process blocking feature.
 // Also reused directly on config-file-sourced values, which don't go through clap.
 pub fn validate_path_length(s: &str) -> Result<String, String> {
+    let s = s.trim();
     if s.is_empty() {
         Err("Path must not be empty".to_string())
     } else if s.len() > MAX_PATH_LENGTH {
@@ -704,6 +730,7 @@ pub fn validate_path_length(s: &str) -> Result<String, String> {
 }
 
 pub fn validate_comm_length(s: &str) -> Result<String, String> {
+    let s = s.trim();
     if s.is_empty() {
         Err("Process name (comm) must not be empty".to_string())
     } else if s.len() > MAX_COMM_LENGTH {
@@ -744,6 +771,41 @@ pub fn validate_no_empty_entries(option: &str, entries: &[String]) -> Result<(),
         Err(format!("{} must not contain empty entries", option))
     } else {
         Ok(())
+    }
+}
+
+/// Error unless every `--executables` entry is an absolute path: events carry the
+/// absolute path of the program started, so a relative entry would never match.
+pub fn validate_executable_paths(entries: &[String]) -> Result<(), String> {
+    match entries.iter().find(|entry| !entry.starts_with('/')) {
+        Some(bad) => Err(format!(
+            "--executables entries must be absolute paths (starting with /), got '{}'",
+            bad
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Trim surrounding whitespace from every list entry, so `--include-uid "1000, 1001"`
+/// or `executables: ["/bin/ls ", " /bin/cat"]` mean what they look like.
+pub fn trim_list_entries(args: &mut RawArgs) {
+    for list in [
+        &mut args.executables,
+        &mut args.include_uid,
+        &mut args.syscalls,
+        &mut args.block_paths,
+        &mut args.comm_allow,
+        &mut args.comm_deny,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for entry in list.iter_mut() {
+            let trimmed = entry.trim();
+            if trimmed.len() != entry.len() {
+                *entry = trimmed.to_string();
+            }
+        }
     }
 }
 

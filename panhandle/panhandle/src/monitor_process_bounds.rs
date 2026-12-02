@@ -1,11 +1,9 @@
 use std::collections::{HashMap, HashSet};
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
 
 use aya::maps::{MapData, RingBuf};
 use linux_taskstats::{self, TaskStats};
 use panhandle_common::NetWaitEvent;
-use reqwest::Client as reqwest_Client;
 use tokio::io::unix::AsyncFd;
 
 use crate::helpers::*;
@@ -34,19 +32,42 @@ pub struct NetWaitStat {
     pub starttime: Option<u64>,
     /// Poll sequence number at which this entry was last seen/updated, for cap eviction.
     pub last_seen: u64,
+    /// `count` and `total_ns` when a poll last read this entry. If the pid turns out to
+    /// be reused, everything after this snapshot belongs to the new process.
+    pub seen_count: u64,
+    pub seen_total_ns: u64,
+}
+
+impl NetWaitStat {
+    /// The pid now belongs to the process started at `starttime`: keep only the waits
+    /// recorded since the last poll read the entry (the old process's totals up to
+    /// then are subtracted), pinned to the new process.
+    pub fn rebase_for_reuse(&mut self, starttime: u64) {
+        self.count = self.count.saturating_sub(self.seen_count);
+        self.total_ns = self.total_ns.saturating_sub(self.seen_total_ns);
+        self.seen_count = 0;
+        self.seen_total_ns = 0;
+        self.starttime = Some(starttime);
+    }
 }
 
 pub type SharedNetWaitMap = Arc<Mutex<HashMap<u32, NetWaitStat>>>;
 
-/// Fold one `NetWaitEvent` delta into the accumulated stats for its pid. Each event
-/// represents exactly one completed wait, so count always increments by one.
-pub fn apply_net_wait_event(net_wait: &SharedNetWaitMap, event: &NetWaitEvent) {
+/// Fold a batch of `NetWaitEvent` deltas into the accumulated stats for their pids,
+/// taking the lock once. Each event represents exactly one completed wait, so count
+/// always increments by one.
+pub fn apply_net_wait_events(net_wait: &SharedNetWaitMap, events: &[NetWaitEvent]) {
+    if events.is_empty() {
+        return;
+    }
     let mut map = lock_state(net_wait);
     let seq = current_poll_seq();
-    let entry = map.entry(event.pid).or_default();
-    entry.count = entry.count.saturating_add(1);
-    entry.total_ns = entry.total_ns.saturating_add(event.elapsed_ns);
-    entry.last_seen = seq;
+    for event in events {
+        let entry = map.entry(event.pid).or_default();
+        entry.count = entry.count.saturating_add(1);
+        entry.total_ns = entry.total_ns.saturating_add(event.elapsed_ns);
+        entry.last_seen = seq;
+    }
     let cap = tracking_cap();
     if map.len() > cap {
         enforce_cap(&mut map, cap, |_, s| s.last_seen);
@@ -54,7 +75,9 @@ pub fn apply_net_wait_event(net_wait: &SharedNetWaitMap, event: &NetWaitEvent) {
 }
 
 /// Look up the net-wait totals for a live process, pinning the entry to `key`'s
-/// starttime on first sight and resetting it if the pid has since been reused.
+/// starttime on first sight. If the pid has since been reused, the old process's
+/// totals (as of the last poll) are subtracted, so the new process keeps the waits it
+/// already had (see `NetWaitStat::rebase_for_reuse`).
 pub fn net_wait_for(
     map: &mut HashMap<u32, NetWaitStat>,
     key: ProcKey,
@@ -63,10 +86,12 @@ pub fn net_wait_for(
     match map.get_mut(&key.pid) {
         Some(stat) => {
             if stat.starttime.is_some_and(|st| st != key.starttime) {
-                *stat = NetWaitStat::default();
+                stat.rebase_for_reuse(key.starttime);
             }
             stat.starttime = Some(key.starttime);
             stat.last_seen = seq;
+            stat.seen_count = stat.count;
+            stat.seen_total_ns = stat.total_ns;
             (stat.count, stat.total_ns / 1_000_000)
         }
         None => (0, 0),
@@ -82,7 +107,8 @@ pub struct BoundsScan {
     pub starttimes: HashMap<u32, u64>,
 }
 
-/// Drop net-wait totals for processes that exited or whose pid was reused. Only pids in
+/// Drop net-wait totals for processes that exited, and rebase those whose pid was
+/// reused (dropping them if nothing is left for the new process). Only pids in
 /// `existed` (the map's keys when the scan started) are candidates: a process born
 /// mid-scan can have waits recorded after readdir went past its pid, and those must
 /// survive until the next scan sees it. Only call after a successful scan.
@@ -96,7 +122,13 @@ pub fn prune_net_wait(
             return true;
         }
         match scan.starttimes.get(pid) {
-            Some(&starttime) => stat.starttime.is_none_or(|st| st == starttime),
+            Some(&starttime) => {
+                if stat.starttime.is_some_and(|st| st != starttime) {
+                    stat.rebase_for_reuse(starttime);
+                    return stat.count > 0;
+                }
+                true
+            }
             None => scan.listed.contains(pid),
         }
     });
@@ -138,12 +170,20 @@ pub fn parse_task_delayacct(contents: Option<String>) -> bool {
     contents.is_none_or(|s| s.trim() != "0")
 }
 
+/// Polls after taskstats was found not to work before it's tried again, unless the
+/// failure was a panic (a struct layout mismatch with the kernel, which won't change).
+pub const TASKSTATS_REPROBE_POLLS: u32 = 10;
+
 /// Long-lived state of the bound monitor, owned by its task.
 pub struct BoundMonitorState {
     pub delayacct: bool,
     pub taskstats_disabled: bool,
     /// Set once a poll has made at least one taskstats query.
     pub taskstats_checked: bool,
+    /// Set when a query panicked: taskstats is never tried again.
+    pub taskstats_permanently_disabled: bool,
+    /// While taskstats is disabled (not permanently), polls left until it's retried.
+    pub polls_until_reprobe: u32,
 }
 
 impl BoundMonitorState {
@@ -160,6 +200,8 @@ impl BoundMonitorState {
             delayacct,
             taskstats_disabled: false,
             taskstats_checked: false,
+            taskstats_permanently_disabled: false,
+            polls_until_reprobe: 0,
         }
     }
 
@@ -173,26 +215,53 @@ impl BoundMonitorState {
         }
     }
 
-    /// Record the first poll's taskstats outcome: if every query failed (`attempts > 0`,
-    /// `successes == 0`), warn once and stop querying taskstats.
+    /// Called at the start of each poll: once `TASKSTATS_REPROBE_POLLS` polls have
+    /// passed since taskstats was disabled after failing (not after a panic), it is
+    /// tried again, and that poll's outcome decides again.
+    pub fn begin_poll(&mut self) {
+        if !self.taskstats_disabled || self.taskstats_permanently_disabled {
+            return;
+        }
+        if self.polls_until_reprobe > 1 {
+            self.polls_until_reprobe -= 1;
+            return;
+        }
+        self.polls_until_reprobe = 0;
+        self.taskstats_disabled = false;
+        self.taskstats_checked = false;
+    }
+
+    /// Record a probing poll's taskstats outcome: if every query failed (`attempts > 0`,
+    /// `successes == 0`), report network waits only and try again after
+    /// `TASKSTATS_REPROBE_POLLS` polls. Once a probe has succeeded, later polls don't
+    /// change anything.
     pub fn finish_taskstats_check(&mut self, attempts: usize, successes: usize) {
         if self.taskstats_checked || attempts == 0 {
             return;
         }
         self.taskstats_checked = true;
         if successes == 0 {
-            self.disable_taskstats();
+            if !self.taskstats_disabled {
+                log::warn!(
+                    "--bound: taskstats queries failed, reporting network waits only; retrying in {} polls",
+                    TASKSTATS_REPROBE_POLLS
+                );
+            }
+            self.taskstats_disabled = true;
+            self.polls_until_reprobe = TASKSTATS_REPROBE_POLLS;
         }
     }
 
+    /// Stop using taskstats for good (a query panicked).
     pub fn disable_taskstats(&mut self) {
-        if !self.taskstats_disabled {
+        if !self.taskstats_permanently_disabled {
             log::warn!(
                 "--bound: taskstats queries fail on this kernel, reporting network waits only"
             );
         }
         self.taskstats_disabled = true;
         self.taskstats_checked = true;
+        self.taskstats_permanently_disabled = true;
     }
 }
 
@@ -215,7 +284,7 @@ pub enum TaskstatsQuery {
 pub fn guarded_taskstats_query(
     query: impl FnOnce() -> Result<TaskStats, linux_taskstats::Error>,
 ) -> TaskstatsQuery {
-    match catch_unwind(AssertUnwindSafe(query)) {
+    match catch_unwind_quietly(query) {
         Ok(Ok(stats)) => TaskstatsQuery::Ok(Box::new(stats)),
         Ok(Err(_)) => TaskstatsQuery::Failed,
         Err(_) => TaskstatsQuery::Panicked,
@@ -273,9 +342,7 @@ pub async fn consume_net_wait_ebpf_map(
         }
         guard.clear_ready();
 
-        for event in &events {
-            apply_net_wait_event(&net_wait, event);
-        }
+        apply_net_wait_events(&net_wait, &events);
     }
 }
 
@@ -384,7 +451,6 @@ pub async fn monitor_process_bounds(
     hostname: &Arc<String>,
     global_url: &Arc<String>,
     syslog_address: &Arc<String>,
-    client: &reqwest_Client,
     debug: &bool,
     net_wait: &SharedNetWaitMap,
     pid_filter: &Option<Vec<u32>>,
@@ -393,6 +459,7 @@ pub async fn monitor_process_bounds(
     let (needs_plain, needs_json) = output_needs(*http, *syslog, *use_json, *debug);
     let scan_start = std::time::Instant::now();
     let seq = next_poll_seq();
+    state.begin_poll();
 
     // All /proc and taskstats netlink I/O happens here, off the async executor; the
     // reporting loop below only formats and outputs.
@@ -447,7 +514,9 @@ pub async fn monitor_process_bounds(
                             successes += 1;
                             Some(stats)
                         }
-                        TaskstatsQuery::Failed => return,
+                        // this pid only (it may have exited): still report its
+                        // network waits, if it has any
+                        TaskstatsQuery::Failed => None,
                         TaskstatsQuery::Panicked => {
                             state.disable_taskstats();
                             None
@@ -584,7 +653,7 @@ pub async fn monitor_process_bounds(
             String::new()
         };
 
-        output_message(
+        output_report(
             http,
             syslog,
             hostname,
@@ -593,7 +662,6 @@ pub async fn monitor_process_bounds(
             use_json,
             &plain_string,
             &json_string,
-            client,
             debug,
         )
         .await;

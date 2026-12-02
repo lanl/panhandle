@@ -301,6 +301,7 @@ fn test_gpu_monitor_format_functions() {
         Some("root"),
         0,
         "GPU-1",
+        60,
         25,
         10,
         5,
@@ -328,6 +329,7 @@ fn test_gpu_monitor_format_functions() {
         None,
         0,
         "GPU-1",
+        60,
         25,
         10,
         5,
@@ -340,7 +342,7 @@ fn test_gpu_monitor_format_functions() {
     assert!(!compact.contains("Parent PID"));
 
     // Test format_gpu_summary_prose
-    let summary = common::format_gpu_summary_prose("0", 90, 80, 4096, 30, 20, 65);
+    let summary = common::format_gpu_summary_prose("0", 90, 80, 4096, 30, 20, Some(65));
     assert_eq!(
         summary,
         "Type: gpu, GPU: 0, Utilization: 90%, VRAM: 80%, VRAM Used: 4096 MB, Encoder: 30%, Decoder: 20%, Temperature: 65°C"
@@ -362,6 +364,7 @@ fn test_gpu_monitor_json_functions() {
         Some("root"),
         0,
         "GPU-1",
+        60,
         25,
         10,
         5,
@@ -382,7 +385,7 @@ fn test_gpu_monitor_json_functions() {
 
     // Test format_gpu_process_json compact
     let compact = common::format_gpu_process_json(
-        false, 42, hostile, None, None, None, None, 0, "GPU-1", 25, 10, 5,
+        false, 42, hostile, None, None, None, None, 0, "GPU-1", 60, 25, 10, 5,
     );
     let parsed: serde_json::Value = serde_json::from_str(&compact).expect("Valid JSON");
     assert_eq!(parsed["Type"], "gpu");
@@ -394,7 +397,7 @@ fn test_gpu_monitor_json_functions() {
 
     // Test format_gpu_summary_json with UUID
     let uuid = "GPU-6e6f2c5a-6c1e-8b3a-4a2f-0d2c1b4a9e8f";
-    let summary = common::format_gpu_summary_json(uuid, 90, 80, 4096, 30, 20, 65);
+    let summary = common::format_gpu_summary_json(0, uuid, 90, 80, 4096, 30, 20, Some(65));
     let parsed: serde_json::Value = serde_json::from_str(&summary).expect("Valid JSON");
     assert_eq!(parsed["Type"], "gpu");
     assert_eq!(parsed["GPU_ID"], uuid);

@@ -177,6 +177,38 @@
   - `--socket`: the UDP flag means a UDP send this poll. Socket counts are
     no longer lost when a PID is reused. Sockets bound to every interface
     report `any`/`*` instead of guessing the first one.
+- Monitor reports have their own output queue, so a burst of reports can't
+  crowd out events. Queued events are sent first, and dropped events and
+  reports are counted separately.
+- Failed HTTP and syslog sends count as dropped. HTTP redirects are no longer
+  followed, connects time out after 2 seconds, and response bodies are capped
+  at 64 KiB. Only a 4xx reply counts as the endpoint being up.
+- Local and UDP syslog writes time out instead of blocking. UDP picks a
+  local address in the server's address family.
+- Log text that looks like colour markup (`<red>`) is written unchanged.
+  Unicode control characters and bidi overrides are escaped as `\u{NNNN}`.
+- `--file` refuses a FIFO or device instead of hanging on it.
+- Shutdown no longer waits for stuck procfs or NVML reads. Signal handlers
+  are installed before anything else starts.
+- Config: a command-line comm list replaces either list from the config
+  file. Spaces around list entries are ignored. `--executables` must be
+  absolute paths, and an `output` list may name each kind only once.
+- Monitors start at staggered offsets in the poll period rather than all at
+  once.
+- `--gpu` adds SM utilization (`SM_Percent`), averages each process over the
+  interval, and adds `GPU_Index` and `GPU_UUID` to the summary. An unknown
+  temperature is left out instead of showing 0. NVML is reinitialized after
+  a lost GPU or driver reload.
+- `--cpu` leaves steal time out of system load.
+- `--io` scans in the background with a watchdog: if a scan stalls (a hung
+  network filesystem), "io scan stalled" is logged and polls are skipped
+  until it finishes. Inodes are recounted when the fd count changes or every
+  10 polls. Fds are read through the process's procfs handle.
+- `--bound` retries taskstats every 10 polls after it fails. Network waits
+  of a process whose taskstats query fails are still reported, and a reused
+  PID keeps the new process's waits.
+- `--socket`: sockets on IPv4-mapped IPv6 addresses match their
+  IPv4 interface, and the fd walk is capped at 4096 fds per process.
 
 ## v1.0.25
 

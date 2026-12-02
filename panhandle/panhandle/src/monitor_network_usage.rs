@@ -410,14 +410,17 @@ pub fn match_owned_sockets(
     table: &SocketTable,
     interfaces: &[NetworkInterface],
 ) -> Option<(String, String)> {
-    let addrs: Vec<&IpAddr> = owned_inodes
+    // an IPv4-mapped IPv6 address (::ffff:a.b.c.d, a v4 peer on a dual-stack socket)
+    // is matched as the IPv4 address it stands for
+    let addrs: Vec<IpAddr> = owned_inodes
         .iter()
         .filter_map(|inode| table.get(inode))
+        .map(|ip| ip.to_canonical())
         .collect();
     addrs
         .iter()
         .filter(|ip| !ip.is_loopback())
-        .find_map(|ip| ip_to_interface(**ip, interfaces))
+        .find_map(|ip| ip_to_interface(*ip, interfaces))
         .or_else(|| {
             addrs
                 .iter()
@@ -832,6 +835,7 @@ fn connection_info_with_tables(
     let owned_inodes: Vec<u64> = proc
         .fd()
         .ok()?
+        .take(crate::monitor_io_usage::MAX_FDINFO_READS)
         .filter_map(|fd| fd.ok())
         .filter_map(|fd| match fd.target {
             FDTarget::Socket(inode) => Some(inode),

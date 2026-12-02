@@ -8,11 +8,10 @@ use std::{
 };
 
 use procfs::process::{Process, Stat};
-use reqwest::Client;
 
 use crate::helpers::{
     cached_parent_comm, debug_scan_summary, format_owner, format_state, format_state_prose,
-    get_process_uid, json_quoted, output_message, output_needs, resolve_username,
+    get_process_uid, json_quoted, output_needs, output_report, resolve_username,
 };
 
 /// Identity of a process that survives PID reuse: the kernel never hands out the same
@@ -43,8 +42,10 @@ pub fn next_poll_seq() -> u64 {
     POLL_SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
-/// The most recently issued sequence number, without advancing it. Used to stamp
-/// entries created between polls (e.g. by ring-buffer consumers).
+/// The sequence number the next `next_poll_seq` call will return (one past the most
+/// recently issued one), without advancing it. Used to stamp entries created between
+/// polls (e.g. by ring-buffer consumers): they rank as newer than everything the last
+/// poll saw.
 pub fn current_poll_seq() -> u64 {
     POLL_SEQ.load(Ordering::Relaxed)
 }
@@ -144,6 +145,12 @@ pub fn for_each_process(mut visit: impl FnMut(u32, Process)) -> std::io::Result<
         }
     }
     Ok(listed)
+}
+
+/// Whether /proc/<pid> exists, i.e. the process (or thread group) is still around,
+/// even if its files couldn't be read.
+pub fn pid_dir_exists(pid: u32) -> bool {
+    std::path::Path::new(&format!("/proc/{pid}")).exists()
 }
 
 /// `for_each_process`, or with a --pid-list only the listed pids (opened directly
@@ -324,7 +331,6 @@ pub async fn get_major_faults(
     hostname: &Arc<String>,
     global_url: &Arc<String>,
     syslog_address: &Arc<String>,
-    client: &Client,
     debug: &bool,
     pid_filter: &Option<Vec<u32>>,
 ) {
@@ -376,13 +382,19 @@ pub async fn get_major_faults(
                 }
             });
             // A failed /proc listing leaves the baselines untouched, and so does a pid
-            // that was listed but couldn't be read this poll.
+            // that was listed but couldn't be read this poll. With a --pid-list the
+            // "listed" set is the filter itself, so a listed pid whose process is gone
+            // (no /proc/<pid>) loses its baseline instead of keeping it forever.
             let scanned_live = listed.ok().map(|listed| {
                 live.extend(
                     fault_state
                         .prev
                         .keys()
-                        .filter(|k| listed.contains(&k.pid) && !read_pids.contains(&k.pid))
+                        .filter(|k| {
+                            listed.contains(&k.pid)
+                                && !read_pids.contains(&k.pid)
+                                && (pid_filter.is_none() || pid_dir_exists(k.pid))
+                        })
                         .copied(),
                 );
                 live
@@ -479,7 +491,7 @@ pub async fn get_major_faults(
             String::new()
         };
 
-        output_message(
+        output_report(
             http,
             syslog,
             hostname,
@@ -488,7 +500,6 @@ pub async fn get_major_faults(
             use_json,
             &plain_string,
             &json_string,
-            client,
             debug,
         )
         .await;
@@ -708,7 +719,7 @@ pub fn format_mem_json(
     - PPID (if verbose)
     - Parent_Comm (if verbose)
     - RSS (MB): Resident Set Size in megabytes
-    - RSS (pages): Resident Set Size but in 4KB pages
+    - RSS (pages): Resident Set Size in the kernel's native pages (4 KiB on x86_64, may be 16/64 KiB on arm64)
     - Peak RSS (MB): maximum physical RAM the process has used since it started
     - VSize (MB): total virtual address space
     - Shared (MB): Shared memory pages
@@ -723,7 +734,6 @@ pub async fn get_all_memory_usage(
     hostname: &Arc<String>,
     global_url: &Arc<String>,
     syslog_address: &Arc<String>,
-    client: &Client,
     debug: &bool,
     pid_filter: &Option<Vec<u32>>,
 ) {
@@ -862,7 +872,7 @@ pub async fn get_all_memory_usage(
             String::new()
         };
 
-        output_message(
+        output_report(
             http,
             syslog,
             hostname,
@@ -871,7 +881,6 @@ pub async fn get_all_memory_usage(
             use_json,
             &plain_string,
             &json_string,
-            client,
             debug,
         )
         .await;

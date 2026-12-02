@@ -5,8 +5,6 @@ use procfs::{
     CurrentSI,
     process::{Process, Stat},
 };
-use reqwest::Client;
-extern crate simplelog;
 use std::sync::Arc;
 
 use crate::helpers::*;
@@ -29,7 +27,8 @@ pub struct PidStats {
     pub starttime: Option<u64>,
     /// When the baseline in `last_pid_times` was taken, for measuring real elapsed time.
     pub last_sample_at: Option<Instant>,
-    /// `next_poll_seq` value of the last poll that saw this process (for cap eviction).
+    /// `current_poll_seq` value (just after the poll's `next_poll_seq`) when a poll
+    /// last saw this process, for cap eviction.
     pub last_seen: u64,
 }
 
@@ -74,6 +73,15 @@ pub fn enforce_cpu_cap(
         last_pid_times.retain(|pid, _| pid_stats.contains_key(pid));
     }
     evicted
+}
+
+/// Ticks the CPUs spent running something in this guest, from /proc/stat's aggregate
+/// line: user, nice, system, irq and softirq. Idle and iowait are not busy. Steal (time
+/// the hypervisor ran another guest) is left out of busy and of the total alike: this
+/// guest didn't use that time, so it isn't reported as load. Guest time is already
+/// counted in user/nice.
+pub fn system_busy_ticks(total: &procfs::CpuTime) -> u64 {
+    total.user + total.nice + total.system + total.irq.unwrap_or(0) + total.softirq.unwrap_or(0)
 }
 
 /// Convert clock ticks to nanoseconds without overflowing: `ticks * 1e9` exceeds u64
@@ -367,7 +375,6 @@ pub async fn monitor_cpu_usage(
     hostname: &Arc<String>,
     syslog_address: &Arc<String>,
     global_url: &Arc<String>,
-    client: &Client,
     debug: &bool,
     last_total_busy: &mut Option<u64>,
     last_pid_times: &mut HashMap<u32, u64>,
@@ -393,15 +400,7 @@ pub async fn monitor_cpu_usage(
             // all cores; .cpu_time.len() gives the core count for free.
             let (total_busy, num_cpus) = match procfs::KernelStats::current() {
                 Ok(stats) => {
-                    let idle_ticks = stats.total.idle + stats.total.iowait.unwrap_or(0);
-                    let total_ticks = stats.total.user
-                        + stats.total.nice
-                        + stats.total.system
-                        + idle_ticks
-                        + stats.total.irq.unwrap_or(0)
-                        + stats.total.softirq.unwrap_or(0)
-                        + stats.total.steal.unwrap_or(0);
-                    let busy_ticks = total_ticks.saturating_sub(idle_ticks);
+                    let busy_ticks = system_busy_ticks(&stats.total);
                     let busy_ns = ticks_to_ns(busy_ticks, ticks_per_second);
                     (busy_ns, stats.cpu_time.len())
                 }
@@ -414,16 +413,6 @@ pub async fn monitor_cpu_usage(
             // shell/container-init) cost one /proc/<ppid>/stat read instead of N when
             // --verbose is set.
             let mut parent_comm_cache: HashMap<u32, String> = HashMap::new();
-            let resolve_parent =
-                |pid: u32, cache: &mut HashMap<u32, String>| -> (Option<u32>, Option<String>) {
-                    if let Ok(parent_pid) = get_parent_pid(pid) {
-                        let parent_name = cached_parent_comm(cache, parent_pid);
-                        (Some(parent_pid), Some(parent_name))
-                    } else {
-                        (Some(0), Some("unknown".to_string()))
-                    }
-                };
-
             // Cache of uid -> username, scoped to this single poll (dropped when it ends),
             // so N processes owned by the same user (the common case) cost one username
             // lookup instead of N when --verbose is set -- this can hit network-backed
@@ -491,18 +480,19 @@ pub async fn monitor_cpu_usage(
 
                 for pid in missing {
                     // Gone (or unreadable): drop its baseline so a later process
-                    // reusing this pid starts fresh.
+                    // reusing this pid starts fresh. Its parent and owner can't be
+                    // read either, so they aren't looked up (reported as unknown).
                     last_pid_times.remove(&pid);
                     pid_stats.remove(&pid);
-                    let (ppid, parent_comm) = if *verbose {
-                        resolve_parent(pid, &mut parent_comm_cache)
+                    let (ppid, parent_comm, uid, username) = if *verbose {
+                        (
+                            Some(0),
+                            Some("unknown".to_string()),
+                            None,
+                            Some("unknown".to_string()),
+                        )
                     } else {
-                        (None, None)
-                    };
-                    let (uid, username) = if *verbose {
-                        resolve_owner(pid, &mut username_cache)
-                    } else {
-                        (None, None)
+                        (None, None, None, None)
                     };
                     entries.push(CpuEntry {
                         pid,
@@ -594,7 +584,7 @@ pub async fn monitor_cpu_usage(
                 String::new()
             };
 
-            output_message(
+            output_report(
                 http,
                 syslog,
                 hostname,
@@ -603,7 +593,6 @@ pub async fn monitor_cpu_usage(
                 json_output,
                 &plain_string,
                 &json_string,
-                client,
                 debug,
             )
             .await;
@@ -635,7 +624,7 @@ pub async fn monitor_cpu_usage(
                 String::new()
             };
 
-            output_message(
+            output_report(
                 http,
                 syslog,
                 hostname,
@@ -644,7 +633,6 @@ pub async fn monitor_cpu_usage(
                 json_output,
                 &plain_string,
                 &json_string,
-                client,
                 debug,
             )
             .await;
@@ -687,7 +675,7 @@ pub async fn monitor_cpu_usage(
             String::new()
         };
 
-        output_message(
+        output_report(
             http,
             syslog,
             hostname,
@@ -696,7 +684,6 @@ pub async fn monitor_cpu_usage(
             json_output,
             &plain_string,
             &json_string,
-            client,
             debug,
         )
         .await;

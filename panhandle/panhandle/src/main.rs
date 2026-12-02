@@ -8,21 +8,20 @@ use std::{
 };
 
 use clap::Parser;
+use log::{LevelFilter, debug, error, info, warn};
 use panhandle::{
     blocking,
     config::{BlockingConfig, PanhandleConfig},
     ebpf_loader, helpers, input_configs, monitor_cpu_usage, monitor_gpu_usage, monitor_io_usage,
     monitor_network_usage, procfs_helpers,
 };
-use reqwest::Client;
-use simplelog::*;
+use simplelog::{
+    ColorChoice, CombinedLogger, ConfigBuilder, TermLogger, TerminalMode, WriteLogger,
+};
 use tokio::{
-    signal::{
-        self,
-        unix::{SignalKind, signal},
-    },
+    signal::unix::{SignalKind, signal},
     task::JoinHandle,
-    time::{Duration, Interval, MissedTickBehavior, interval},
+    time::{Duration, Interval, MissedTickBehavior, interval_at},
 };
 use uzers::get_current_uid;
 
@@ -35,11 +34,11 @@ mod monitor_process_bounds;
 mod unit_tests;
 // Use explicit imports to avoid conflicts with panhandle_common
 use helpers::{
-    OUTPUT_QUEUE_CAPACITY, OutputSinks, consume_execve_ebpf_map, consume_shell_ebpf_map,
-    consume_socket_stats_ebpf_map, effective_include_uid, get_canonical_executable_list,
-    monitor_ring_drops, open_log_file, redact_url_credentials, resolve_comm_list_mode,
-    set_global_output_queue, spawn_output_worker, syslog_startup_warning, validate_count,
-    validate_syslog, validate_url,
+    OUTPUT_QUEUE_CAPACITY, OutputSinks, build_http_client, consume_execve_ebpf_map,
+    consume_shell_ebpf_map, consume_socket_stats_ebpf_map, effective_include_uid,
+    get_canonical_executable_list, monitor_ring_drops, open_log_file, redact_url_credentials,
+    resolve_comm_list_mode, set_global_output_queue, spawn_output_worker, syslog_startup_warning,
+    validate_count, validate_syslog, validate_url,
 };
 use input_configs::*;
 use monitor_cpu_usage::*;
@@ -61,7 +60,23 @@ const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(8);
 /// schedule back rather than firing a burst of catch-up polls. The first tick is
 /// immediate.
 fn poll_ticker(seconds: u32) -> Interval {
-    let mut ticker = interval(Duration::from_secs(seconds.into()));
+    staggered_poll_ticker(seconds, 0, 1)
+}
+
+/// Number of periodic monitors whose start times `staggered_poll_ticker` spreads out.
+const MONITOR_SLOTS: u32 = 7;
+
+/// How long monitor `slot` of `slots` waits before its first poll, so the monitors'
+/// /proc scans are spread over the poll period instead of all running at once.
+pub(crate) fn poll_start_offset(seconds: u32, slot: u32, slots: u32) -> Duration {
+    Duration::from_secs(seconds.into()) * slot / slots.max(1)
+}
+
+/// `poll_ticker` whose first tick comes `poll_start_offset(seconds, slot, slots)` from
+/// now.
+fn staggered_poll_ticker(seconds: u32, slot: u32, slots: u32) -> Interval {
+    let start = tokio::time::Instant::now() + poll_start_offset(seconds, slot, slots);
+    let mut ticker = interval_at(start, Duration::from_secs(seconds.into()));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     ticker
 }
@@ -166,6 +181,13 @@ fn validate_args_or_exit(args: &RawArgs) {
         );
     }
 
+    if let Some(ref executables) = args.executables
+        && let Err(e) = validate_executable_paths(executables)
+    {
+        eprintln!("{}", e);
+        process::exit(1);
+    }
+
     // the limit applies to the paths the user listed; their canonical forms (e.g.
     // /usr/bin/ls for /bin/ls) are added on top and don't count against it
     if let Some(ref executables) = args.executables
@@ -240,8 +262,62 @@ fn validate_args_or_exit(args: &RawArgs) {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// How long the runtime may take to stop once `run` has returned: blocking-pool
+/// threads stuck in a DNS, NSS or syslog call are abandoned after this instead of
+/// holding the process past systemd's stop timeout.
+const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Stop signals, installed first thing so a stop during startup (e.g. while the eBPF
+/// programs load) is acted on once startup finishes instead of killing the process.
+pub(crate) struct StopSignals {
+    interrupt: tokio::signal::unix::Signal,
+    terminate: tokio::signal::unix::Signal,
+    hangup: tokio::signal::unix::Signal,
+}
+
+impl StopSignals {
+    fn install() -> std::io::Result<Self> {
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt())?,
+            terminate: signal(SignalKind::terminate())?,
+            hangup: signal(SignalKind::hangup())?,
+        })
+    }
+}
+
+fn main() {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("Error: couldn't start the async runtime: {e}");
+            process::exit(1);
+        }
+    };
+    let result = runtime.block_on(async {
+        let signals = StopSignals::install()?;
+        run(signals).await
+    });
+    runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+    let code = match result {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("Error: {e:?}");
+            1
+        }
+    };
+    log::logger().flush();
+    process::exit(code);
+}
+
+async fn run(signals: StopSignals) -> Result<(), Box<dyn std::error::Error>> {
+    let StopSignals {
+        interrupt: mut sigint,
+        terminate: mut sigterm,
+        hangup: mut sighup,
+    } = signals;
     // load_args function in input_config.rs
     let mut cli_args = RawArgs::parse();
 
@@ -258,6 +334,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cli_args // if no config provided, just move forward using given cli args
     };
 
+    trim_list_entries(&mut args);
     let emptied = normalize_empty_lists(&mut args);
     if !emptied.is_empty() {
         eprintln!(
@@ -280,7 +357,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // to stderr instead while no logger is set up yet (or ever, with --quiet)
     if !args.debug {
         panic::set_hook(Box::new(|info| {
-            if log::max_level() == LevelFilter::Off {
+            if helpers::panic_is_caught() {
+                // recovered by catch_unwind_quietly; the caller handles it
+                debug!("recovered from an internal panic: {}", info);
+            } else if log::max_level() == LevelFilter::Off {
                 eprintln!("panhandle internal error: {}", info);
             } else {
                 error!("internal error, a monitor stopped: {}", info);
@@ -601,8 +681,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // eBPF event consumers only format events and log them locally; remote delivery
     // (HTTP/syslog, which can block for seconds) happens on this bounded queue's own
     // worker task so a slow endpoint can't make the kernel ring buffers overflow
+    // one HTTP client (no redirects, bounded connect) for the output worker, and for
+    // the inline sends output_message makes when no worker runs
+    let report_client = build_http_client();
     let output_sinks = OutputSinks {
-        client: Client::new(),
+        client: report_client.clone(),
         http: http_bool,
         url: global_url.clone(),
         syslog: syslog_bool,
@@ -614,7 +697,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (output_queue, mut output_worker) = if output_sinks.any_remote() {
         let (queue, worker) =
             spawn_output_worker(output_sinks, OUTPUT_QUEUE_CAPACITY, OUTPUT_FLUSH_TIMEOUT);
-        // the periodic monitors' output_message goes through the same queue
+        // the periodic monitors' reports go through the same queue (their own lane)
         set_global_output_queue(queue.clone());
         (Some(queue), Some(worker))
     } else {
@@ -637,7 +720,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let url = global_url.clone();
         let host = hostname.clone();
         let syslog = syslog_address.clone();
-        let client = Client::new();
         let pid_filter = args.pid_list.clone();
 
         // Spawn CPU monitoring task
@@ -649,7 +731,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut pid_stats: StdHashMap<u32, PidStats> = StdHashMap::new();
             let mut last_system_sample_at = None;
 
-            let mut ticker = poll_ticker(polling_freq_seconds);
+            let mut ticker = staggered_poll_ticker(polling_freq_seconds, 1, MONITOR_SLOTS);
             loop {
                 ticker.tick().await;
                 if let Err(e) = monitor_cpu_usage(
@@ -661,7 +743,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &host,
                     &syslog,
                     &url,
-                    &client,
                     &debug_mode,
                     &mut last_total_busy,
                     &mut last_pid_times,
@@ -686,15 +767,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let url = global_url.clone();
         let host = hostname.clone();
         let syslog = syslog_address.clone();
-        let client = Client::new();
         let pid_filter = args.pid_list.clone();
-        let gpu_monitor = GpuMonitor::new();
+        let mut gpu_monitor = GpuMonitor::new();
         gpu_handle = Some(tokio::spawn(async move {
-            let mut ticker = poll_ticker(polling_freq_seconds);
+            let mut ticker = staggered_poll_ticker(polling_freq_seconds, 2, MONITOR_SLOTS);
             loop {
                 ticker.tick().await;
                 if let Err(e) = monitor_gpu_usage(
-                    &gpu_monitor,
+                    &mut gpu_monitor,
                     &json_output,
                     &http_bool,
                     &syslog_bool,
@@ -703,7 +783,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &host,
                     &syslog,
                     &url,
-                    &client,
                     &pid_filter,
                 )
                 .await
@@ -764,7 +843,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let url = global_url.clone();
         let host = hostname.clone();
         let syslog = syslog_address.clone();
-        let client = Client::new();
+        let client = report_client.clone();
         let pid_filter = args.pid_list.clone();
 
         // Spawn network monitoring task
@@ -803,12 +882,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let url = global_url.clone();
         let host = hostname.clone();
         let syslog = syslog_address.clone();
-        let client = Client::new();
         let pid_filter = args.pid_list.clone();
 
         io_handle = Some(tokio::spawn(async move {
-            let mut ticker = poll_ticker(polling_freq_seconds);
-            let mut io_state = IoMonitorState::default();
+            let mut ticker = staggered_poll_ticker(polling_freq_seconds, 3, MONITOR_SLOTS);
+            let mut io_monitor = IoMonitor::new(Duration::from_secs(polling_freq_seconds.into()));
             loop {
                 ticker.tick().await;
                 if let Err(e) = monitor_io_usage(
@@ -820,9 +898,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &host,
                     &syslog,
                     &url,
-                    &client,
                     &pid_filter,
-                    &mut io_state,
+                    &mut io_monitor,
                 )
                 .await
                 {
@@ -840,11 +917,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let host = hostname.clone();
         let syslog = syslog_address.clone();
         let verbose_mode = args.verbose;
-        let client = Client::new();
         let pid_filter = args.pid_list.clone();
 
         memory_fault_handle = Some(tokio::task::spawn(async move {
-            let mut ticker = poll_ticker(polling_freq_seconds);
+            let mut ticker = staggered_poll_ticker(polling_freq_seconds, 4, MONITOR_SLOTS);
             loop {
                 ticker.tick().await;
                 procfs_helpers::get_major_faults(
@@ -856,7 +932,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &host,
                     &url,
                     &syslog,
-                    &client,
                     &args.debug,
                     &pid_filter,
                 )
@@ -873,10 +948,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let syslog = syslog_address.clone();
         let verbose_mode = args.verbose;
         let pid_filter = args.pid_list.clone();
-
-        let client = Client::new();
         memory_usage_handle = Some(tokio::task::spawn(async move {
-            let mut ticker = poll_ticker(polling_freq_seconds);
+            let mut ticker = staggered_poll_ticker(polling_freq_seconds, 5, MONITOR_SLOTS);
             loop {
                 ticker.tick().await;
                 procfs_helpers::get_all_memory_usage(
@@ -887,7 +960,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &host,
                     &url,
                     &syslog,
-                    &client,
                     &args.debug,
                     &pid_filter,
                 )
@@ -943,12 +1015,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let host = hostname.clone();
         let syslog = syslog_address.clone();
         let verbose_mode = args.verbose;
-        let client = Client::new();
         let net_wait_for_task = net_wait;
         let mut bound_state = BoundMonitorState::new();
 
         bound_handle = Some(tokio::task::spawn(async move {
-            let mut ticker = poll_ticker(polling_freq_seconds);
+            let mut ticker = staggered_poll_ticker(polling_freq_seconds, 6, MONITOR_SLOTS);
             loop {
                 ticker.tick().await;
                 monitor_process_bounds(
@@ -959,7 +1030,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &host,
                     &url,
                     &syslog,
-                    &client,
                     &args.debug,
                     &net_wait_for_task,
                     &args.pid_list,
@@ -1162,8 +1232,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Wait for ctrl-c, SIGTERM (systemctl stop) or SIGHUP (treated the same: there is
     // nothing to reload), or for any monitor/consumer task or the output worker to stop
     // on its own, which only happens on a panic or an unrecoverable error.
-    let mut sigterm = signal(SignalKind::terminate())?;
-    let mut sighup = signal(SignalKind::hangup())?;
     let mut monitors: Vec<(&'static str, JoinHandle<()>)> = [
         ("memory fault monitor", memory_fault_handle),
         ("memory usage monitor", memory_usage_handle),
@@ -1188,8 +1256,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         };
         tokio::select! {
-            result = signal::ctrl_c() => {
-                result?;
+            _ = sigint.recv() => {
                 debug!("received ctrl-c, cleanly exiting program as requested");
             }
             _ = sigterm.recv() => {
@@ -1251,8 +1318,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     for (_, monitor) in monitors {
         let _ = tokio::time::timeout_at(monitors_deadline, monitor).await;
     }
-    // with every producer stopped, send what's left in the output queue (bounded by
-    // OUTPUT_FLUSH_TIMEOUT and what's left of the shutdown deadline)
+    // the monitors and consumers are stopped; send what's left in the output queue
+    // (bounded by OUTPUT_FLUSH_TIMEOUT and what's left of the shutdown deadline). The
+    // queue stays open (the global OUTPUT_QUEUE keeps a sender), so the worker is told
+    // to stop rather than waiting for every sender to go away.
     drop(output_queue);
     if let Some(worker) = output_worker {
         worker.request_shutdown_by(shutdown_deadline - Duration::from_millis(250));

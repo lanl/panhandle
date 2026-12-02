@@ -289,6 +289,33 @@ pub fn blocking_pid_namespace(dev: u64, ino: u64) -> (u64, u64) {
     }
 }
 
+/// Whether this process may create BPF maps, which loading the eBPF object needs: root
+/// (or CAP_BPF) on a kernel that allows it. A container can deny it even to root, so
+/// the tests that load the object check this rather than the uid.
+pub fn bpf_maps_permitted() -> bool {
+    // union bpf_attr for BPF_MAP_CREATE: map_type, key_size, value_size, max_entries,
+    // map_flags; a one-entry array map
+    const BPF_MAP_CREATE: libc::c_long = 0;
+    const BPF_MAP_TYPE_ARRAY: u32 = 2;
+    let attr: [u32; 5] = [BPF_MAP_TYPE_ARRAY, 4, 4, 1, 0];
+    // SAFETY: attr is a valid, fully initialized prefix of union bpf_attr, and the
+    // size passed is its size; the kernel zero-extends the rest
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_bpf,
+            BPF_MAP_CREATE,
+            attr.as_ptr(),
+            std::mem::size_of_val(&attr),
+        )
+    };
+    if fd < 0 {
+        return false;
+    }
+    // SAFETY: fd is the map just created, owned here
+    unsafe { libc::close(fd as libc::c_int) };
+    true
+}
+
 /// START_TS size for --bound: one entry per thread blocked in a receive, at least the
 /// compiled-in 16384 and 256 per possible CPU on bigger nodes.
 pub fn start_ts_entries(nr_cpus: u32) -> u32 {

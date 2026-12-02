@@ -416,12 +416,14 @@ mod tests {
     }
 
     /// The COMMS map in the embedded eBPF object holds exactly MAX_BLOCKED_COMMS keys.
-    /// Creating the maps needs root; skipped otherwise.
+    /// Creating the maps needs root; skipped when it isn't permitted.
     #[test]
     fn comms_map_holds_64_entries() {
         use panhandle_common::MAX_BLOCKED_COMMS;
-        if unsafe { libc::geteuid() } != 0 {
-            eprintln!("skipping: creating eBPF maps needs root");
+        if !crate::ebpf_loader::bpf_maps_permitted() {
+            eprintln!(
+                "skipping: creating eBPF maps isn't permitted (needs root, outside a restricted container)"
+            );
             return;
         }
         let bytes = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/panhandle"));

@@ -351,9 +351,9 @@ fn test_get_hash_map_with_valid_map() {
 
 #[test]
 fn test_load_ebpf_integration() {
-    // creating the eBPF maps needs root
-    if unsafe { libc::geteuid() } != 0 {
-        eprintln!("skipping: loading the eBPF object needs root");
+    // creating the eBPF maps needs root, outside a container that forbids it
+    if !panhandle::ebpf_loader::bpf_maps_permitted() {
+        eprintln!("skipping: loading the eBPF object needs permission to create BPF maps");
         return;
     }
     // no BTF needs: nothing is read from kernel BTF, so none is returned

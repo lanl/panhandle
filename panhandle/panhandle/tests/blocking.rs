@@ -480,10 +480,11 @@ fn test_comm_truncation_at_15_chars() {
 }
 
 /// The real eBPF object loaded the way main.rs loads it (maps created, no program
-/// loaded or attached), or None when not root, since creating maps needs root.
+/// loaded or attached), or None when creating BPF maps isn't permitted (not root, or a
+/// container that forbids it).
 fn load_real_ebpf(globals: common::BlockingGlobals) -> Option<aya::Ebpf> {
-    if unsafe { libc::geteuid() } != 0 {
-        eprintln!("skipping: loading the eBPF object needs root");
+    if !panhandle::ebpf_loader::bpf_maps_permitted() {
+        eprintln!("skipping: loading the eBPF object needs permission to create BPF maps");
         return None;
     }
     let loaded = common::load_ebpf(

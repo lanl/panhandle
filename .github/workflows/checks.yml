@@ -73,7 +73,8 @@ jobs:
         run: |
           cd panhandle
           rustup toolchain install stable
-          rustup toolchain install nightly --component rust-src
+          # clippy on nightly too: the eBPF crate is linted with it
+          rustup toolchain install nightly --component rust-src --component clippy
           rustup component add clippy
           rustup update
           curl -L --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash

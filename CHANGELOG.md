@@ -28,6 +28,10 @@
     6.5 was not counted.
   - `UDP` is now the number of open UDP sockets (IPv4 and IPv6), not a flag
     for a UDP send during the poll.
+- CI: the lint job installs clippy for nightly (the eBPF crate's lint failed
+  without it), and tests that load the eBPF object skip when creating BPF maps
+  isn't permitted (CI's container runs as root but can't), instead of only when
+  not root.
 - Clippy is clean with `-D warnings`: `too_many_arguments` is allowed in the
   workspace `Cargo.toml` rather than on each command line. CI, `scripts/lint`
   and the pre-commit hook also lint the eBPF crate for its BPF target.

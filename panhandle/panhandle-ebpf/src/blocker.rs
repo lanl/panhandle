@@ -10,7 +10,9 @@ use aya_ebpf::{
     maps::{HashMap, PerCpuArray},
     programs::LsmContext,
 };
-use panhandle_common::{ALLOW_LIST, DENY_LIST, MAX_BLOCKED_COMMS, NO_LIST};
+use panhandle_common::{
+    ALLOW_LIST, BASENAME_KEY_SIZE, DENY_LIST, MAX_BLOCKED_COMMS, MAX_BLOCKED_PATHS, NO_LIST,
+};
 
 const PATH_SIZE: usize = 256;
 
@@ -62,7 +64,9 @@ static MM_EXE_FILE_OFFSET: u32 = 0;
 /// panhandle's own process id in its own PID namespace (the device and inode of
 /// /proc/self/ns/pid), never blocked: an allow list that doesn't name panhandle would
 /// otherwise stop it from opening its own log files. Compared in that namespace, so it
-/// also holds when panhandle runs in a container.
+/// also holds when panhandle runs in a container. In the initial PID namespace (the
+/// usual case) userspace leaves the namespace at 0, and the global tgid is compared
+/// without the namespace helper.
 #[unsafe(no_mangle)]
 static PANHANDLE_TGID: u32 = 0;
 #[unsafe(no_mangle)]
@@ -120,7 +124,9 @@ pub struct PathBuf {
     pub buf: [u8; PATH_SIZE],
 }
 
-// Scratch buffer for building the path
+// Scratch buffer for building the path: too big for the 512-byte BPF stack alongside
+// the rest. Shared per CPU, so on a fully preemptible kernel another open on this CPU
+// can overwrite it mid-check (see EXEC_PATH_SCRATCH).
 #[map(name = "path_scratch")]
 static PATH_SCRATCH: PerCpuArray<PathBuf> = PerCpuArray::with_max_entries(1, 0);
 
@@ -132,7 +138,11 @@ pub struct ExecPathBuf {
     pub base: u32,
 }
 
-// Scratch buffer for reading the path of the program being exec'd
+// Scratch buffer for reading the path of the program being exec'd: too big for the
+// 512-byte BPF stack. Programs here run with migration disabled but, on a fully
+// preemptible (preempt=full or PREEMPT_RT) kernel, not with preemption disabled, so
+// another exec on the same CPU can reuse the buffer mid-read; userspace warns about
+// that (blocking.rs).
 #[map(name = "exec_path_scratch")]
 static EXEC_PATH_SCRATCH: PerCpuArray<ExecPathBuf> = PerCpuArray::with_max_entries(1, 0);
 
@@ -146,7 +156,15 @@ static COMMS: HashMap<[u8; 16], u8> = HashMap::with_max_entries(MAX_BLOCKED_COMM
 // Up to two entries per --block-paths value: as given, and its resolved path
 #[map(name = "BLOCKED_PATHS")]
 static BLOCKED_PATHS: HashMap<[u8; 256], u8> =
-    HashMap::with_max_entries(2 * panhandle_common::MAX_BLOCKED_PATHS as u32, 0);
+    HashMap::with_max_entries(2 * MAX_BLOCKED_PATHS as u32, 0);
+
+// The last component of each BLOCKED_PATHS entry (as given and resolved), cut to
+// BASENAME_KEY_SIZE - 1 bytes and NUL-padded. Checked against the opened file's own
+// name before building its full path, which most opens then skip. Cutting the name
+// only lets more opens through to the full check, never fewer.
+#[map(name = "BLOCKED_BASENAMES")]
+static BLOCKED_BASENAMES: HashMap<[u8; BASENAME_KEY_SIZE], u8> =
+    HashMap::with_max_entries(2 * MAX_BLOCKED_PATHS as u32, 0);
 
 // System-wide (BPF_LSM_MAC) LSM programs return 0 to allow or a negative errno (-EPERM
 // here) to deny. Cgroup-scoped (BPF_LSM_CGROUP) programs use the cgroup-BPF convention
@@ -200,6 +218,11 @@ fn should_block_open(ctx: LsmContext) -> bool {
     if unsafe { core::ptr::read_volatile(&HAS_BLOCK_PATHS) } == 0 {
         return true;
     }
+    // no --block-paths entry has this file's name: not one of them, without building
+    // the path. A name that can't be read goes on to the full check.
+    if open_basename_listed(f) == 0 {
+        return false;
+    }
 
     let Some(ptr) = PATH_SCRATCH.get_ptr_mut(0) else {
         return true; // couldn't get scratch space, deny by default
@@ -241,6 +264,30 @@ fn should_block_open(ctx: LsmContext) -> bool {
     // longer than PATH_SIZE, so not any --block-paths entry (each is at most 255 bytes);
     // any other failure to get the path denies
     ret != -ENAMETOOLONG
+}
+
+// 1 if the opened file's name (its dentry's, cut to BASENAME_KEY_SIZE - 1 bytes) is in
+// BLOCKED_BASENAMES or couldn't be read, 0 if it isn't listed.
+#[inline(always)]
+fn open_basename_listed(f: *const u8) -> u8 {
+    let f_path_offset = unsafe { core::ptr::read_volatile(&FILE_F_PATH_OFFSET) } as usize;
+    let dentry_offset = unsafe { core::ptr::read_volatile(&PATH_DENTRY_OFFSET) } as usize;
+    let d_name_offset = unsafe { core::ptr::read_volatile(&DENTRY_D_NAME_OFFSET) } as usize;
+    let name_offset = unsafe { core::ptr::read_volatile(&QSTR_NAME_OFFSET) } as usize;
+    let Some(dentry) = read_kernel_ptr(unsafe { f.add(f_path_offset) }, dentry_offset) else {
+        return 1;
+    };
+    let Some(name) = read_kernel_ptr(unsafe { dentry.add(d_name_offset) }, name_offset) else {
+        return 1;
+    };
+    let mut key = [0u8; BASENAME_KEY_SIZE];
+    if unsafe { bpf_probe_read_kernel_str_bytes(name, &mut key) }.is_err() {
+        return 1;
+    }
+    match unsafe { BLOCKED_BASENAMES.get(&key) } {
+        Some(_) => 1,
+        None => 0,
+    }
 }
 
 // Whether open blocking applies to the current process. Deny mode matches its comm or
@@ -292,8 +339,9 @@ fn should_block_execve(ctx: LsmContext) -> bool {
         // the caller and the real file's own name first: they need no path parsing, so a
         // listed program is denied even when its path can't be read. Exec'ing through a
         // descriptor (/dev/fd/3, fexecve, a memfd) or a symlink with another name
-        // doesn't change which binary runs.
-        if comm_is_blocked() {
+        // doesn't change which binary runs. The caller is matched on its comm or the
+        // binary it runs, so a listed interpreter can't rename itself and then exec.
+        if open_process_is_blocked(mode) {
             return true;
         }
         if let Some(name) = exec_file_name(bprm)
@@ -328,7 +376,13 @@ fn should_block_execve(ctx: LsmContext) -> bool {
     if mode == ALLOW_LIST {
         // a program run through a descriptor is named "N" by /dev/fd/N; judge it by the
         // file it actually is
-        if interp == filename && is_dev_fd_path(filename) {
+        if is_dev_fd_path(filename) {
+            if interp != filename {
+                // a script's interpreter pass: bprm->file is now the interpreter, but the
+                // first pass (which always runs first) already judged the script by its
+                // file, so only the interpreter is left to check
+                return comm_list_value(&interp_comm) != ALLOW_LIST;
+            }
             match exec_file_name(bprm) {
                 Some(name) => new_comm = name,
                 None => return true,
@@ -358,7 +412,10 @@ fn is_dev_fd_path(name_ptr: *const u8) -> bool {
     )
 }
 
-// Kernel threads (never started by a user) and panhandle itself are never blocked.
+// Kernel threads (never started by a user), tasks with no user address space and
+// panhandle itself are never blocked. From 5.19 the kernel's usermode helpers
+// (modprobe, the core_pattern pipe, request-key) start without PF_KTHREAD, but they
+// still have no mm when they exec; every user process has one until it exits.
 fn task_is_exempt() -> bool {
     let tgid = unsafe { core::ptr::read_volatile(&PANHANDLE_TGID) };
     let ns_dev = unsafe { core::ptr::read_volatile(&PANHANDLE_PIDNS_DEV) };
@@ -382,10 +439,13 @@ fn task_is_exempt() -> bool {
     }
     let task = unsafe { bpf_get_current_task() } as *const u8;
     let flags_offset = unsafe { core::ptr::read_volatile(&TASK_FLAGS_OFFSET) } as usize;
-    match unsafe { bpf_probe_read_kernel(task.add(flags_offset) as *const u32) } {
-        Ok(flags) => flags & PF_KTHREAD != 0,
-        Err(_) => false,
+    if let Ok(flags) = unsafe { bpf_probe_read_kernel(task.add(flags_offset) as *const u32) }
+        && flags & PF_KTHREAD != 0
+    {
+        return true;
     }
+    let mm_offset = unsafe { core::ptr::read_volatile(&TASK_MM_OFFSET) } as usize;
+    matches!(read_kernel_ptr(task, mm_offset), Some(mm) if mm.is_null())
 }
 
 // The name of the process the current thread belongs to: its thread-group leader's

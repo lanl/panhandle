@@ -5623,3 +5623,15 @@ mod monitor_review_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod supervision_tests {
+    use crate::exit_when_monitor_stops;
+
+    // a stopped monitor ends panhandle, unless exiting would also lift LSM blocking
+    #[test]
+    fn monitor_stop_exits_only_without_blocking() {
+        assert!(exit_when_monitor_stops(false));
+        assert!(!exit_when_monitor_stops(true));
+    }
+}

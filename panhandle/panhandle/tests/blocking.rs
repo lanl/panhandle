@@ -12,7 +12,8 @@ mod common {
     pub use panhandle::error::PanhandleError;
     pub use panhandle::helpers::resolve_comm_list_mode;
     pub use panhandle_common::{
-        ALLOW_LIST, DENY_LIST, MAX_BLOCKED_PATHS, MAX_COMM_LENGTH, MAX_PATH_LENGTH, NO_LIST,
+        ALLOW_LIST, BASENAME_KEY_SIZE, DENY_LIST, MAX_BLOCKED_PATHS, MAX_COMM_LENGTH,
+        MAX_PATH_LENGTH, NO_LIST,
     };
 }
 
@@ -689,4 +690,52 @@ fn test_execveat_maps_to_execve_hook() {
     );
     // both together still attach the hook once
     assert_eq!(hooks(&["execve", "execveat"]).len(), 1);
+}
+
+#[test]
+fn test_block_paths_fill_basename_prefilter() {
+    // the open program skips building the full path unless the opened file's own name
+    // is one of these: each entry's last component, as given and as resolved
+    let Some(mut ebpf) = load_real_ebpf(common::BlockingGlobals {
+        list_mode: common::DENY_LIST,
+        has_block_paths: true,
+    }) else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("pnh_basename_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let target = dir.join("real_target");
+    std::fs::write(&target, b"").unwrap();
+    let link = dir.join("link_name");
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let config = common::BlockingConfig {
+        syscalls: vec!["bogus".to_string()],
+        list_type: common::DENY_LIST,
+        comms: vec!["pnh_nobody_cmd".to_string()],
+        block_paths: vec![
+            link.to_str().unwrap().to_string(),
+            "/etc/shadow".to_string(),
+        ],
+        ..Default::default()
+    };
+    let populated = populate_maps_only(&mut ebpf, config);
+    let _ = std::fs::remove_file(&link);
+    let _ = std::fs::remove_file(&target);
+    let _ = std::fs::remove_dir(&dir);
+    if populated.is_none() {
+        return;
+    }
+    let map: aya::maps::HashMap<_, [u8; common::BASENAME_KEY_SIZE], u8> =
+        common::get_hash_map_mut(&mut ebpf, "BLOCKED_BASENAMES").unwrap();
+    let mut names: Vec<String> = map
+        .keys()
+        .map(|k| {
+            let k = k.unwrap();
+            let end = k.iter().position(|&b| b == 0).unwrap();
+            String::from_utf8(k[..end].to_vec()).unwrap()
+        })
+        .collect();
+    names.sort();
+    assert_eq!(names, ["link_name", "real_target", "shadow"]);
 }

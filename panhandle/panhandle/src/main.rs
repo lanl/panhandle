@@ -82,6 +82,14 @@ pub(crate) async fn first_finished(
     .await
 }
 
+/// Whether panhandle exits when one of its monitors or event consumers stops. Not
+/// while LSM blocking is attached: the programs are detached when panhandle exits, so
+/// losing one observer would also lift every --syscalls block. Then the stop is logged
+/// and panhandle keeps enforcing.
+pub(crate) fn exit_when_monitor_stops(blocking_active: bool) -> bool {
+    !blocking_active
+}
+
 /// A copy of `args` safe to print: credentials in the --http URL are masked.
 pub(crate) fn redact_args_for_display(args: &RawArgs) -> RawArgs {
     let mut shown = args.clone();
@@ -964,6 +972,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // process syscall blocking (syscall names, list sizes and lengths were already
     // validated on the merged CLI + config args by validate_args_or_exit)
+    let mut blocking_active = false;
     if let Some(syscalls) = &args.syscalls {
         let (list_type, comms) = match resolve_comm_list_mode(&args.comm_deny, &args.comm_allow) {
             Ok(resolved) => resolved,
@@ -995,6 +1004,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .as_ref()
                 .ok_or("BTF not available on this system - syscall blocking requires it")?;
             blocking::setup_syscall_blocking(&mut ebpf, &blocking_config, btf)?;
+            blocking_active = true;
         }
     }
 
@@ -1060,8 +1070,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // zlentry stuff; the uid_options/uid_include_list maps for this program were
         // already populated by ebpf_loader::load_ebpf above
+        // zlentry_cmd notes which zle command each zleentry call is, so the zlentry
+        // return probe only reports lines read at the prompt
+        ebpf_loader::attach_uprobe(&mut ebpf, "zlentry_cmd", "zleentry", &file_string)?;
         ebpf_loader::attach_uprobe(&mut ebpf, "zlentry", "zleentry", &file_string)?;
-        debug!("attached eBPF uprobe 'zlentry' to '{}'", file_string);
+        debug!(
+            "attached eBPF uprobes 'zlentry_cmd' and 'zlentry' to '{}'",
+            file_string
+        );
 
         // Process events from the ring buffer
         let async_fd = ebpf_loader::create_ring_buffer_async_fd(&mut ebpf, "zlentry_events")?;
@@ -1162,52 +1178,61 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .chain(consumer_handles)
     .collect();
 
-    let mut finished: Option<usize> = None;
+    let mut finished = false;
     let mut worker_failed = false;
-    let output_worker_stopped = async {
-        match output_worker.as_mut() {
-            Some(worker) => (&mut worker.join).await,
-            None => std::future::pending().await,
-        }
-    };
-    tokio::select! {
-        result = signal::ctrl_c() => {
-            result?;
-            debug!("received ctrl-c, cleanly exiting program as requested");
-        }
-        _ = sigterm.recv() => {
-            debug!("received SIGTERM, cleanly exiting program as requested");
-        }
-        _ = sighup.recv() => {
-            debug!("received SIGHUP, cleanly exiting program");
-        }
-        (index, result) = first_finished(&mut monitors) => {
-            let name = monitors[index].0;
-            match result {
-                Ok(()) => {
-                    error!("the {} stopped unexpectedly, exiting", name);
-                }
-                Err(e) => {
-                    error!("the {} failed ({}), exiting", name, e);
-                }
+    loop {
+        let output_worker_stopped = async {
+            match output_worker.as_mut() {
+                Some(worker) => (&mut worker.join).await,
+                None => std::future::pending().await,
             }
-            finished = Some(index);
-        }
-        result = output_worker_stopped => {
-            match result {
-                Ok(()) => {
-                    error!("the output worker stopped unexpectedly, exiting");
-                }
-                Err(e) => {
-                    error!("the output worker failed ({}), exiting", e);
-                }
+        };
+        tokio::select! {
+            result = signal::ctrl_c() => {
+                result?;
+                debug!("received ctrl-c, cleanly exiting program as requested");
             }
-            worker_failed = true;
+            _ = sigterm.recv() => {
+                debug!("received SIGTERM, cleanly exiting program as requested");
+            }
+            _ = sighup.recv() => {
+                debug!("received SIGHUP, cleanly exiting program");
+            }
+            (index, result) = first_finished(&mut monitors) => {
+                // a finished JoinHandle must not be polled or awaited again
+                let (name, _) = monitors.remove(index);
+                let exit = exit_when_monitor_stops(blocking_active);
+                let what = if exit {
+                    "exiting"
+                } else {
+                    "still enforcing --syscalls blocking"
+                };
+                match result {
+                    Ok(()) => {
+                        error!("the {} stopped unexpectedly, {}", name, what);
+                    }
+                    Err(e) => {
+                        error!("the {} failed ({}), {}", name, e, what);
+                    }
+                }
+                if !exit {
+                    continue;
+                }
+                finished = true;
+            }
+            result = output_worker_stopped => {
+                match result {
+                    Ok(()) => {
+                        error!("the output worker stopped unexpectedly, exiting");
+                    }
+                    Err(e) => {
+                        error!("the output worker failed ({}), exiting", e);
+                    }
+                }
+                worker_failed = true;
+            }
         }
-    }
-    // a finished JoinHandle must not be awaited again below
-    if let Some(index) = finished {
-        drop(monitors.remove(index));
+        break;
     }
     if worker_failed {
         output_worker = None;
@@ -1233,7 +1258,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         worker.request_shutdown_by(shutdown_deadline - Duration::from_millis(250));
         let _ = tokio::time::timeout_at(shutdown_deadline, worker.join).await;
     }
-    if finished.is_some() || worker_failed {
+    if finished || worker_failed {
         process::exit(1);
     }
     Ok(())

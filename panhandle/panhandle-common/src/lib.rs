@@ -26,6 +26,8 @@ pub const MAX_PATH_LENGTH: usize = 255;
 pub const MAX_COMM_LENGTH: usize = 15;
 pub const MAX_BLOCKED_PATHS: usize = 64;
 pub const MAX_BLOCKED_COMMS: usize = 64;
+/// Key size of the BLOCKED_BASENAMES prefilter: a file name cut to 63 bytes plus NUL.
+pub const BASENAME_KEY_SIZE: usize = 64;
 
 // Keys into the uid_options / readline_uid_options / zlentry_uid_options maps, shared
 // between userspace (which populates them, main.rs) and eBPF (which reads them via
@@ -52,6 +54,27 @@ pub const DROP_NAMES: [&str; DROP_COUNTERS as usize] = [
     "bash readline",
     "zsh zle",
 ];
+
+/// Whether `command` (a NUL-padded comm buffer) is one of the shells the execve
+/// `--shells` filter keeps: sh, bash, zsh, tcsh or csh. Shared with the eBPF program,
+/// so it only compares at constant indices.
+#[inline(always)]
+pub fn is_shell_comm(command: &[u8; 16]) -> bool {
+    is_exact_comm(command, b"sh")
+        || is_exact_comm(command, b"bash")
+        || is_exact_comm(command, b"zsh")
+        || is_exact_comm(command, b"tcsh")
+        || is_exact_comm(command, b"csh")
+}
+
+/// Whether `command` (a NUL-padded comm buffer) is exactly `name`: `name` is a prefix
+/// of it and is followed by the NUL, so "sh" matches "sh" but not "shutdown". `name`
+/// must be shorter than 16 bytes.
+#[inline(always)]
+pub fn is_exact_comm(command: &[u8; 16], name: &[u8]) -> bool {
+    let len = name.len();
+    len < command.len() && command[..len] == *name && command[len] == 0
+}
 
 /// The text of a NUL-terminated, fixed-size buffer: everything before the first NUL
 /// (later bytes may be stale scratch data), up to the first invalid UTF-8 byte, so one

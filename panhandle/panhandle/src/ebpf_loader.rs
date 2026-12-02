@@ -2,7 +2,7 @@ use crate::btf_offsets::{KERNEL_BTF_PATH, ParsedBtf};
 use crate::config::PanhandleConfig;
 use crate::error::{PanhandleError, Result};
 use aya::{
-    Btf, EbpfLoader, Endianness, VerifierLogLevel,
+    Btf, EbpfLoader, Endianness,
     maps::RingBuf,
     programs::{
         BtfTracePoint, FEntry, FExit, RawTracePoint, TracePoint, UProbe, uprobe::UProbeScope,
@@ -111,14 +111,35 @@ pub fn recvmsg_exit_variant(func: &str, nargs: std::result::Result<u32, String>)
     }
 }
 
+/// The inode of the initial PID namespace (the kernel's PROC_PID_INIT_INO), the same on
+/// every kernel.
+pub const INIT_PID_NS_INO: u64 = 0xEFFF_FFFC;
+
 /// panhandle's own PID namespace as the (device, inode) of /proc/self/ns/pid, or (0, 0)
 /// if it can't be read, which makes the eBPF side compare global pids instead.
 fn own_pid_namespace() -> (u64, u64) {
     use std::os::unix::fs::MetadataExt;
     match std::fs::metadata("/proc/self/ns/pid") {
-        Ok(meta) => (meta.dev(), meta.ino()),
+        Ok(meta) => blocking_pid_namespace(meta.dev(), meta.ino()),
         Err(_) => (0, 0),
     }
+}
+
+/// The PID namespace the blocking programs compare panhandle's tgid in. (0, 0) in the
+/// initial namespace: global pids are then panhandle's own, and the eBPF side compares
+/// them directly instead of calling bpf_get_ns_current_pid_tgid on every open and exec.
+pub fn blocking_pid_namespace(dev: u64, ino: u64) -> (u64, u64) {
+    if ino == INIT_PID_NS_INO {
+        (0, 0)
+    } else {
+        (dev, ino)
+    }
+}
+
+/// START_TS size for --bound: one entry per thread blocked in a receive, at least the
+/// compiled-in 16384 and 256 per possible CPU on bigger nodes.
+pub fn start_ts_entries(nr_cpus: u32) -> u32 {
+    nr_cpus.saturating_mul(256).max(16384)
 }
 
 /// Load the eBPF program and populate the UID-filtering maps of the execve,
@@ -184,7 +205,13 @@ pub fn load_ebpf(
         (offsets, recvmsg_exits)
     };
     let btf = match (&btf_bytes, btf_needs.programs) {
-        (Some(Ok(bytes)), true) => Btf::parse(bytes, Endianness::default()).ok(),
+        (Some(Ok(bytes)), true) => match Btf::parse(bytes, Endianness::default()) {
+            Ok(btf) => Some(btf),
+            Err(e) => {
+                log::warn!("failed to parse kernel BTF ({KERNEL_BTF_PATH}): {e}");
+                None
+            }
+        },
         _ => None,
     };
     drop(btf_bytes);
@@ -211,10 +238,16 @@ pub fn load_ebpf(
         if let Some(btf) = &btf {
             loader.btf(btf);
         }
-        // Enable verifier logs in debug mode
-        if debug {
-            loader.verifier_log_level(VerifierLogLevel::DEBUG);
+        match aya::util::nr_cpus() {
+            Ok(n) => {
+                loader.map_max_entries("START_TS", start_ts_entries(n.get()));
+            }
+            Err((what, e)) => log::warn!("{what}: {e}; START_TS keeps 16384 entries"),
         }
+        // The verifier log level is left at aya's default (on failure, aya retries with
+        // the log to report it). A higher level would also log every successful load,
+        // and the LSM programs' logs can outgrow aya's buffer and fail the load with
+        // --debug only.
         loader.load(ebpf_bytes).map_err(PanhandleError::EbpfLoad)?
     };
 
@@ -236,8 +269,12 @@ pub fn load_ebpf(
                         .map_err(|e| PanhandleError::AsyncFd(e.to_string()))?;
                 tokio::spawn(async move {
                     loop {
-                        let Ok(mut guard) = async_logger.ready_mut(Interest::READABLE).await else {
-                            continue;
+                        let mut guard = match async_logger.ready_mut(Interest::READABLE).await {
+                            Ok(guard) => guard,
+                            Err(e) => {
+                                log::warn!("eBPF logger stopped: {e}");
+                                break;
+                            }
                         };
                         guard.get_inner_mut().flush();
                         guard.clear_ready();

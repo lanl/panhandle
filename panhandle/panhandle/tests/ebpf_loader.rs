@@ -536,3 +536,19 @@ fn test_lsm_programs_avoid_bpf_neg() {
         "expected the 4 LSM program sections, found {checked}"
     );
 }
+
+#[test]
+fn init_pid_namespace_compares_global_pids() {
+    use panhandle::ebpf_loader::{INIT_PID_NS_INO, blocking_pid_namespace};
+    assert_eq!(blocking_pid_namespace(4, INIT_PID_NS_INO), (0, 0));
+    assert_eq!(blocking_pid_namespace(4, 4026532000), (4, 4026532000));
+}
+
+#[test]
+fn start_ts_scales_with_cpus() {
+    use panhandle::ebpf_loader::start_ts_entries;
+    assert_eq!(start_ts_entries(1), 16384);
+    assert_eq!(start_ts_entries(64), 16384);
+    assert_eq!(start_ts_entries(128), 32768);
+    assert_eq!(start_ts_entries(u32::MAX), u32::MAX);
+}

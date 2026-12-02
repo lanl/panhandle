@@ -6,9 +6,9 @@ use aya_ebpf::{
         bpf_get_current_pid_tgid, bpf_get_current_uid_gid, bpf_ktime_get_boot_ns,
         bpf_probe_read_user_str_bytes,
     },
-    macros::{map, uretprobe},
-    maps::{HashMap, RingBuf},
-    programs::RetProbeContext,
+    macros::{map, uprobe, uretprobe},
+    maps::{HashMap, LruHashMap, RingBuf},
+    programs::{ProbeContext, RetProbeContext},
 };
 use aya_log_ebpf::{debug, warn};
 use panhandle_common::{DROP_READLINE, DROP_ZLENTRY, Readline, UID_COUNT, UID_OPT_INCLUDE_ENABLED};
@@ -51,8 +51,87 @@ pub fn readline(ctx: RetProbeContext) -> u32 {
     }
 }
 
+// zsh's zleentry(cmd, ...) is a dispatcher: ZLE_CMD_READ (1, from zsh.h's enum
+// starting at ZLE_CMD_GET_LINE = 0) returns the line just entered, but other commands
+// return strings too - ZLE_CMD_GET_LINE returns the current edit buffer, e.g. while
+// completing. Only a ZLE_CMD_READ return is a command line. A uretprobe can't see the
+// arguments, so zlentry_cmd notes each call's command on entry. Calls nest (a widget
+// running during READ can call zleentry again), so each thread keeps a stack, one bit
+// per nesting level, set when that level is a READ.
+const ZLE_CMD_READ: i32 = 1;
+const ZLE_MAX_DEPTH: u32 = 64;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ZleCalls {
+    /// bit N set: the call at nesting depth N is ZLE_CMD_READ
+    pub reads: u64,
+    pub depth: u32,
+    pub _pad: u32,
+}
+
+/// Per-thread zleentry call stacks. An entry is removed when its outermost call
+/// returns; LRU only so that shells killed mid-call don't leak entries.
+#[map(name = "zlentry_calls")]
+static ZLENTRY_CALLS: LruHashMap<u32, ZleCalls> = LruHashMap::with_max_entries(4096, 0);
+
+#[uprobe]
+pub fn zlentry_cmd(ctx: ProbeContext) -> u32 {
+    let cmd: i32 = ctx.arg(0).unwrap_or(-1);
+    let tid = bpf_get_current_pid_tgid() as u32;
+    let mut calls = match unsafe { ZLENTRY_CALLS.get(&tid) } {
+        Some(calls) => *calls,
+        None => ZleCalls {
+            reads: 0,
+            depth: 0,
+            _pad: 0,
+        },
+    };
+    // deeper than any real nesting: returns were missed, so start over
+    if calls.depth >= ZLE_MAX_DEPTH {
+        calls.reads = 0;
+        calls.depth = 0;
+    }
+    let bit = 1u64 << (calls.depth & (ZLE_MAX_DEPTH - 1));
+    if cmd == ZLE_CMD_READ {
+        calls.reads |= bit;
+    } else {
+        calls.reads &= !bit;
+    }
+    calls.depth += 1;
+    let _ = ZLENTRY_CALLS.insert(&tid, &calls, 0);
+    0
+}
+
+/// Pop this thread's innermost zleentry call: 1 if it was ZLE_CMD_READ (or its entry
+/// wasn't seen, e.g. the shell was already at a prompt when panhandle started), 0 if
+/// it was another command.
+#[inline(always)]
+fn zle_call_was_read() -> u8 {
+    let tid = bpf_get_current_pid_tgid() as u32;
+    let Some(calls) = (unsafe { ZLENTRY_CALLS.get(&tid) }) else {
+        return 1;
+    };
+    let mut calls = *calls;
+    if calls.depth == 0 || calls.depth > ZLE_MAX_DEPTH {
+        let _ = ZLENTRY_CALLS.remove(&tid);
+        return 1;
+    }
+    calls.depth -= 1;
+    let read = (calls.reads >> (calls.depth & (ZLE_MAX_DEPTH - 1))) & 1;
+    if calls.depth == 0 {
+        let _ = ZLENTRY_CALLS.remove(&tid);
+    } else {
+        let _ = ZLENTRY_CALLS.insert(&tid, &calls, 0);
+    }
+    read as u8
+}
+
 #[uretprobe]
 pub fn zlentry(ctx: RetProbeContext) -> u32 {
+    if zle_call_was_read() == 0 {
+        return 0;
+    }
     match try_shell_entry(
         &ctx,
         "zlentry",
@@ -135,8 +214,9 @@ fn try_shell_entry(
     event.timestamp = unsafe { bpf_ktime_get_boot_ns() };
     event.uid = initial_uid;
     event.gid = (bpf_get_current_uid_gid() >> 32) as u32;
-    event.pid = bpf_get_current_pid_tgid() as u32;
-    event.tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
+    let pid_tgid = bpf_get_current_pid_tgid();
+    event.pid = pid_tgid as u32;
+    event.tgid = (pid_tgid >> 32) as u32;
 
     // output the event to the userspace program
     entry.submit(0);

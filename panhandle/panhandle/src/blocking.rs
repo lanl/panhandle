@@ -2,7 +2,7 @@ use crate::config::BlockingConfig;
 use crate::ebpf_loader::{attach_lsm_cgroup_hook, attach_lsm_hook, get_hash_map_mut};
 use crate::error::{PanhandleError, Result};
 use aya::{Btf, maps::HashMap};
-use panhandle_common::MAX_PATH_LENGTH;
+use panhandle_common::{BASENAME_KEY_SIZE, MAX_PATH_LENGTH};
 
 const LSM_LIST_PATH: &str = "/sys/kernel/security/lsm";
 
@@ -48,6 +48,95 @@ fn resolved_block_path(path: &str) -> Result<Option<String>> {
     Ok(Some(resolved).filter(|r| r != path))
 }
 
+/// The BLOCKED_BASENAMES key for a --block-paths entry: its last component, cut to
+/// BASENAME_KEY_SIZE - 1 bytes and NUL-padded the way the open program reads the opened
+/// file's name. None for a path with no name (e.g. "/"), which no opened file has.
+pub fn basename_key(path: &str) -> Option<[u8; BASENAME_KEY_SIZE]> {
+    let name = path.trim_end_matches('/').rsplit('/').next()?;
+    if name.is_empty() {
+        return None;
+    }
+    let mut key = [0u8; BASENAME_KEY_SIZE];
+    let len = name.len().min(BASENAME_KEY_SIZE - 1);
+    key[..len].copy_from_slice(&name.as_bytes()[..len]);
+    Some(key)
+}
+
+/// How preemptible the running kernel is, as far as the blocking programs care.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Preemption {
+    /// none or voluntary: a BPF program runs to completion on its CPU
+    NotFull,
+    /// preempt=full or CONFIG_PREEMPT: a BPF program can be preempted
+    Full,
+    /// PREEMPT_RT
+    Rt,
+    /// PREEMPT_DYNAMIC with the mode not readable (debugfs not mounted, no preempt=)
+    Unknown,
+}
+
+/// The kernel's preemption model from the contents of /sys/kernel/debug/sched/preempt
+/// (e.g. "none voluntary (full)", if readable), /proc/cmdline and the kernel version
+/// string (uname -v, e.g. "#1 SMP PREEMPT_DYNAMIC ...").
+pub fn preemption_model(debugfs: Option<&str>, cmdline: &str, version: &str) -> Preemption {
+    let flags: Vec<&str> = version.split_whitespace().collect();
+    if flags.contains(&"PREEMPT_RT") {
+        return Preemption::Rt;
+    }
+    let mode_of = |mode: &str| match mode {
+        "full" => Some(Preemption::Full),
+        "none" | "voluntary" => Some(Preemption::NotFull),
+        // lazy (6.13+) preempts like full for BPF programs' purposes
+        "lazy" => Some(Preemption::Full),
+        _ => None,
+    };
+    let dynamic = flags.contains(&"PREEMPT_DYNAMIC");
+    if dynamic {
+        let selected = debugfs.and_then(|d| {
+            d.split_whitespace()
+                .find_map(|m| m.strip_prefix('(')?.strip_suffix(')'))
+        });
+        if let Some(mode) = selected.and_then(mode_of) {
+            return mode;
+        }
+        let boot = cmdline
+            .split_whitespace()
+            .filter_map(|arg| arg.strip_prefix("preempt="))
+            .next_back();
+        if let Some(mode) = boot.and_then(mode_of) {
+            return mode;
+        }
+        return Preemption::Unknown;
+    }
+    if flags.contains(&"PREEMPT") {
+        Preemption::Full
+    } else {
+        Preemption::NotFull
+    }
+}
+
+/// Warn when the blocking programs can be preempted: they share per-CPU scratch
+/// buffers, so another program on the same CPU can overwrite one mid-check, which can
+/// make a check judge the wrong name (it fails open or closed for that one call).
+fn warn_if_preemptible() {
+    let debugfs = std::fs::read_to_string("/sys/kernel/debug/sched/preempt").ok();
+    let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    let version = std::fs::read_to_string("/proc/sys/kernel/version").unwrap_or_default();
+    match preemption_model(debugfs.as_deref(), &cmdline, &version) {
+        Preemption::NotFull => {}
+        Preemption::Full | Preemption::Rt => log::warn!(
+            "this kernel is fully preemptible (preempt=full or PREEMPT_RT): the blocking \
+             programs' per-CPU scratch buffers can be overwritten by another exec on the \
+             same CPU, so a check can rarely judge the wrong program name"
+        ),
+        Preemption::Unknown => log::info!(
+            "kernel preemption mode unknown (PREEMPT_DYNAMIC, debugfs not readable, no \
+             preempt= on the command line); under preempt=full the blocking programs' \
+             per-CPU scratch buffers can rarely be overwritten mid-check"
+        ),
+    }
+}
+
 fn lsm_list_contains_bpf(contents: &str) -> bool {
     contents.trim().split(',').any(|lsm| lsm == "bpf")
 }
@@ -63,6 +152,7 @@ pub fn setup_syscall_blocking(
     }
 
     check_bpf_lsm_active(std::fs::read_to_string(LSM_LIST_PATH))?;
+    warn_if_preemptible();
 
     let list_type = config.list_type;
 
@@ -86,6 +176,7 @@ pub fn setup_syscall_blocking(
 
     // with no --block-paths the map stays empty: HAS_BLOCK_PATHS (injected at load time)
     // tells the open program to deny every open instead of looking paths up
+    let mut basenames = Vec::new();
     for path_str in &config.block_paths {
         let resolved = resolved_block_path(path_str)?;
         for candidate in std::iter::once(path_str.as_str()).chain(resolved.as_deref()) {
@@ -95,7 +186,18 @@ pub fn setup_syscall_blocking(
             path_map
                 .insert(&path, &1u8, 0)
                 .map_err(PanhandleError::EbpfMap)?;
+            basenames.extend(basename_key(candidate));
         }
+    }
+
+    // the open program's prefilter: an opened file whose own name isn't one of these
+    // can't be any entry above, so its full path is never built
+    let mut basename_map: HashMap<_, [u8; BASENAME_KEY_SIZE], u8> =
+        get_hash_map_mut(ebpf, "BLOCKED_BASENAMES")?;
+    for key in basenames {
+        basename_map
+            .insert(&key, &1u8, 0)
+            .map_err(PanhandleError::EbpfMap)?;
     }
 
     // Attach LSM hooks based on syscalls - scoped to config.cgroup_path via the
@@ -143,10 +245,11 @@ pub fn hooks_for_syscalls(syscalls: &[String]) -> Vec<(&'static str, &'static st
 
 #[cfg(test)]
 mod tests {
-    use panhandle_common::MAX_PATH_LENGTH;
+    use panhandle_common::{BASENAME_KEY_SIZE, MAX_PATH_LENGTH};
 
     use super::{
-        check_bpf_lsm_active, hooks_for_syscalls, lsm_list_contains_bpf, resolved_block_path,
+        basename_key, check_bpf_lsm_active, hooks_for_syscalls, lsm_list_contains_bpf,
+        preemption_model, resolved_block_path,
     };
 
     #[test]
@@ -337,5 +440,51 @@ mod tests {
             comms.insert(&key, &panhandle_common::DENY_LIST, 0).is_err(),
             "COMMS accepted more than {MAX_BLOCKED_COMMS} entries"
         );
+    }
+
+    #[test]
+    fn basename_keys() {
+        let key = |p| basename_key(p).map(|k| String::from_utf8(k.to_vec()).unwrap());
+        let padded = |n: &str| format!("{n}{}", "\0".repeat(BASENAME_KEY_SIZE - n.len()));
+        assert_eq!(key("/etc/shadow"), Some(padded("shadow")));
+        assert_eq!(key("shadow"), Some(padded("shadow")));
+        assert_eq!(key("/usr/bin/"), Some(padded("bin")));
+        assert_eq!(key("/"), None);
+        assert_eq!(key(""), None);
+        let long = "x".repeat(100);
+        assert_eq!(
+            key(&format!("/tmp/{long}")),
+            Some(format!("{}\0", "x".repeat(BASENAME_KEY_SIZE - 1)))
+        );
+    }
+
+    #[test]
+    fn preemption_models() {
+        use super::Preemption::*;
+        let dynamic = "#1 SMP PREEMPT_DYNAMIC Thu Oct 2 2025";
+        assert_eq!(preemption_model(None, "", "#1 SMP Thu Oct 2"), NotFull);
+        assert_eq!(preemption_model(None, "", "#1 SMP PREEMPT Thu Oct 2"), Full);
+        assert_eq!(
+            preemption_model(None, "", "#1 SMP PREEMPT_RT Thu Oct 2"),
+            Rt
+        );
+        assert_eq!(preemption_model(None, "ro quiet", dynamic), Unknown);
+        assert_eq!(preemption_model(None, "ro preempt=full", dynamic), Full);
+        assert_eq!(preemption_model(None, "preempt=none", dynamic), NotFull);
+        assert_eq!(
+            preemption_model(Some("none (voluntary) full\n"), "preempt=full", dynamic),
+            NotFull,
+            "the running mode wins over the boot parameter"
+        );
+        assert_eq!(
+            preemption_model(Some("none voluntary (full)\n"), "", dynamic),
+            Full
+        );
+        assert_eq!(
+            preemption_model(Some("none voluntary full (lazy)"), "", dynamic),
+            Full
+        );
+        // preempt= means nothing without PREEMPT_DYNAMIC
+        assert_eq!(preemption_model(None, "preempt=full", "#1 SMP"), NotFull);
     }
 }

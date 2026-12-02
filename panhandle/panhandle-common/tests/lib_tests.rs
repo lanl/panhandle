@@ -172,3 +172,31 @@ fn test_blocking_limits() {
     assert_eq!(MAX_BLOCKED_PATHS, 64);
     assert_eq!(MAX_BLOCKED_COMMS, 64);
 }
+
+fn comm(name: &str) -> [u8; 16] {
+    let mut buf = [0u8; 16];
+    buf[..name.len()].copy_from_slice(name.as_bytes());
+    buf
+}
+
+/// The execve program's --shells filter: exact names only, not prefixes.
+#[test]
+fn test_is_shell_comm() {
+    for shell in ["sh", "bash", "zsh", "tcsh", "csh"] {
+        assert!(is_shell_comm(&comm(shell)), "{shell}");
+    }
+    for other in ["shutdown", "bashrc", "shred", "zshell", "ksh", "", "s"] {
+        assert!(!is_shell_comm(&comm(other)), "{other}");
+    }
+}
+
+#[test]
+fn test_is_exact_comm() {
+    assert!(is_exact_comm(&comm("sh"), b"sh"));
+    assert!(!is_exact_comm(&comm("shutdown"), b"sh"));
+    assert!(!is_exact_comm(&comm("s"), b"sh"));
+    // a full 15-byte comm still has its NUL at index 15
+    assert!(is_exact_comm(&comm("abcdefghijklmno"), b"abcdefghijklmno"));
+    // a name as long as the buffer can never match: there's no room for the NUL
+    assert!(!is_exact_comm(&[b'a'; 16], &[b'a'; 16]));
+}

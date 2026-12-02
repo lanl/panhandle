@@ -61,6 +61,22 @@
   - The kernel's own open of a program being started no longer counts as an
     open, so open blocking doesn't also stop a process starting programs.
   - panhandle itself and kernel threads are never blocked.
+  - Usermode helpers started by the kernel (modprobe, core_pattern pipes),
+    which have no user memory, are never blocked either.
+  - In deny mode a process starting a program is matched on its comm or
+    the binary it runs, the same as for opens.
+  - With `--comm-allow`, a script started through `/dev/fd/N` is judged by
+    the script file and its interpreter.
+  - Open blocking with `--block-paths` checks the file's name first and
+    only builds the full path when the name is listed.
+  - panhandle no longer calls the PID namespace helper on every open and
+    exec when it runs in the initial PID namespace.
+  - A warning is logged at startup on fully preemptible kernels, where the
+    blocking programs' scratch buffers can rarely be overwritten mid-check.
+  - While blocking is active, a monitor that stops is logged and panhandle
+    keeps running, since exiting would lift the blocks.
+  - `--debug` no longer raises the verifier log level, which could make
+    loading the blocking programs fail.
   - panhandle refuses to start when the "bpf" LSM is inactive (it used to
     warn and run with blocking disabled), with a separate message when the
     LSM list can't be read.
@@ -106,6 +122,16 @@
   - The execve ring buffer grew from 1 MiB to 8 MiB. Every ring buffer now
     counts events dropped because it was full, and panhandle reports new
     drops at most every 10 seconds.
+  - Execve events report the thread id as pid and the process id as tgid.
+  - `--zsh` only reports lines read at the prompt, not the edit buffer zsh
+    fetches while completing.
+  - The `--bound` receive-timestamp map holds 256 entries per CPU on nodes
+    with more than 64 CPUs.
+  - The ring-drop counters are updated atomically.
+  - A failed kernel BTF parse is logged instead of ignored, and the `--debug`
+    eBPF logger stops with a warning instead of spinning on an error.
+  - The man page notes that failed execs (e.g. `PATH` lookups) are reported.
+  - The eBPF shell-name filter's tests now run with `cargo test`.
   - Failed UDP sends, failed receives and empty (Ctrl-D) shell lines no
     longer produce events. `--bound` reads the receive's return value from
     its context slot (found from BTF), so it still runs on kernels before

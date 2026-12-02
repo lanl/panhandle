@@ -3,6 +3,7 @@
 #![allow(non_snake_case)]
 #![allow(non_camel_case_types)]
 #![allow(static_mut_refs)]
+#![cfg_attr(target_arch = "bpf", feature(asm_experimental_arch))]
 
 use aya_ebpf::{
     helpers::{
@@ -20,8 +21,9 @@ mod network_bound;
 mod shell_entry;
 mod socket;
 
-// 8 MiB: ExecveEvent is ~11KB, so this holds about 740 events - enough for a burst such
-// as a build or a job array starting while userspace catches up
+// 8 MiB: ExecveEvent is 11,464 bytes (11,472 with the ring's 8-byte record header), so
+// this holds 731 events - enough for a burst such as a build or a job array starting
+// while userspace catches up
 #[map(name = "panhandle_execve_events")]
 static PANHANDLE_EVENTS: RingBuf = RingBuf::with_byte_size(8 << 20, 0);
 
@@ -36,7 +38,7 @@ static RING_DROPS: PerCpuArray<u64> = PerCpuArray::with_max_entries(DROP_COUNTER
 pub fn count_drop(index: u32) {
     if let Some(count) = RING_DROPS.get_ptr_mut(index) {
         // SAFETY: this CPU's slot, and the program can't be preempted on it
-        unsafe { *count += 1 };
+        unsafe { core::arch::asm!("lock *(u64 *)({0} + 0) += {1}", in(reg) count, in(reg) 1u64) };
     }
 }
 
@@ -102,7 +104,7 @@ fn try_panhandle(
     let shells: bool = get_bool(UID_OPT_SHELLS, &UID_OPTIONS);
     if shells {
         // let's make sure the shell matches the shells we are looking for
-        let shell_bool: bool = check_shells(command);
+        let shell_bool: bool = is_shell_comm(&command);
         if !shell_bool {
             // this is *probably* not an shell
             debug!(ctx, "execve: skipping, comm does not match shell filter");
@@ -198,7 +200,9 @@ fn try_panhandle(
     event_data.timestamp = timestamp;
     event_data.uid = initial_uid;
     event_data.gid = (bpf_get_current_uid_gid() >> 32) as u32;
-    event_data.pid = bpf_get_current_pid_tgid() as u32;
+    let pid_tgid = bpf_get_current_pid_tgid();
+    event_data.pid = pid_tgid as u32;
+    event_data.tgid = (pid_tgid >> 32) as u32;
     event_data.command = command;
 
     entry.submit(0);
@@ -237,24 +241,6 @@ pub fn exclude_uid(uid: u32, hash_map: &HashMap<u32, u32>) -> bool {
     (min..=max).contains(&uid)
 }
 
-/// check the command against the list of valid shells we want to monitor, requires byte comparison to avoid string comparisons in ebpf-land
-fn check_shells(command: [u8; 16]) -> bool {
-    // let's make sure the shell matches the shells we are looking for
-    is_exact_comm(&command, b"sh")
-        || is_exact_comm(&command, b"bash")
-        || is_exact_comm(&command, b"zsh")
-        || is_exact_comm(&command, b"tcsh")
-        || is_exact_comm(&command, b"csh")
-}
-
-/// Returns true if `command` (a NUL-padded comm buffer) is exactly `name` -
-/// i.e. `name` is a prefix of it AND is immediately followed by the NUL
-/// terminator, so e.g. "sh" matches comm "sh" but not "shutdown" or "shred".
-fn is_exact_comm(command: &[u8; 16], name: &[u8]) -> bool {
-    let len = name.len();
-    command[..len] == *name && command[len] == 0
-}
-
 /// check if a given u32 uid matches the list of u32 uids to look for
 pub fn check_uid_in_uidarray(uid: &u32, hash_map: &HashMap<u32, [u32; UID_COUNT]>) -> bool {
     let only_uids_list = get_include_uid_array(hash_map);
@@ -268,55 +254,9 @@ pub fn check_uid_in_uidarray(uid: &u32, hash_map: &HashMap<u32, [u32; UID_COUNT]
     false
 }
 
-// TestRun infrastructure for eBPF unit tests
-
 #[cfg(not(test))]
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
     // SAFETY: call to prevent compiler from eliminating branches to maintain loop
     unsafe { core::hint::unreachable_unchecked() }
-}
-// These tests run in userspace to verify eBPF program logic
-// Note: TestRun-based tests require the eBPF binary to be built first (via aya-build),
-// so they are conditionally compiled only when the binary exists.
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use panhandle_common::UID_COUNT;
-
-    /// Test shell command filtering logic
-    #[test]
-    fn test_check_shells() {
-        // Test exact matches
-        let mut sh_comm = [0u8; 16];
-        sh_comm[..2].copy_from_slice(b"sh");
-        assert!(check_shells(sh_comm));
-
-        let mut bash_comm = [0u8; 16];
-        bash_comm[..4].copy_from_slice(b"bash");
-        assert!(check_shells(bash_comm));
-
-        let mut zsh_comm = [0u8; 16];
-        zsh_comm[..3].copy_from_slice(b"zsh");
-        assert!(check_shells(zsh_comm));
-
-        // Test non-matches (prefix but not exact)
-        let mut shutdown_comm = [0u8; 16];
-        shutdown_comm[..8].copy_from_slice(b"shutdown");
-        assert!(!check_shells(shutdown_comm));
-
-        let mut bashrc_comm = [0u8; 16];
-        bashrc_comm[..6].copy_from_slice(b"bashrc");
-        assert!(!check_shells(bashrc_comm));
-    }
-
-    /// Test UID include list logic
-    #[test]
-    fn test_check_uid_in_uidarray() {
-        // uid_options/uid_include_list are real eBPF maps, which can't be constructed
-        // host-side outside of a loaded eBPF program, so we can't exercise
-        // check_uid_in_uidarray/exclude_uid directly here. This at least checks the
-        // shared constant they're built against stays in sync.
-        assert_eq!(UID_COUNT, 10);
-    }
 }

@@ -213,7 +213,7 @@ test_bash_eof_not_an_event() {
 test_zsh_attaches() {
     local log="$WORKDIR/zsh.log"
     timeout 2 sudo "$BIN" --zsh --debug >"$log" 2>&1
-    grep -q "attached eBPF uprobe 'zlentry'" "$log"
+    grep -q "attached eBPF uprobes 'zlentry_cmd' and 'zlentry'" "$log"
 }
 
 ### --- Resource/perf monitors: each attaches/runs and a --pid-list filter narrows it --- ###
@@ -427,7 +427,7 @@ test_bash_zsh_shells_combined() {
     local log="$WORKDIR/bzs.log"
     timeout 2 sudo "$BIN" --bash --zsh --syscall-execve --shells --debug >"$log" 2>&1
     grep -q "attached eBPF uprobe 'readline'" "$log" \
-        && grep -q "attached eBPF uprobe 'zlentry'" "$log" \
+        && grep -q "attached eBPF uprobes 'zlentry_cmd' and 'zlentry'" "$log" \
         && grep -q "attached eBPF tracepoint 'syscalls:sys_enter_execve'" "$log"
 }
 

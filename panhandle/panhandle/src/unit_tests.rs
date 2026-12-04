@@ -5414,8 +5414,10 @@ mod monitor_review_tests {
             }),
             memory: Ok(MemoryInfo {
                 free: 0,
+                reserved: 0,
                 total: 0,
                 used: 2048 * 1024 * 1024,
+                version: 2,
             }),
             encoder: Err(NvmlError::NotSupported),
             decoder: Err(NvmlError::NotSupported),

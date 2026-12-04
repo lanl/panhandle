@@ -189,7 +189,6 @@ deny = [
 skip = [
     #"ansi_term@0.11.0",
     #{ crate = "ansi_term@0.11.0", reason = "you can specify a reason why it can't be updated/removed" },
-    { crate = "bitflags", reason = "Version split: v1 (nvml-wrapper) and v2 (aya ecosystem)" },
     { crate = "syn", reason = "Version split: v2 (darling, thiserror-impl) and v3 (aya, clap, serde)" },
     { crate = "thiserror", reason = "Version split: v1 (nvml-wrapper) and v2 (aya ecosystem)" },
     { crate = "thiserror-impl", reason = "Version split: v1 (nvml-wrapper) and v2 (aya ecosystem)" },

@@ -23,10 +23,13 @@ syslog = "7.0.0"
 url = "2.5.9"
 serde = { version = "1.0.230", features = ["derive"] }
 uzers = "0.12.2"
-procfs = "0.18.0"
+# Keep flate2 for kernel_config(), but avoid procfs's optional chrono helpers.
+procfs = { version = "0.18.0", default-features = false, features = ["flate2"] }
 network-interface = "2.0.5"
 nvml-wrapper = "0.13.0"
-linux-taskstats = "0.7.0"
+# Only the library is used; the default executable feature pulls env_logger,
+# which in turn depends on the unmaintained humantime crate.
+linux-taskstats = { version = "0.7.0", default-features = false }
 yaml_serde = "0.10.7"
 thiserror = "2.0"
 log = "0.4"

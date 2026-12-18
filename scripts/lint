@@ -28,7 +28,7 @@ fi
 
 echo "=== Markdown linting ==="
 cd "$PROJECT_ROOT"
-npx markdownlint '**/*.md' --fix --ignore node_modules --ignore archive --ignore 'panhandle/target/**'
+npx markdownlint '**/*.md' '.opencode/**/*.md' --fix --ignore node_modules --ignore .opencode/node_modules --ignore archive --ignore 'panhandle/target/**'
 
 echo "=== YAML linting ==="
 yaml_out=$(yamllint -c .yamllint.yaml . -f parsable 2>&1 | grep -v "node_modules" | grep -v "archive" | grep -v "target" | grep -v "^$" || true)
@@ -41,7 +41,12 @@ if echo "$yaml_out" | grep -q "\[error\]"; then
 fi
 
 echo "=== JSON linting ==="
-npx jsonlint "$PROJECT_ROOT"/package.json "$PROJECT_ROOT"/.opencode/package.json -q
+npx jsonlint "$PROJECT_ROOT"/package.json "$PROJECT_ROOT"/opencode.json "$PROJECT_ROOT"/.opencode/package.json -q
+
+echo "=== OpenCode maintenance tool tests ==="
+cd "$PROJECT_ROOT/.opencode"
+npm test
+cd "$PROJECT_ROOT"
 
 echo "=== Shell script linting ==="
 # every shell script, including the extensionless ones and the packaging scriptlets

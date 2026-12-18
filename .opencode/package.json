@@ -1,5 +1,12 @@
 {
-  "dependencies": {
-    "@opencode-ai/plugin": "latest"
+  "name": "panhandle-opencode",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Portable OpenCode V2 agents, skills, commands, and maintenance tools for Panhandle",
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "check": "node --check lib/maintenance.mjs && node --check tests/maintenance.test.mjs && node --check plugins/panhandle.ts",
+    "test": "npm run check && node --test tests/*.test.mjs"
   }
 }

@@ -10,34 +10,43 @@ using the Aya Rust library for eBPF.
 
 ## Agent Roles
 
-### Primary Agent (Development)
+OpenCode V2 discovers these project agents from `.opencode/agents/`:
 
-- **Role**: Main development agent for Rust/ebpf development
-- **Skills**: rust, cargo, ebpf, aya
+- `panhandle-dev` - Rust userspace and Aya eBPF implementation and validation
+- `panhandle-reviewer` - read-only correctness, security, regression, and test
+  review
+- `panhandle-maintainer` - documentation, dependency, SBOM, OpenCode, and
+  release maintenance
 
-### Documentation Agent
+No agent requires a specific provider, model, username, or machine-local path.
 
-- **Role**: Documentation and markdown maintenance
-- **Skills**: markdown, yaml, json
+## Project Skills
 
-### Security Agent
+OpenCode V2 automatically discovers skills from `.opencode/skills/`:
 
-- **Role**: Security auditing, dependency scanning
-- **Skills**: cargo-audit, cargo-deny
+- `panhandle-build-test` - locked formatting, Clippy, build, and test workflow
+- `panhandle-ebpf-change` - eBPF verifier, ABI, and kernel-compatibility
+  guidance
+- `panhandle-docs-maintenance` - README, config-example, changelog, and man-page
+  synchronization
+- `panhandle-dependency-maintenance` - Cargo/npm updates, security checks, and
+  SBOM generation
+- `panhandle-release-verification` - version, changelog, man-page, and release
+  readiness checks
 
-## Available Skills
+The local plugin in `.opencode/plugins/panhandle.ts` registers read-only tools
+to classify changed files and produce a fixed validation plan. It has no npm
+runtime dependencies and does not accept arbitrary shell commands.
 
-### Core Skills (Always Available)
+## OpenCode Commands
 
-- `opencode` - OpenCode framework assistance
-- `report` - Issue/bug reporting
+Project commands are available from `.opencode/commands/`:
 
-### Project-Specific Skills (Configured in opencode.json)
-
-- `rust` - Rust development best practices
-- `cargo` - Cargo workspace management
-- `ebpf` - eBPF development with Rust
-- `aya` - Aya library specific patterns
+- `/panhandle-validate` - validate the current change scope
+- `/panhandle-review` - run a read-only review
+- `/panhandle-docs` - synchronize documentation and the man page
+- `/panhandle-deps` - review or update dependencies and the SBOM
+- `/panhandle-release-check` - assess release readiness without publishing
 
 ## Workflow Commands
 

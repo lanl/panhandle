@@ -44,6 +44,14 @@ The RPMs in the build artifacts provide:
      `--allow-system-wide`.
    - Blocking matches process names, not identities; treat it as a guard rail,
      not a security boundary.
+   - `--block-paths` matches the path of the file actually opened. Panhandle
+     resolves symlinks, relative paths, and `.`/`..` at startup even when the
+     final file does not exist yet, so a later file created at that resolved
+     path is blocked too. Relative entries use panhandle's startup directory.
+   - `--io` identifies files by fdinfo mount ID and inode number, since inode
+     numbers are only unique within a filesystem.
+   - HTTP output does not follow redirects; connection/request failures,
+     timeouts, 5xx, HTTP 408, and HTTP 429 responses are retried twice.
    - Log timestamps are UTC.
 
 ## Development Environment Setup
@@ -99,8 +107,11 @@ npm install
 ./scripts/check-deps
 
 # Verify every CLI/config option actually works against a real kernel (requires
-# sudo; not part of CI - see the script's header for why). Run before a release.
+# sudo; CI only runs this on an opt-in self-hosted eBPF runner). Run before a release.
 ./scripts/verify-functionality
+
+# Check that the committed SBOM matches the locked Rust dependencies
+./scripts/check-sbom
 
 # Build the project
 cd panhandle && cargo build --release

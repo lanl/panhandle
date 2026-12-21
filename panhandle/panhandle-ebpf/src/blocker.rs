@@ -84,9 +84,11 @@ static LIST_MODE: u8 = NO_LIST;
 #[unsafe(no_mangle)]
 static HAS_BLOCK_PATHS: u8 = 0;
 
-// include/linux/sched.h and include/linux/fs.h; both have been stable for many years
+// include/linux/sched.h and include/linux/fs.h; stable for many years. __FMODE_EXEC is
+// the f_flags form of FMODE_EXEC: the kernel's internal exec-open marker (not the
+// f_mode field, and not a flag open(2) callers can set).
 const PF_KTHREAD: u32 = 0x0020_0000;
-const FMODE_EXEC: u32 = 0x20;
+const __FMODE_EXEC: u32 = 0x20;
 
 const EXEC_PATH_SIZE: usize = 512;
 // a path is read EXEC_PATH_SIZE - 1 bytes at a time; enough chunks for PATH_MAX (4096)
@@ -211,7 +213,7 @@ fn should_block_open(ctx: LsmContext) -> bool {
     // is execve's decision, so blocking open doesn't also stop a process starting anything
     let f_flags_offset = unsafe { core::ptr::read_volatile(&FILE_F_FLAGS_OFFSET) } as usize;
     if let Ok(flags) = unsafe { bpf_probe_read_kernel(f.add(f_flags_offset) as *const u32) }
-        && flags & FMODE_EXEC != 0
+        && flags & __FMODE_EXEC != 0
     {
         return false;
     }

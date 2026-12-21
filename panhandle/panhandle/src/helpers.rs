@@ -41,6 +41,49 @@ pub unsafe fn read_ring_item<T: Copy>(bytes: &[u8]) -> T {
     unsafe { core::ptr::read_unaligned(bytes.as_ptr() as *const T) }
 }
 
+/// Most items one ring-buffer drain may consume before the consumer processes them.
+/// A producer can keep a ring readable indefinitely, so drains need a bound of their
+/// own rather than accumulating events until the ring happens to be empty.
+pub const RING_BATCH_MAX_EVENTS: usize = 256;
+
+/// Most bytes one ring-buffer drain may copy. An execve event is about 11 KiB, so this
+/// keeps a burst of large events to a few hundred KiB per consumer while still
+/// amortizing the trip through the async runtime.
+pub const RING_BATCH_MAX_BYTES: usize = 1024 * 1024;
+
+/// Drain one bounded batch from a ring buffer. `next_item` returns the item's raw
+/// length (counted against the byte limit even when it isn't a valid event) and the
+/// decoded event, if any.
+///
+/// Returns the events and whether a batch limit was reached. On `true`, the caller
+/// must leave the `AsyncFd` readiness set and drain again immediately; on `false` the
+/// ring was empty, so readiness can be cleared and the consumer can wait.
+pub fn drain_ring_batch<T: Copy>(
+    mut next_item: impl FnMut() -> Option<(usize, Option<T>)>,
+) -> (Vec<T>, bool) {
+    let mut events = Vec::new();
+    let mut items = 0usize;
+    let mut bytes = 0usize;
+    loop {
+        if items >= RING_BATCH_MAX_EVENTS {
+            return (events, true);
+        }
+        if items > 0 && bytes.saturating_add(core::mem::size_of::<T>()) > RING_BATCH_MAX_BYTES {
+            return (events, true);
+        }
+        match next_item() {
+            Some((item_len, event)) => {
+                items += 1;
+                bytes = bytes.saturating_add(item_len);
+                if let Some(event) = event {
+                    events.push(event);
+                }
+            }
+            None => return (events, false),
+        }
+    }
+}
+
 // this is the local import section
 use crate::monitor_network_usage::{SharedNetStats, apply_socket_stats_event};
 use panhandle_common::*;
@@ -293,17 +336,22 @@ pub async fn consume_shell_ebpf_map(
         };
         consecutive_errors = 0;
 
-        // drain the currently-readable items into owned copies before doing any other
-        // work, since the ring buffer only hands out borrowed slices while the guard is held
-        let mut events: Vec<Readline> = Vec::new();
+        // drain a bounded batch into owned copies before doing any other work, since
+        // the ring buffer only hands out borrowed slices while the guard is held
         let ring_buf = guard.get_inner_mut();
-        while let Some(item) = ring_buf.next() {
-            if item.len() >= core::mem::size_of::<Readline>() {
-                // SAFETY: this is implemented by a shared struct and zero'd on the eBPF side for consistency
-                events.push(unsafe { read_ring_item::<Readline>(&item) });
-            }
+        let (events, batch_full) = drain_ring_batch::<Readline>(|| {
+            ring_buf.next().map(|item| {
+                let len = item.len();
+                let event = (len >= core::mem::size_of::<Readline>()).then(|| {
+                    // SAFETY: this is implemented by a shared struct and zero'd on the eBPF side for consistency
+                    unsafe { read_ring_item::<Readline>(&item) }
+                });
+                (len, event)
+            })
+        });
+        if !batch_full {
+            guard.clear_ready();
         }
-        guard.clear_ready();
 
         let ts_utc = format_event_timestamp(OffsetDateTime::now_utc());
         for data in &events {
@@ -336,17 +384,22 @@ pub async fn consume_execve_ebpf_map(
         };
         consecutive_errors = 0;
 
-        // drain the currently-readable items into owned copies before doing any other
-        // work, since the ring buffer only hands out borrowed slices while the guard is held
-        let mut events: Vec<ExecveEvent> = Vec::new();
+        // drain a bounded batch into owned copies before doing any other work, since
+        // the ring buffer only hands out borrowed slices while the guard is held
         let ring_buf = guard.get_inner_mut();
-        while let Some(item) = ring_buf.next() {
-            if item.len() >= core::mem::size_of::<ExecveEvent>() {
-                // SAFETY: this is implemented by a shared struct and zero'd on the eBPF side for consistency
-                events.push(unsafe { read_ring_item::<ExecveEvent>(&item) });
-            }
+        let (events, batch_full) = drain_ring_batch::<ExecveEvent>(|| {
+            ring_buf.next().map(|item| {
+                let len = item.len();
+                let event = (len >= core::mem::size_of::<ExecveEvent>()).then(|| {
+                    // SAFETY: this is implemented by a shared struct and zero'd on the eBPF side for consistency
+                    unsafe { read_ring_item::<ExecveEvent>(&item) }
+                });
+                (len, event)
+            })
+        });
+        if !batch_full {
+            guard.clear_ready();
         }
-        guard.clear_ready();
 
         let ts_utc = format_event_timestamp(OffsetDateTime::now_utc());
         for data in &events {
@@ -501,12 +554,20 @@ impl RemoteDelivery {
     }
 }
 
-/// Whether a failed HTTP send still shows the endpoint is up: only an actual 4xx
-/// status response does (it answered, but refused this message). Connection, timeout,
-/// builder, body and other non-status errors, redirects (not followed, so nothing was
-/// delivered) and 5xx responses count as the endpoint failing.
+/// Whether a failed HTTP send still shows the endpoint is up: an actual permanent
+/// 4xx status response does (it answered, but refused this message). The transient
+/// 408/429 statuses are retried by `send_http_post`, so after it gives up they must
+/// count as failures for the circuit breaker rather than as a healthy endpoint.
+/// Connection, timeout, builder, body and other non-status errors, redirects (not
+/// followed, so nothing was delivered) and 5xx responses also count as failures.
 pub fn http_error_shows_endpoint_up(err: &HttpSendError) -> bool {
-    matches!(err, HttpSendError::Status(status) if status.is_client_error())
+    matches!(
+        err,
+        HttpSendError::Status(status)
+            if status.is_client_error()
+                && *status != reqwest::StatusCode::REQUEST_TIMEOUT
+                && *status != reqwest::StatusCode::TOO_MANY_REQUESTS
+    )
 }
 
 impl OutputDelivery for RemoteDelivery {
@@ -514,33 +575,35 @@ impl OutputDelivery for RemoteDelivery {
         let sinks = &self.sinks;
         let mut delivered = true;
         if sinks.http {
-            let now = tokio::time::Instant::now();
-            if self.http_circuit.allows(now) {
-                let result = send_http_post(
-                    &sinks.client,
-                    &sinks.url,
-                    message,
-                    &sinks.json,
-                    &sinks.debug,
-                )
-                .await;
+            if let Some(client) = &sinks.client {
                 let now = tokio::time::Instant::now();
-                match result {
-                    Ok(()) => self.http_circuit.record(true, now),
-                    Err(e) => {
-                        delivered = false;
-                        self.http_circuit
-                            .record(http_error_shows_endpoint_up(&e), now);
-                        HTTP_ERROR_LOG.log(&e);
-                        if let Some(retry_at) = self.http_circuit.retry_at() {
-                            debug!(
-                                "HTTP endpoint down, not sending for {:?}",
-                                retry_at.saturating_duration_since(now)
-                            );
+                if self.http_circuit.allows(now) {
+                    let result =
+                        send_http_post(client, &sinks.url, message, &sinks.json, &sinks.debug)
+                            .await;
+                    let now = tokio::time::Instant::now();
+                    match result {
+                        Ok(()) => self.http_circuit.record(true, now),
+                        Err(e) => {
+                            delivered = false;
+                            self.http_circuit
+                                .record(http_error_shows_endpoint_up(&e), now);
+                            HTTP_ERROR_LOG.log(&e);
+                            if let Some(retry_at) = self.http_circuit.retry_at() {
+                                debug!(
+                                    "HTTP endpoint down, not sending for {:?}",
+                                    retry_at.saturating_duration_since(now)
+                                );
+                            }
                         }
                     }
+                } else {
+                    delivered = false;
                 }
             } else {
+                // OutputSinks is built with a client whenever HTTP is enabled. Keep a
+                // missing one from being mistaken for a successful delivery.
+                error!("HTTP output is enabled but no HTTP client was configured");
                 delivered = false;
             }
         }
@@ -564,7 +627,9 @@ impl OutputDelivery for RemoteDelivery {
 /// Remote output destinations (HTTP and/or syslog) for the output worker.
 #[derive(Clone)]
 pub struct OutputSinks {
-    pub client: Client,
+    /// The HTTP client, present when HTTP is enabled (and only then): constructing it
+    /// can fail, and a local/syslog-only run must not depend on HTTP initialization.
+    pub client: Option<Client>,
     pub http: bool,
     pub url: Arc<String>,
     pub syslog: bool,
@@ -1071,17 +1136,22 @@ pub async fn consume_socket_stats_ebpf_map(
         };
         consecutive_errors = 0;
 
-        // drain the currently-readable items into owned copies before doing any other
-        // work, since the ring buffer only hands out borrowed slices while the guard is held
-        let mut events: Vec<SocketStatsEvent> = Vec::new();
+        // drain a bounded batch into owned copies before doing any other work, since
+        // the ring buffer only hands out borrowed slices while the guard is held
         let ring_buf = guard.get_inner_mut();
-        while let Some(item) = ring_buf.next() {
-            if item.len() >= core::mem::size_of::<SocketStatsEvent>() {
-                // SAFETY: this is implemented by a shared struct and zero'd on the ebpf side for consistency
-                events.push(unsafe { read_ring_item::<SocketStatsEvent>(&item) });
-            }
+        let (events, batch_full) = drain_ring_batch::<SocketStatsEvent>(|| {
+            ring_buf.next().map(|item| {
+                let len = item.len();
+                let event = (len >= core::mem::size_of::<SocketStatsEvent>()).then(|| {
+                    // SAFETY: this is implemented by a shared struct and zero'd on the ebpf side for consistency
+                    unsafe { read_ring_item::<SocketStatsEvent>(&item) }
+                });
+                (len, event)
+            })
+        });
+        if !batch_full {
+            guard.clear_ready();
         }
-        guard.clear_ready();
 
         for event in &events {
             apply_socket_stats_event(&net_stats, event);
@@ -1554,21 +1624,22 @@ pub const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// the connection be reused; a longer body is left unread and the connection closed.
 pub const HTTP_MAX_RESPONSE_BODY: usize = 64 * 1024;
 
-/// The HTTP client used for `--http`: redirects are not followed (a 3xx is reported as
-/// an error, so events never go to a host other than the configured one) and
-/// connecting is bounded by `HTTP_CONNECT_TIMEOUT`.
-pub fn build_http_client() -> Client {
-    Client::builder()
+/// Build a client from `builder` with `--http`'s fixed policy: redirects are not
+/// followed (a 3xx is reported as an error, so events never go to a host other than
+/// the configured one) and connecting is bounded by `HTTP_CONNECT_TIMEOUT`.
+///
+/// Factored out so tests can inject a builder failure: a failure must never fall back
+/// to `Client::new()`, whose default redirect policy would be less restrictive.
+pub fn http_client_from_builder(builder: reqwest::ClientBuilder) -> Result<Client, Error> {
+    builder
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(HTTP_CONNECT_TIMEOUT)
         .build()
-        .unwrap_or_else(|e| {
-            warn!(
-                "couldn't build the HTTP client ({}), using the defaults",
-                http_error_for_display(&e)
-            );
-            Client::new()
-        })
+}
+
+/// The HTTP client used for `--http`.
+pub fn build_http_client() -> Result<Client, Error> {
+    http_client_from_builder(Client::builder())
 }
 
 /// Why an HTTP send failed: the endpoint answered with a non-2xx status (3xx
@@ -1612,11 +1683,17 @@ impl std::fmt::Display for HttpSendError {
 
 impl std::error::Error for HttpSendError {}
 
-/// Whether a failed HTTP attempt is worth retrying: connection failures, timeouts, and
-/// server-side (5xx) errors. Client errors (4xx), redirects and invalid requests are not.
+/// Whether a failed HTTP attempt is worth retrying: connection failures, timeouts,
+/// server-side (5xx) errors, and the two transient client statuses 408 (request
+/// timeout) and 429 (too many requests). Other client errors (4xx), redirects and
+/// invalid requests are not.
 pub fn http_error_is_retryable(err: &HttpSendError) -> bool {
     match err.status() {
-        Some(status) => status.is_server_error(),
+        Some(status) => {
+            status.is_server_error()
+                || status == reqwest::StatusCode::REQUEST_TIMEOUT
+                || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        }
         None => match err {
             HttpSendError::Request(e) => e.is_connect() || e.is_timeout() || e.is_request(),
             HttpSendError::Status(_) => false,
@@ -2046,8 +2123,28 @@ pub fn open_log_file(path: &Path) -> std::io::Result<(File, Option<u32>)> {
 }
 
 /// The client `output_report` uses for inline sends when no output worker is running
-/// (tests); main's output worker has its own.
-static FALLBACK_HTTP_CLIENT: LazyLock<Client> = LazyLock::new(build_http_client);
+/// (tests); main's output worker has its own. Construction uses the same no-redirect
+/// policy as main; failure is fatal here rather than silently installing an insecure
+/// default-policy client. It is only resolved when HTTP output is enabled, so local
+/// and syslog-only reports don't depend on HTTP initialization.
+static FALLBACK_HTTP_CLIENT: LazyLock<Client> =
+    LazyLock::new(|| build_http_client().expect("failed to build the HTTP client"));
+
+/// The HTTP client for a report sent inline, or `None` when it won't be used: HTTP is
+/// disabled, or the output worker's queue will handle delivery. The fallback is a
+/// closure so a queue-backed report never initializes (or panics constructing) the
+/// unused client.
+pub fn inline_http_client(
+    http: bool,
+    queue_present: bool,
+    fallback: impl FnOnce() -> &'static Client,
+) -> Option<&'static Client> {
+    if http && !queue_present {
+        Some(fallback())
+    } else {
+        None
+    }
+}
 
 /// Log a monitor report locally and send it to HTTP/syslog. With the output worker
 /// running (`set_global_output_queue`), remote delivery goes through its report lane
@@ -2066,6 +2163,9 @@ pub async fn output_report(
     json_string: &String,
     debug: &bool,
 ) {
+    let client = inline_http_client(*http, OUTPUT_QUEUE.get().is_some(), || {
+        &*FALLBACK_HTTP_CLIENT
+    });
     output_message(
         http,
         syslog,
@@ -2075,7 +2175,7 @@ pub async fn output_report(
         use_json,
         plain_string,
         json_string,
-        &FALLBACK_HTTP_CLIENT,
+        client,
         debug,
     )
     .await;
@@ -2093,7 +2193,7 @@ pub async fn output_message(
     use_json: &bool,
     plain_string: &String,
     json_string: &String,
-    client: &Client,
+    client: Option<&Client>,
     debug: &bool,
 ) {
     let remote_message: Cow<'_, str> = if *use_json {
@@ -2121,11 +2221,18 @@ pub async fn output_message(
             queue.push_report(remote_message.into_owned()).await;
         } else {
             let remote_message: &str = &remote_message;
-            if *http
-                && let Err(e) =
-                    send_http_post(client, global_url, remote_message, use_json, debug).await
-            {
-                HTTP_ERROR_LOG.log(&e);
+            if *http {
+                match client {
+                    Some(client) => {
+                        if let Err(e) =
+                            send_http_post(client, global_url, remote_message, use_json, debug)
+                                .await
+                        {
+                            HTTP_ERROR_LOG.log(&e);
+                        }
+                    }
+                    None => error!("HTTP output is enabled but no HTTP client was configured"),
+                }
             }
             if *syslog
                 && let Err(e) =

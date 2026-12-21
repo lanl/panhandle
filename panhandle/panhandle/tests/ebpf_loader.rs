@@ -392,11 +392,15 @@ fn test_load_ebpf_integration() {
     )
     .expect("load_ebpf with BTF");
     assert!(loaded.btf.is_some());
-    let (tcp, udp) = loaded.recvmsg_exits.expect("recvmsg variants");
-    assert!(tcp.starts_with("tcp_recvmsg_exit_"), "{tcp}");
-    assert!(udp.starts_with("udp_recvmsg_exit_"), "{udp}");
-    assert!(loaded.ebpf.program(tcp).is_some());
-    assert!(loaded.ebpf.program(udp).is_some());
+    let exits = loaded.recvmsg_exits.expect("recvmsg variants");
+    assert!(exits.tcp.starts_with("tcp_recvmsg_exit_"), "{}", exits.tcp);
+    assert!(exits.udp.starts_with("udp_recvmsg_exit_"), "{}", exits.udp);
+    assert!(loaded.ebpf.program(exits.tcp).is_some());
+    assert!(loaded.ebpf.program(exits.udp).is_some());
+    if let Some(udpv6) = exits.udpv6 {
+        assert!(udpv6.starts_with("udpv6_recvmsg_exit_"), "{udpv6}");
+        assert!(loaded.ebpf.program(udpv6).is_some());
+    }
     // every --socket program chosen for this kernel exists in the object
     assert!(!loaded.socket_probes.is_empty());
     for probe in &loaded.socket_probes {
@@ -430,7 +434,7 @@ fn test_blocking_offsets_match_globals() {
 
 #[test]
 fn test_recvmsg_exit_variant() {
-    for func in ["tcp_recvmsg", "udp_recvmsg"] {
+    for func in ["tcp_recvmsg", "udp_recvmsg", "udpv6_recvmsg"] {
         for n in [4, 5, 6] {
             assert_eq!(
                 recvmsg_exit_variant(func, Ok(n)),

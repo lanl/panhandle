@@ -27,14 +27,119 @@ fn check_bpf_lsm_active(lsm_list: std::io::Result<String>) -> Result<()> {
     }
 }
 
+/// A path component for `resolve_block_target`: `.` is skipped, `..` pops the resolved
+/// path so far, and a normal component is resolved (including a symlink at that point).
+enum PathComponent {
+    ParentDir,
+    Normal(std::ffi::OsString),
+}
+
+/// Split `path` into the components `resolve_block_target` walks, returning whether it
+/// was absolute.
+fn path_components(path: &std::path::Path) -> (bool, std::collections::VecDeque<PathComponent>) {
+    use std::path::Component;
+    let mut absolute = false;
+    let mut components = std::collections::VecDeque::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => absolute = true,
+            Component::CurDir => {}
+            Component::ParentDir => components.push_back(PathComponent::ParentDir),
+            Component::Normal(name) => {
+                components.push_back(PathComponent::Normal(name.to_os_string()))
+            }
+        }
+    }
+    (absolute, components)
+}
+
+/// Resolve a --block-paths entry even when its final target doesn't exist yet, the way
+/// the kernel will resolve a later open of that path. Unlike canonicalize(), this
+/// succeeds for missing files: it walks each component, resolves symlinks (including
+/// dangling ones and symlinks in the middle of the path), and applies `..` to the path
+/// resolved so far. That matters because the open LSM hook matches the absolute path
+/// the kernel reports, not the spelling the administrator gave.
+fn resolve_block_target(path: &std::path::Path) -> Result<std::path::PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| {
+                PanhandleError::PathValidation(format!(
+                    "--block-paths entry {}: could not determine the current directory: {e}",
+                    path.display()
+                ))
+            })?
+            .join(path)
+    };
+    let (_, mut components) = path_components(&absolute);
+    let mut resolved = std::path::PathBuf::from("/");
+    let mut symlinks = 0;
+
+    while let Some(component) = components.pop_front() {
+        let name = match component {
+            PathComponent::ParentDir => {
+                resolved.pop();
+                continue;
+            }
+            PathComponent::Normal(name) => name,
+        };
+        let candidate = resolved.join(&name);
+        let is_symlink = match std::fs::symlink_metadata(&candidate) {
+            Ok(meta) => meta.file_type().is_symlink(),
+            // A missing path (or a missing parent) is not a symlink; the rest of
+            // the path is still normalized so a file created later is matched.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            // Any other metadata failure means we cannot know whether this component
+            // is a symlink. Recording the unresolved spelling would silently leave the
+            // configured target unblocked, so fail startup instead.
+            Err(e) => {
+                return Err(PanhandleError::PathValidation(format!(
+                    "--block-paths entry {}: could not inspect {}: {e}",
+                    path.display(),
+                    candidate.display()
+                )));
+            }
+        };
+        if !is_symlink {
+            resolved = candidate;
+            continue;
+        }
+
+        symlinks += 1;
+        if symlinks > 40 {
+            return Err(PanhandleError::PathValidation(format!(
+                "--block-paths entry {}: too many levels of symbolic links",
+                path.display()
+            )));
+        }
+        let target = std::fs::read_link(&candidate).map_err(|e| {
+            PanhandleError::PathValidation(format!(
+                "--block-paths entry {}: could not read symbolic link {}: {e}",
+                path.display(),
+                candidate.display()
+            ))
+        })?;
+        let (target_absolute, target_components) = path_components(&target);
+        if target_absolute {
+            resolved = std::path::PathBuf::from("/");
+        }
+        // `resolved` is the link's parent for a relative target; the link itself is
+        // replaced by its target, followed by the components that came after it.
+        let remaining: Vec<_> = components.drain(..).collect();
+        let mut next = target_components;
+        next.extend(remaining);
+        components = next;
+    }
+    Ok(resolved)
+}
+
 /// The resolved form of a --block-paths entry to store alongside it, if it differs. The
 /// kernel reports an opened file by its resolved path, so a path given through a symlink
-/// (e.g. /bin -> /usr/bin) or relative to the cwd would never match as written. A path
-/// that doesn't exist yet is matched only as written.
+/// (e.g. /bin -> /usr/bin), relative to the cwd, or containing `..` would never match
+/// as written. Missing files still resolve, so files created after startup are blocked.
 fn resolved_block_path(path: &str) -> Result<Option<String>> {
-    let Ok(resolved) = std::fs::canonicalize(path) else {
-        return Ok(None);
-    };
+    let resolved = resolve_block_target(std::path::Path::new(path))?;
     let Some(resolved) = resolved.to_str().map(str::to_owned) else {
         return Err(PanhandleError::PathValidation(format!(
             "--block-paths entry {path} resolves to a path that is not valid UTF-8"
@@ -344,6 +449,93 @@ mod tests {
             .to_string();
         assert!(err.contains("byte limit"), "{err}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn resolves_missing_paths_relative_to_the_startup_directory() {
+        let cwd = std::env::current_dir().unwrap();
+        let dir = tempfile::tempdir_in(&cwd).unwrap();
+        let relative = std::path::Path::new("./")
+            .join(dir.path().strip_prefix(&cwd).unwrap())
+            .join("created-later.txt");
+        let expected = dir.path().join("created-later.txt");
+        assert_eq!(
+            resolved_block_path(relative.to_str().unwrap())
+                .unwrap()
+                .as_deref(),
+            Some(expected.to_str().unwrap()),
+            "relative paths must match the absolute path the kernel reports"
+        );
+    }
+
+    #[test]
+    fn resolves_missing_paths_with_parent_components() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("not-created/../target.txt");
+        let expected = dir.path().join("target.txt");
+        assert_eq!(
+            resolved_block_path(path.to_str().unwrap())
+                .unwrap()
+                .as_deref(),
+            Some(expected.to_str().unwrap())
+        );
+
+        // A relative symlink target is resolved from the link's directory.
+        let link = dir.path().join("dangling");
+        std::os::unix::fs::symlink("also-missing/../final.txt", &link).unwrap();
+        let expected = dir.path().join("final.txt");
+        assert_eq!(
+            resolved_block_path(link.to_str().unwrap())
+                .unwrap()
+                .as_deref(),
+            Some(expected.to_str().unwrap())
+        );
+    }
+
+    #[test]
+    fn resolves_missing_targets_through_directory_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link-dir");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let expected = real.join("created-later.txt");
+        assert_eq!(
+            resolved_block_path(link.join("created-later.txt").to_str().unwrap())
+                .unwrap()
+                .as_deref(),
+            Some(expected.to_str().unwrap())
+        );
+    }
+
+    #[test]
+    fn symlink_loops_are_rejected_when_resolving_block_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let loop_a = dir.path().join("loop-a");
+        let loop_b = dir.path().join("loop-b");
+        std::os::unix::fs::symlink("loop-b", &loop_a).unwrap();
+        std::os::unix::fs::symlink("loop-a", &loop_b).unwrap();
+        let path = loop_a.join("created-later.txt");
+        let err = resolved_block_path(path.to_str().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("too many levels of symbolic links"), "{err}");
+    }
+
+    #[test]
+    fn non_enoent_metadata_errors_fail_block_path_resolution() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("regular-file");
+        std::fs::write(&file, b"").unwrap();
+        // ENOTDIR: a regular file cannot be an intermediate path component. Unlike a
+        // missing path, this is a real metadata error and must not be treated as
+        // "not a symlink" (which would silently record an unusable path).
+        let path = file.join("created-later.txt");
+        let err = resolved_block_path(path.to_str().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("could not inspect"), "{err}");
+        assert!(err.contains("regular-file"), "{err}");
     }
 
     #[test]

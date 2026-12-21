@@ -433,7 +433,7 @@ pub async fn monitor_network_usage(
     hostname: &Arc<String>,
     syslog_address: &Arc<String>,
     global_url: &Arc<String>,
-    client: &Client,
+    client: Option<&Client>,
     pid_list: &Option<Vec<u32>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (needs_plain, needs_json) = output_needs(*http, *syslog, *json_output, *debug);
@@ -641,7 +641,7 @@ async fn report_network_stats(
     hostname: &Arc<String>,
     syslog_address: &Arc<String>,
     http_url: &Arc<String>,
-    client: &Client,
+    client: Option<&Client>,
 ) {
     let bytes_sent_mb = stats.bytes_sent / (1024 * 1024);
     let bytes_recv_mb = stats.bytes_recv / (1024 * 1024);

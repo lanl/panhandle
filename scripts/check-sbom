@@ -1,0 +1,70 @@
+#!/bin/bash
+# Verify that the committed SBOM matches what cargo-sbom generates from the locked
+# dependency set. cargo-sbom varies creationInfo.created, documentNamespace, and the
+# order of SPDX arrays between runs, so compare normalized JSON instead of raw text.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
+
+if [ "$#" -gt 1 ]; then
+    echo "usage: scripts/check-sbom [generated.spdx]" >&2
+    exit 2
+fi
+
+cleanup() {
+    [ -z "${generated_tmp:-}" ] || rm -f "$generated_tmp"
+    [ -z "${committed_norm:-}" ] || rm -f "$committed_norm"
+    [ -z "${generated_norm:-}" ] || rm -f "$generated_norm"
+}
+trap cleanup EXIT
+
+# cargo-sbom has no --locked flag; check the lock first so an out-of-date Cargo.toml
+# can't silently regenerate the SBOM from a different dependency set.
+(cd "$PROJECT_ROOT/panhandle" && cargo metadata --locked --no-deps --format-version 1 >/dev/null)
+
+tmp_root=${TMPDIR:-/tmp}
+if [ "$#" -eq 1 ]; then
+    generated=$1
+else
+    generated_tmp=$(mktemp "$tmp_root/panhandle-sbom.XXXXXX.spdx")
+    generated=$generated_tmp
+    (cd "$PROJECT_ROOT/panhandle" && cargo sbom) >"$generated"
+fi
+committed="$PROJECT_ROOT/panhandle-sbom.spdx"
+committed_norm=$(mktemp "$tmp_root/panhandle-sbom-committed.XXXXXX.json")
+generated_norm=$(mktemp "$tmp_root/panhandle-sbom-generated.XXXXXX.json")
+
+normalize() {
+    python3 - "$1" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1]) as f:
+    doc = json.load(f)
+doc.get("creationInfo", {}).pop("created", None)
+doc.pop("documentNamespace", None)
+
+def canonical(value):
+    if isinstance(value, dict):
+        return {key: canonical(value[key]) for key in sorted(value)}
+    if isinstance(value, list):
+        items = [canonical(item) for item in value]
+        return sorted(items, key=lambda item: json.dumps(item, sort_keys=True))
+    return value
+
+json.dump(canonical(doc), sys.stdout, indent=2, sort_keys=True)
+print()
+PY
+}
+
+normalize "$committed" >"$committed_norm"
+normalize "$generated" >"$generated_norm"
+if ! diff -u "$committed_norm" "$generated_norm"; then
+    echo "Committed panhandle-sbom.spdx is stale." >&2
+    echo "Regenerate it from the locked dependencies:" >&2
+    echo "  (cd panhandle && cargo sbom > ../panhandle-sbom.spdx)" >&2
+    exit 1
+fi
+
+echo "Committed SBOM matches the locked dependencies."

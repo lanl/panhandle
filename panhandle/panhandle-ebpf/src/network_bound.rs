@@ -9,8 +9,9 @@ use panhandle_common::{DROP_NET_WAIT, NetWaitEvent};
 
 use crate::count_drop;
 
-/// Receive start timestamps, one per thread currently in tcp_recvmsg/udp_recvmsg. fexit
-/// runs for every return, including a thread interrupted by a signal mid-receive, so
+/// Receive start timestamps, one per thread currently in
+/// tcp_recvmsg/udp_recvmsg/udpv6_recvmsg. fexit runs for every return, including a
+/// thread interrupted by a signal mid-receive, so
 /// an entry is normally removed on the way out. LRU only as a backstop for entries that
 /// are never removed (a fentry whose fexit didn't attach, or a map update that failed),
 /// and for more simultaneous waiters than the map holds: eviction drops the *oldest*
@@ -29,11 +30,11 @@ static START_TS: LruHashMap<u32, u64> = LruHashMap::with_max_entries(16384, 0);
 static NET_WAIT_EVENTS: RingBuf = RingBuf::with_byte_size(1 << 20, 0);
 
 // START_TS is keyed by the thread id (pid_tgid's low 32 bits: the *thread* that entered
-// tcp_recvmsg/udp_recvmsg - each fentry/fexit pair always fires on that same thread),
-// so two threads of the same process reading concurrently never clobber each other's
-// start timestamp; it's shared between the TCP and UDP probes below for the same
-// reason - a single OS thread can only be blocked in one synchronous recvmsg call at
-// a time, so entries from the two protocols can never collide on the same key.
+// tcp_recvmsg/udp_recvmsg/udpv6_recvmsg - each fentry/fexit pair always fires on that
+// same thread), so two threads of the same process reading concurrently never clobber
+// each other's start timestamp; it's shared between the TCP and UDP probes below for
+// the same reason - a single OS thread can only be blocked in one synchronous recvmsg
+// call at a time, so entries from the protocols can never collide on the same key.
 //
 // fentry/fexit (BTF trampolines) replace what used to be a kprobe/kretprobe pair:
 // same timing logic, but attaching directly to the function instead of trapping on
@@ -52,13 +53,14 @@ fn record_recv_start(thread_id: u32) {
 // happen to run on the thread-group leader. TCP and UDP wait time both report under
 // the same pid, since "Network_Wait" is meant to be protocol-agnostic time spent
 // waiting on any socket read; userspace folds both into one accumulator per process.
-// tcp_recvmsg and udp_recvmsg have 6 parameters before 5.19, 5 from then (`nonblock`
-// was dropped) and 4 on kernels from 2026 (`addr_len` was dropped), and an fexit
-// program finds the return value in the context slot after the arguments. Reading it there instead of through bpf_get_func_ret keeps --bound
-// working before 5.17. Each exit program comes in one variant per parameter count,
-// since the verifier only accepts a constant context offset; userspace attaches the
-// one matching the running kernel's BTF, or the `_any` variant (which records every
-// wait, failed or not) if it can't tell. RET_SLOT 0 means "don't read it".
+// tcp_recvmsg, udp_recvmsg and udpv6_recvmsg have 6 parameters before 5.19, 5 from
+// then (`nonblock` was dropped) and 4 on kernels from 2026 (`addr_len` was dropped),
+// and an fexit program finds the return value in the context slot after the arguments.
+// Reading it there instead of through bpf_get_func_ret keeps --bound working before
+// 5.17. Each exit program comes in one variant per parameter count, since the verifier
+// only accepts a constant context offset; userspace attaches the one matching the
+// running kernel's BTF, or the `_any` variant (which records every wait, failed or not)
+// if it can't tell. RET_SLOT 0 means "don't read it".
 #[inline(always)]
 fn record_recv_elapsed<const RET_SLOT: usize>(ctx: &FExitContext) {
     let pid_tgid = bpf_get_current_pid_tgid();
@@ -127,3 +129,17 @@ recv_exit!(udp_recvmsg_exit_4, "udp_recvmsg", 4);
 recv_exit!(udp_recvmsg_exit_5, "udp_recvmsg", 5);
 recv_exit!(udp_recvmsg_exit_6, "udp_recvmsg", 6);
 recv_exit!(udp_recvmsg_exit_any, "udp_recvmsg", 0);
+
+// IPv6 UDP has its own receive function rather than going through udp_recvmsg, so
+// IPv6 socket waits would otherwise be missing. Optional in userspace: kernels built
+// without IPv6 (or where it's an unloaded module) don't have it.
+#[fentry(function = "udpv6_recvmsg")]
+pub fn udpv6_recvmsg_entry(_ctx: FEntryContext) -> u32 {
+    record_recv_start(bpf_get_current_pid_tgid() as u32);
+    0
+}
+
+recv_exit!(udpv6_recvmsg_exit_4, "udpv6_recvmsg", 4);
+recv_exit!(udpv6_recvmsg_exit_5, "udpv6_recvmsg", 5);
+recv_exit!(udpv6_recvmsg_exit_6, "udpv6_recvmsg", 6);
+recv_exit!(udpv6_recvmsg_exit_any, "udpv6_recvmsg", 0);

@@ -332,15 +332,20 @@ pub async fn consume_net_wait_ebpf_map(
         };
         consecutive_errors = 0;
 
-        let mut events: Vec<NetWaitEvent> = Vec::new();
         let ring_buf = guard.get_inner_mut();
-        while let Some(item) = ring_buf.next() {
-            if item.len() >= core::mem::size_of::<NetWaitEvent>() {
-                // SAFETY: this is implemented by a shared struct and zero'd on the ebpf side for consistency
-                events.push(unsafe { read_ring_item::<NetWaitEvent>(&item) });
-            }
+        let (events, batch_full) = drain_ring_batch::<NetWaitEvent>(|| {
+            ring_buf.next().map(|item| {
+                let len = item.len();
+                let event = (len >= core::mem::size_of::<NetWaitEvent>()).then(|| {
+                    // SAFETY: this is implemented by a shared struct and zero'd on the ebpf side for consistency
+                    unsafe { read_ring_item::<NetWaitEvent>(&item) }
+                });
+                (len, event)
+            })
+        });
+        if !batch_full {
+            guard.clear_ready();
         }
-        guard.clear_ready();
 
         apply_net_wait_events(&net_wait, &events);
     }

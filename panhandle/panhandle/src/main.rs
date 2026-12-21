@@ -55,6 +55,14 @@ const OUTPUT_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 /// service's TimeoutStopSec=15.
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(8);
 
+/// Whether an IPv6 UDP socket can be created, i.e. the kernel has IPv6 UDP support
+/// (built in or already loaded as a module). Used to distinguish "no IPv6" from
+/// "IPv6 is available but its receive function is absent from vmlinux BTF" (modular
+/// IPv6), where --bound cannot attach its IPv6 probes.
+fn ipv6_udp_available() -> bool {
+    std::net::UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, 0)).is_ok()
+}
+
 /// Monitor poll schedule: one poll every `seconds` measured start-to-start, so a slow
 /// scan or output doesn't stretch the period. A poll that overruns pushes the
 /// schedule back rather than firing a burst of catch-up polls. The first tick is
@@ -684,8 +692,14 @@ async fn run(signals: StopSignals) -> Result<(), Box<dyn std::error::Error>> {
     // (HTTP/syslog, which can block for seconds) happens on this bounded queue's own
     // worker task so a slow endpoint can't make the kernel ring buffers overflow
     // one HTTP client (no redirects, bounded connect) for the output worker, and for
-    // the inline sends output_message makes when no worker runs
-    let report_client = build_http_client();
+    // the inline sends output_message makes when no worker runs. HTTP initialization is
+    // only required when HTTP is actually enabled; local and syslog-only runs don't
+    // depend on it.
+    let report_client = if http_bool {
+        Some(build_http_client().map_err(|e| format!("couldn't build the HTTP client: {e}"))?)
+    } else {
+        None
+    };
     let output_sinks = OutputSinks {
         client: report_client.clone(),
         http: http_bool,
@@ -849,7 +863,7 @@ async fn run(signals: StopSignals) -> Result<(), Box<dyn std::error::Error>> {
                     &host,
                     &syslog,
                     &url,
-                    &client,
+                    client.as_ref(),
                     &pid_filter,
                 )
                 .await
@@ -967,20 +981,59 @@ async fn run(signals: StopSignals) -> Result<(), Box<dyn std::error::Error>> {
         debug!("attached eBPF fentry 'tcp_recvmsg_entry' -> tcp_recvmsg");
 
         // Attach fexit on return from tcp_recvmsg to compute elapsed wait time and
-        // send it to the net_wait_events ring buffer.
-        // the variant reading the return value at this kernel's parameter count
-        let (tcp_exit, udp_exit) =
-            recvmsg_exits.unwrap_or(("tcp_recvmsg_exit_any", "udp_recvmsg_exit_any"));
-        ebpf_loader::attach_fexit(&mut ebpf, tcp_exit, "tcp_recvmsg", btf)?;
-        debug!("attached eBPF fexit '{tcp_exit}' -> tcp_recvmsg");
+        // send it to the net_wait_events ring buffer. Each variant reads the return
+        // value at this kernel's parameter count.
+        let exits = recvmsg_exits.unwrap_or(ebpf_loader::RecvmsgExits {
+            tcp: "tcp_recvmsg_exit_any",
+            udp: "udp_recvmsg_exit_any",
+            udpv6: Some("udpv6_recvmsg_exit_any"),
+        });
+        ebpf_loader::attach_fexit(&mut ebpf, exits.tcp, "tcp_recvmsg", btf)?;
+        debug!("attached eBPF fexit '{}' -> tcp_recvmsg", exits.tcp);
 
         // Same timing pair for UDP, counted in the same per-process network wait -
         // "Network_Wait" is meant to cover time spent waiting on any socket read.
         ebpf_loader::attach_fentry(&mut ebpf, "udp_recvmsg_entry", "udp_recvmsg", btf)?;
         debug!("attached eBPF fentry 'udp_recvmsg_entry' -> udp_recvmsg");
 
-        ebpf_loader::attach_fexit(&mut ebpf, udp_exit, "udp_recvmsg", btf)?;
-        debug!("attached eBPF fexit '{udp_exit}' -> udp_recvmsg");
+        ebpf_loader::attach_fexit(&mut ebpf, exits.udp, "udp_recvmsg", btf)?;
+        debug!("attached eBPF fexit '{}' -> udp_recvmsg", exits.udp);
+
+        // IPv6 UDP has its own receive function; kernels without IPv6 support don't
+        // have it at all. If it exists but can't be attached, only IPv6 waits are
+        // lost, so don't fail all of --bound.
+        match exits.udpv6 {
+            Some(udpv6_exit) => {
+                let attached = ebpf_loader::attach_optional_fentry_fexit(
+                    &mut ebpf,
+                    "udpv6_recvmsg_entry",
+                    udpv6_exit,
+                    "udpv6_recvmsg",
+                    btf,
+                );
+                match attached {
+                    Ok(()) => {
+                        debug!("attached eBPF fentry 'udpv6_recvmsg_entry' -> udpv6_recvmsg");
+                        debug!("attached eBPF fexit '{udpv6_exit}' -> udpv6_recvmsg");
+                    }
+                    Err(e) => warn!(
+                        "--bound: could not attach IPv6 UDP receive probes; \
+                         IPv6 UDP waits will not be counted: {e}"
+                    ),
+                }
+            }
+            None => {
+                if ipv6_udp_available() {
+                    warn!(
+                        "--bound: IPv6 UDP is available but udpv6_recvmsg is not in this \
+                         kernel's vmlinux BTF (IPv6 may be built as a module); IPv6 UDP waits \
+                         will not be counted"
+                    );
+                } else {
+                    debug!("--bound: IPv6 UDP is unavailable; no IPv6 UDP probes attached");
+                }
+            }
+        }
 
         // Network-wait probes stream per-event deltas over a ring buffer rather than
         // maintaining shared aggregate state on the kernel side (see network_bound.rs

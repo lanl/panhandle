@@ -412,11 +412,10 @@ mod tests {
         assert_eq!(output_needs(false, false, true, true), (false, true));
     }
 
-    // test that output_message with neither http nor syslog enabled never touches the
-    // network -- it only falls through to the terminal logging branch and returns
+    // test that output_message with neither http nor syslog enabled needs no HTTP
+    // client and never touches the network -- it only logs and returns
     #[tokio::test]
     async fn test_output_message_no_channels_noop() {
-        let client = reqwest::Client::new();
         let hostname = Arc::new("node1".to_string());
         let syslog_address = Arc::new(String::new());
         let global_url = Arc::new(String::new());
@@ -432,7 +431,7 @@ mod tests {
             &true,
             &plain,
             &json,
-            &client,
+            None,
             &false,
         )
         .await;
@@ -445,7 +444,7 @@ mod tests {
             &false,
             &plain,
             &json,
-            &client,
+            None,
             &true,
         )
         .await;
@@ -549,6 +548,76 @@ mod tests {
         // SAFETY: bytes starts with a valid TestEvent's bytes, followed by extra padding
         let reconstructed: TestEvent = unsafe { read_ring_item(&bytes) };
         assert_eq!(original, reconstructed);
+    }
+
+    // A producer can keep a ring readable indefinitely, so a drain must stop at its
+    // event bound instead of accumulating until the ring happens to be empty.
+    #[test]
+    fn ring_batch_stops_at_event_limit_for_endless_source() {
+        let mut offered = 0u64;
+        let (events, batch_full) = drain_ring_batch::<u64>(|| {
+            offered += 1;
+            Some((core::mem::size_of::<u64>(), Some(offered)))
+        });
+        assert!(batch_full);
+        assert_eq!(offered as usize, RING_BATCH_MAX_EVENTS);
+        assert_eq!(events.len(), RING_BATCH_MAX_EVENTS);
+        assert_eq!(events[0], 1);
+    }
+
+    #[test]
+    fn ring_batch_stops_at_byte_limit_for_endless_source() {
+        #[derive(Clone, Copy)]
+        struct EightKiB([u8; 8192]);
+        let (events, batch_full) = drain_ring_batch::<EightKiB>(|| {
+            Some((core::mem::size_of::<EightKiB>(), Some(EightKiB([0; 8192]))))
+        });
+        assert!(batch_full);
+        assert_eq!(events.len(), RING_BATCH_MAX_BYTES / 8192);
+        assert_eq!(events[0].0.len(), 8192);
+    }
+
+    #[test]
+    fn ring_batch_bounds_invalid_items_too() {
+        let (events, batch_full) = drain_ring_batch::<u64>(|| Some((0, None)));
+        assert!(batch_full);
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn ring_batch_counts_invalid_item_bytes_toward_the_limit() {
+        let mut offered = 0;
+        let (events, batch_full) = drain_ring_batch::<u64>(|| {
+            offered += 1;
+            Some((RING_BATCH_MAX_BYTES, None))
+        });
+        assert!(batch_full);
+        assert!(events.is_empty());
+        assert_eq!(offered, 1, "raw bytes of invalid items are bounded too");
+    }
+
+    #[test]
+    fn ring_batch_reports_a_drained_source_as_not_full() {
+        let mut items = vec![(8, Some(1u64)), (8, Some(2))].into_iter();
+        let (events, batch_full) = drain_ring_batch::<u64>(|| items.next());
+        assert!(!batch_full);
+        assert_eq!(events, vec![1, 2]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn readable_error_backoff_counts_and_stops_at_the_limit() {
+        let err = std::io::Error::new(std::io::ErrorKind::WouldBlock, "not readable");
+        let mut consecutive = 0;
+        assert!(readable_error_backoff("test", &err, &mut consecutive).await);
+        assert_eq!(consecutive, 1);
+
+        consecutive = MAX_CONSECUTIVE_READABLE_ERRORS - 1;
+        assert!(!readable_error_backoff("test", &err, &mut consecutive).await);
+        assert_eq!(consecutive, MAX_CONSECUTIVE_READABLE_ERRORS);
+
+        consecutive = u32::MAX;
+        assert!(!readable_error_backoff("test", &err, &mut consecutive).await);
+        assert_eq!(consecutive, u32::MAX, "the error count saturates");
     }
 
     // test that calc_delta distinguishes "never observed this value before" from
@@ -3593,7 +3662,7 @@ mod output_pipeline_tests {
 
     fn http_sinks(url: &str) -> OutputSinks {
         OutputSinks {
-            client: reqwest::Client::new(),
+            client: Some(reqwest::Client::new()),
             http: true,
             url: Arc::new(url.to_string()),
             syslog: false,
@@ -3928,6 +3997,37 @@ mod monitor_fix_tests {
         if info.contains("ino:") {
             assert!(parse_fdinfo_ino(&info).is_some());
         }
+    }
+
+    #[test]
+    fn fdinfo_inode_identity_includes_mount_id() {
+        let on_mnt25 = "pos:\t0\nflags:\t0100002\nmnt_id:\t25\nino:\t123456\n";
+        let on_mnt31 = "pos:\t0\nflags:\t0100002\nmnt_id:\t31\nino:\t123456\n";
+        let first = FdinfoInode::from_fdinfo(on_mnt25).unwrap();
+        let other_mount = FdinfoInode::from_fdinfo(on_mnt31).unwrap();
+        assert_eq!(first.ino, other_mount.ino);
+        assert_ne!(
+            first, other_mount,
+            "inode numbers are only unique within a filesystem"
+        );
+        let unique: std::collections::HashSet<_> = [first, other_mount].into_iter().collect();
+        assert_eq!(unique.len(), 2);
+        let same_file = FdinfoInode::from_fdinfo(on_mnt25).unwrap();
+        let unique: std::collections::HashSet<_> = [first, same_file].into_iter().collect();
+        assert_eq!(unique.len(), 1, "multiple fds to one file count once");
+        assert_eq!(
+            FdinfoInode::from_fdinfo("pos:\t0\nflags:\t02\n"),
+            None,
+            "no ino: line means the kernel doesn't provide inode counts"
+        );
+        assert_eq!(
+            FdinfoInode::from_fdinfo("pos:\t0\nflags:\t02\nino:\t123456\n"),
+            Some(FdinfoInode {
+                mnt_id: None,
+                ino: 123456
+            }),
+            "without mnt_id, inode identity falls back to the inode number"
+        );
     }
 
     #[test]
@@ -4491,7 +4591,7 @@ mod output_review_tests {
 
     fn sinks(url: String) -> OutputSinks {
         OutputSinks {
-            client: reqwest::Client::new(),
+            client: Some(reqwest::Client::new()),
             http: true,
             url: Arc::new(url),
             syslog: false,
@@ -5575,7 +5675,6 @@ mod monitor_review_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn proc_scanning_monitors_run_on_multi_thread_runtime() {
         let s = Arc::new(String::new());
-        let client = reqwest::Client::new();
         let mine = own_pid_list();
         for pid_list in [&mine, &None] {
             let mut io_monitor = IoMonitor::new(std::time::Duration::from_secs(1));
@@ -5631,7 +5730,7 @@ mod monitor_review_tests {
         e.udp_sockets_delta = 1;
         apply_socket_stats_event(&net_stats, &e);
         monitor_network_usage(
-            &net_stats, &false, &false, &false, &false, &false, &s, &s, &s, &client, &mine,
+            &net_stats, &false, &false, &false, &false, &false, &s, &s, &s, None, &mine,
         )
         .await
         .unwrap();
@@ -5666,7 +5765,7 @@ mod round3_review_tests {
         io::Write,
         net::{IpAddr, Ipv4Addr},
         sync::{Arc, Mutex},
-        time::Duration,
+        time::{Duration, Instant},
     };
 
     use nvml_wrapper::{error::NvmlError, struct_wrappers::device::ProcessUtilizationSample};
@@ -6126,10 +6225,138 @@ mod round3_review_tests {
         (url, hits)
     }
 
+    /// A server that returns `status` once, then 200, so a retry can succeed.
+    async fn status_once_then_ok_server(status: u16) -> (String, Arc<Mutex<usize>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/ingest", listener.local_addr().unwrap());
+        let hits = Arc::new(Mutex::new(0));
+        let counter = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let n = {
+                    let mut hits = counter.lock().unwrap();
+                    *hits += 1;
+                    *hits
+                };
+                let response = if n == 1 {
+                    format!("HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                };
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (url, hits)
+    }
+
+    #[test]
+    fn http_client_builder_failure_does_not_fall_back_to_default_policy() {
+        // user_agent rejects a NUL as a header value, which makes build() fail
+        let err = http_client_from_builder(reqwest::Client::builder().user_agent("\0"))
+            .expect_err("the injected builder error must be returned");
+        assert!(err.is_builder(), "{err}");
+    }
+
+    #[test]
+    fn http_retry_policy_covers_transient_statuses_only() {
+        for status in [408, 429, 500, 503] {
+            let err = HttpSendError::Status(reqwest::StatusCode::from_u16(status).unwrap());
+            assert!(http_error_is_retryable(&err), "{status} is transient");
+            assert!(
+                !http_error_shows_endpoint_up(&err),
+                "{status} must count as a failed delivery"
+            );
+        }
+        for status in [301, 302] {
+            let err = HttpSendError::Status(reqwest::StatusCode::from_u16(status).unwrap());
+            assert!(!http_error_is_retryable(&err), "{status} is not retried");
+            assert!(!http_error_shows_endpoint_up(&err));
+        }
+        for status in [400, 401, 403, 404, 422] {
+            let err = HttpSendError::Status(reqwest::StatusCode::from_u16(status).unwrap());
+            assert!(
+                !http_error_is_retryable(&err),
+                "{status} must not be retried"
+            );
+            assert!(
+                http_error_shows_endpoint_up(&err),
+                "a permanent 4xx proves the endpoint is up"
+            );
+        }
+    }
+
+    #[test]
+    fn queue_backed_reports_do_not_initialize_the_fallback_http_client() {
+        let called = std::cell::Cell::new(false);
+        let client = inline_http_client(true, true, || {
+            called.set(true);
+            panic!("queue-backed report must not construct the fallback client");
+        });
+        assert!(client.is_none());
+        assert!(!called.get());
+
+        let client = inline_http_client(false, false, || {
+            called.set(true);
+            panic!("local-only report must not construct an HTTP client");
+        });
+        assert!(client.is_none());
+        assert!(!called.get());
+    }
+
+    #[tokio::test]
+    async fn transient_408_and_429_statuses_are_retried() {
+        for status in [408, 429] {
+            let (url, hits) = status_once_then_ok_server(status).await;
+            send_http_post(&build_http_client().unwrap(), &url, "m", &false, &false)
+                .await
+                .unwrap_or_else(|e| panic!("{status} should be retried and then succeed: {e}"));
+            assert_eq!(*hits.lock().unwrap(), 2, "{status} took one retry");
+        }
+    }
+
+    #[tokio::test]
+    async fn persistent_429_responses_open_the_delivery_circuit() {
+        let (url, hits) = one_status_server(429).await;
+        let mut delivery = RemoteDelivery::new(OutputSinks {
+            client: Some(build_http_client().unwrap()),
+            http: true,
+            url: Arc::new(url),
+            syslog: false,
+            syslog_address: Arc::new(String::new()),
+            hostname: Arc::new("node1".to_string()),
+            json: false,
+            debug: false,
+        });
+        for _ in 0..HTTP_CIRCUIT_FAILURE_THRESHOLD {
+            assert!(!delivery.deliver("m").await);
+        }
+        let attempts = *hits.lock().unwrap();
+        assert_eq!(
+            u32::try_from(attempts).unwrap(),
+            HTTP_CIRCUIT_FAILURE_THRESHOLD * (HTTP_MAX_RETRIES + 1),
+            "each delivery exhausts its retry budget"
+        );
+        let start = Instant::now();
+        assert!(
+            !delivery.deliver("m").await,
+            "the open circuit skips the send"
+        );
+        assert!(start.elapsed() < Duration::from_millis(100));
+        assert_eq!(
+            *hits.lock().unwrap(),
+            attempts,
+            "the skipped send never reaches the endpoint"
+        );
+    }
+
     #[tokio::test]
     async fn redirects_are_not_followed_and_are_errors() {
         let (url, hits) = one_status_server(302).await;
-        let err = send_http_post(&build_http_client(), &url, "m", &false, &false)
+        let err = send_http_post(&build_http_client().unwrap(), &url, "m", &false, &false)
             .await
             .unwrap_err();
         assert_eq!(err.status().map(|s| s.as_u16()), Some(302));
@@ -6143,14 +6370,21 @@ mod round3_review_tests {
 
     #[tokio::test]
     async fn only_a_4xx_status_counts_as_the_endpoint_up() {
-        let (url, _) = one_status_server(403).await;
-        let err = send_http_post(&build_http_client(), &url, "m", &false, &false)
+        let (url, hits) = one_status_server(403).await;
+        let err = send_http_post(&build_http_client().unwrap(), &url, "m", &false, &false)
             .await
             .unwrap_err();
         assert!(http_error_shows_endpoint_up(&err));
-        let err = send_http_post(&build_http_client(), "not a url", "m", &false, &false)
-            .await
-            .unwrap_err();
+        assert_eq!(*hits.lock().unwrap(), 1, "a permanent 4xx is not retried");
+        let err = send_http_post(
+            &build_http_client().unwrap(),
+            "not a url",
+            "m",
+            &false,
+            &false,
+        )
+        .await
+        .unwrap_err();
         assert!(!http_error_shows_endpoint_up(&err), "builder error");
     }
 
@@ -6158,7 +6392,7 @@ mod round3_review_tests {
     async fn rejected_http_send_is_not_delivered() {
         let (url, _) = one_status_server(400).await;
         let mut delivery = RemoteDelivery::new(OutputSinks {
-            client: build_http_client(),
+            client: Some(build_http_client().unwrap()),
             http: true,
             url: Arc::new(url),
             syslog: false,
@@ -6173,11 +6407,41 @@ mod round3_review_tests {
     #[tokio::test]
     async fn failed_syslog_send_is_not_delivered() {
         let mut delivery = RemoteDelivery::new(OutputSinks {
-            client: build_http_client(),
+            client: None,
             http: false,
             url: Arc::new(String::new()),
             syslog: true,
             syslog_address: Arc::new("127.0.0.1:1/tcp".to_string()),
+            hostname: Arc::new("node1".to_string()),
+            json: false,
+            debug: false,
+        });
+        assert!(!delivery.deliver("m").await);
+    }
+
+    #[tokio::test]
+    async fn local_only_delivery_needs_no_http_client() {
+        let mut delivery = RemoteDelivery::new(OutputSinks {
+            client: None,
+            http: false,
+            url: Arc::new(String::new()),
+            syslog: false,
+            syslog_address: Arc::new(String::new()),
+            hostname: Arc::new("node1".to_string()),
+            json: false,
+            debug: false,
+        });
+        assert!(delivery.deliver("m").await);
+    }
+
+    #[tokio::test]
+    async fn http_delivery_without_a_client_is_not_reported_as_delivered() {
+        let mut delivery = RemoteDelivery::new(OutputSinks {
+            client: None,
+            http: true,
+            url: Arc::new("http://127.0.0.1:1/".to_string()),
+            syslog: false,
+            syslog_address: Arc::new(String::new()),
             hostname: Arc::new("node1".to_string()),
             json: false,
             debug: false,

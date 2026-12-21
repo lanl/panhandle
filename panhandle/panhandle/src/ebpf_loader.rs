@@ -5,7 +5,8 @@ use aya::{
     Btf, EbpfLoader, Endianness,
     maps::RingBuf,
     programs::{
-        BtfTracePoint, FEntry, FExit, RawTracePoint, TracePoint, UProbe, uprobe::UProbeScope,
+        BtfTracePoint, FEntry, FExit, RawTracePoint, TracePoint, UProbe, fentry::FEntryLinkId,
+        uprobe::UProbeScope,
     },
 };
 use aya_log::EbpfLogger;
@@ -242,19 +243,30 @@ pub struct BlockingGlobals {
     pub has_block_paths: bool,
 }
 
+/// --bound's fexit programs matching this kernel. IPv6 UDP has its own receive
+/// function, absent from vmlinux BTF when the kernel has no IPv6 support or builds it
+/// as a module.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecvmsgExits {
+    pub tcp: &'static str,
+    pub udp: &'static str,
+    pub udpv6: Option<&'static str>,
+}
+
 /// Loaded eBPF programs and maps
 pub struct LoadedEbpf {
     pub ebpf: aya::Ebpf,
     pub btf: Option<Btf>,
-    /// --bound's fexit programs for tcp_recvmsg and udp_recvmsg matching this kernel
-    pub recvmsg_exits: Option<(&'static str, &'static str)>,
+    /// --bound's fexit programs for tcp_recvmsg, udp_recvmsg and, when available,
+    /// udpv6_recvmsg
+    pub recvmsg_exits: Option<RecvmsgExits>,
     /// --socket's programs for this kernel (empty without --socket)
     pub socket_probes: Vec<SocketProbe>,
 }
 
-/// The fexit program variant for `func` (tcp_recvmsg/udp_recvmsg) with `nargs`
-/// parameters: the return value follows the arguments in the context. Falls back, with
-/// a warning, to the `_any` variant, which can't skip failed receives.
+/// The fexit program variant for `func` (tcp_recvmsg/udp_recvmsg/udpv6_recvmsg) with
+/// `nargs` parameters: the return value follows the arguments in the context. Falls
+/// back, with a warning, to the `_any` variant, which can't skip failed receives.
 pub fn recvmsg_exit_variant(func: &str, nargs: std::result::Result<u32, String>) -> &'static str {
     match (func, nargs) {
         ("tcp_recvmsg", Ok(4)) => "tcp_recvmsg_exit_4",
@@ -263,16 +275,19 @@ pub fn recvmsg_exit_variant(func: &str, nargs: std::result::Result<u32, String>)
         ("udp_recvmsg", Ok(4)) => "udp_recvmsg_exit_4",
         ("udp_recvmsg", Ok(5)) => "udp_recvmsg_exit_5",
         ("udp_recvmsg", Ok(6)) => "udp_recvmsg_exit_6",
+        ("udpv6_recvmsg", Ok(4)) => "udpv6_recvmsg_exit_4",
+        ("udpv6_recvmsg", Ok(5)) => "udpv6_recvmsg_exit_5",
+        ("udpv6_recvmsg", Ok(6)) => "udpv6_recvmsg_exit_6",
         (func, result) => {
             let why = match result {
                 Ok(n) => format!("{func} has {n} parameters, expected 4, 5 or 6"),
                 Err(e) => e,
             };
             log::warn!("--bound: {why}; failed {func} calls will be counted as waits");
-            if func == "udp_recvmsg" {
-                "udp_recvmsg_exit_any"
-            } else {
-                "tcp_recvmsg_exit_any"
+            match func {
+                "udp_recvmsg" => "udp_recvmsg_exit_any",
+                "udpv6_recvmsg" => "udpv6_recvmsg_exit_any",
+                _ => "tcp_recvmsg_exit_any",
             }
         }
     }
@@ -396,7 +411,24 @@ pub fn load_ebpf(
                 };
                 recvmsg_exit_variant(func, n)
             };
-            Some((exit("tcp_recvmsg"), exit("udp_recvmsg")))
+            // udpv6_recvmsg is optional: no IPv6 in the kernel, or IPv6 built as a
+            // module (its function is in module BTF, not vmlinux BTF), means no probe.
+            // If BTF itself couldn't be parsed, or the function has an unreadable
+            // prototype, keep the `_any` fallback rather than silently dropping IPv6
+            // waits; --bound needs BTF anyway.
+            let udpv6 = match &parsed_btf {
+                Ok(btf) => match btf.function_param_count("udpv6_recvmsg") {
+                    Ok(Some(n)) => Some(recvmsg_exit_variant("udpv6_recvmsg", Ok(n))),
+                    Ok(None) => None,
+                    Err(e) => Some(recvmsg_exit_variant("udpv6_recvmsg", Err(e))),
+                },
+                Err(e) => Some(recvmsg_exit_variant("udpv6_recvmsg", Err(e.clone()))),
+            };
+            Some(RecvmsgExits {
+                tcp: exit("tcp_recvmsg"),
+                udp: exit("udp_recvmsg"),
+                udpv6,
+            })
         } else {
             None
         };
@@ -633,12 +665,12 @@ pub fn attach_btf_tracepoint(
 /// Prefer this over `attach_kprobe` for hot kernel functions: fentry/fexit attach via a
 /// BTF trampoline instead of a breakpoint trap, at near-zero overhead per call (Linux 5.5+,
 /// already implied by this crate's RingBuf-based event maps requiring 5.8+).
-pub fn attach_fentry(
+fn attach_fentry_link(
     ebpf: &mut aya::Ebpf,
     program_name: &str,
     function_name: &str,
     btf: &Btf,
-) -> Result<()> {
+) -> Result<FEntryLinkId> {
     let program: &mut FEntry = ebpf
         .program_mut(program_name)
         .ok_or_else(|| PanhandleError::MissingProgram(program_name.to_string()))?
@@ -648,10 +680,49 @@ pub fn attach_fentry(
     program
         .load(function_name, btf)
         .map_err(|e| attach_failed(program_name, e))?;
-    program
-        .attach()
-        .map_err(|e| attach_failed(program_name, e))?;
+    program.attach().map_err(|e| attach_failed(program_name, e))
+}
 
+pub fn attach_fentry(
+    ebpf: &mut aya::Ebpf,
+    program_name: &str,
+    function_name: &str,
+    btf: &Btf,
+) -> Result<()> {
+    attach_fentry_link(ebpf, program_name, function_name, btf).map(|_| ())
+}
+
+fn detach_fentry(ebpf: &mut aya::Ebpf, program_name: &str, link: FEntryLinkId) -> Result<()> {
+    let program: &mut FEntry = ebpf
+        .program_mut(program_name)
+        .ok_or_else(|| PanhandleError::MissingProgram(program_name.to_string()))?
+        .try_into()
+        .map_err(|e| attach_failed(program_name, e))?;
+    program
+        .detach(link)
+        .map_err(|e| attach_failed(program_name, e))
+}
+
+/// Attach an fentry/fexit pair for an optional probe. If the fexit cannot be loaded or
+/// attached, roll the fentry back: leaving it attached would keep recording start
+/// timestamps that nothing consumes for the rest of the run.
+pub fn attach_optional_fentry_fexit(
+    ebpf: &mut aya::Ebpf,
+    entry_program: &str,
+    exit_program: &str,
+    function_name: &str,
+    btf: &Btf,
+) -> Result<()> {
+    let link = attach_fentry_link(ebpf, entry_program, function_name, btf)?;
+    if let Err(e) = attach_fexit(ebpf, exit_program, function_name, btf) {
+        if let Err(rollback) = detach_fentry(ebpf, entry_program, link) {
+            log::warn!(
+                "could not detach optional fentry '{entry_program}' after its fexit failed: \
+                 {rollback}"
+            );
+        }
+        return Err(e);
+    }
     Ok(())
 }
 

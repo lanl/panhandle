@@ -52,6 +52,21 @@ fn test_ebpf_loads_without_stack_spilling() {
         "readline",            // uretprobe for bash readline
         "zlentry",             // uretprobe for zsh zleentry
         "inet_sock_set_state", // BTF tracepoint for network
+        "tcp_recvmsg_entry",   // fentry for network waits
+        "tcp_recvmsg_exit_4",
+        "tcp_recvmsg_exit_5",
+        "tcp_recvmsg_exit_6",
+        "tcp_recvmsg_exit_any",
+        "udp_recvmsg_entry",
+        "udp_recvmsg_exit_4",
+        "udp_recvmsg_exit_5",
+        "udp_recvmsg_exit_6",
+        "udp_recvmsg_exit_any",
+        "udpv6_recvmsg_entry",
+        "udpv6_recvmsg_exit_4",
+        "udpv6_recvmsg_exit_5",
+        "udpv6_recvmsg_exit_6",
+        "udpv6_recvmsg_exit_any",
         "block_open",          // LSM file_open, system-wide
         "block_open_cgroup",   // LSM file_open, cgroup-scoped
         "block_execve",        // LSM bprm_check_security, system-wide

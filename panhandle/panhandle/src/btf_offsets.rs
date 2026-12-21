@@ -171,10 +171,11 @@ impl<'a> ParsedBtf<'a> {
         Err(format!("struct {struct_name} not found in BTF"))
     }
 
-    /// Number of parameters of kernel function `func_name`. An fexit program finds the
-    /// function's return value in the context slot right after its arguments, so this
-    /// locates it without bpf_get_func_ret (5.17+).
-    pub fn param_count(&self, func_name: &str) -> Result<u32, String> {
+    /// Number of parameters of kernel function `func_name`, or `Ok(None)` when the
+    /// function is absent from BTF. An fexit program finds the function's return value
+    /// in the context slot right after its arguments, so this locates it without
+    /// bpf_get_func_ret (5.17+).
+    pub fn function_param_count(&self, func_name: &str) -> Result<Option<u32>, String> {
         let btf = &self.0;
         for id in 1..=btf.headers.len() as u32 {
             let (name_off, info, proto, _) = btf.header(id)?;
@@ -185,9 +186,15 @@ impl<'a> ParsedBtf<'a> {
             if (proto_info >> 24) & 0x1f != KIND_FUNC_PROTO {
                 return Err(format!("function {func_name} has no prototype in BTF"));
             }
-            return Ok(proto_info & 0xffff);
+            return Ok(Some(proto_info & 0xffff));
         }
-        Err(format!("function {func_name} not found in BTF"))
+        Ok(None)
+    }
+
+    /// `function_param_count`, with an absent function reported as an error.
+    pub fn param_count(&self, func_name: &str) -> Result<u32, String> {
+        self.function_param_count(func_name)?
+            .ok_or_else(|| format!("function {func_name} not found in BTF"))
     }
 }
 
@@ -319,6 +326,14 @@ mod tests {
             func_param_count(&blob, "nope")
                 .unwrap_err()
                 .contains("not found")
+        );
+
+        let btf = ParsedBtf::parse(&blob).unwrap();
+        assert_eq!(btf.function_param_count("file"), Ok(Some(3)));
+        assert_eq!(
+            btf.function_param_count("nope"),
+            Ok(None),
+            "an absent optional function is distinguishable from a bad prototype"
         );
     }
 

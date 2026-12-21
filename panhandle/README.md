@@ -65,8 +65,11 @@ correctly and include it in the program.
 ./scripts/check-deps
 
 # Verify every CLI/config option actually works against a real kernel (requires
-# sudo; not part of CI - see the script's header for why). Run before a release.
+# sudo; CI only runs this on an opt-in self-hosted eBPF runner). Run before a release.
 ./scripts/verify-functionality
+
+# Check that the committed SBOM matches the locked Rust dependencies
+./scripts/check-sbom
 
 # Run tests with code coverage
 cd panhandle && cargo tarpaulin --all-features --workspace --exclude panhandle-ebpf --out Html --output-dir coverage
@@ -115,7 +118,13 @@ features need more:
 - `--socket` (fentry/fexit programs): kernel 5.8+, and
   `CONFIG_DEBUG_INFO_BTF=y`.
 - `--bound` (fentry/fexit programs): kernel 5.5+, and
-  `CONFIG_DEBUG_INFO_BTF=y`.
+  `CONFIG_DEBUG_INFO_BTF=y`. Network waits include TCP and UDP receives;
+  IPv6 UDP waits need `udpv6_recvmsg` in vmlinux BTF, and are skipped with a
+  warning when IPv6 is available but built as a module (its function is only
+  in module BTF).
+- `--io` uses fdinfo `ino:` values (kernel 5.14+) for unique-inode counts;
+  inode identity is `(mnt_id, ino)` when fdinfo provides `mnt_id`, avoiding
+  collisions between inode numbers on different filesystems.
 - `--syscalls`/`--cgroup` additionally require `CONFIG_BPF_LSM=y`, kernel
   BTF, and "bpf" in the kernel's active LSM list (`/sys/kernel/security/lsm`,
   usually set via the `lsm=` boot parameter). Without it the kernel never

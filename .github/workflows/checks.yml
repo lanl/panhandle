@@ -52,11 +52,13 @@ jobs:
         run: |
           cd panhandle
           cargo build --locked --config ../.runner-config.toml --release
-          cargo sbom > ../panhandle-sbom.spdx
+          cargo sbom > "$RUNNER_TEMP/panhandle-sbom.spdx"
+      - name: Check committed SBOM is current
+        run: scripts/check-sbom "$RUNNER_TEMP/panhandle-sbom.spdx"
       - uses: actions/upload-artifact@v7
         with:
           name: panhandle-sbom
-          path: panhandle-sbom.spdx
+          path: ${{ runner.temp }}/panhandle-sbom.spdx
 
   lint:
     runs-on: ubuntu-latest
@@ -206,8 +208,9 @@ jobs:
   live-functional-verify:
     if: ${{ vars.EBPF_RUNNER_AVAILABLE == 'true' }}
     runs-on: [self-hosted, ebpf]
-    timeout-minutes: 15
-    continue-on-error: true
+    # The full option matrix takes about 20 minutes on top of the builds and the
+    # rest of the live checks; leave headroom for a slower self-hosted runner.
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v7
       - name: Build

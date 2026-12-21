@@ -18,15 +18,15 @@ json: true
 # cpu: false
 # gpu: false
 # memory: false
-# io: false
-# bound: false
+# io: false                        # unique inodes are (mount ID, inode) pairs
+# bound: false                     # network waits include IPv6 UDP when available
 # socket: false
 # memory_faults: 100                 # report processes with more major faults than this
 # pid_list: [1234]
 # poll: 30                           # seconds, minimum 1
 # syscalls: [open, openat, creat, execve]
 # comm_deny: [python3]               # or comm_allow: [...], not both; max 64, 15 bytes each
-# block_paths: [/usr/bin/su]         # max 64, 255 bytes each
+# block_paths: [/usr/bin/su]         # max 64, 255 bytes each after startup resolution
 # cgroup: /sys/fs/cgroup/myjob.slice
 # allow_system_wide: false           # required for comm_allow without cgroup
 output:

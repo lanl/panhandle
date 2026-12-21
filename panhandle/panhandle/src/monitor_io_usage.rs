@@ -25,13 +25,18 @@ Output messages contain:
 - Read_Bytes: Total bytes read from storage (cumulative since process start)
 - Write_Bytes: Total bytes written to storage (cumulative since process start)
 - Open_FDs: Current number of open file descriptors
-- Unique_Inodes: Current number of unique inodes being accessed. Usually the same as Open_FDS, but Multiple FDs can sometimes point to one inode.
+- Unique_Inodes: Current number of unique files being accessed (inode identity, not
+  just inode number). Usually the same as Open_FDS, but multiple FDs can point to one
+  file.
 
 Processes with no I/O and no open fds (and kernel threads) aren't reported.
 Unique_Inodes comes from the fdinfo `ino:` line (kernel 5.14+; n/a, or omitted from
-JSON, before that). It's counted over at most MAX_FDINFO_READS fds, so for a process
-with more it's a lower bound, and it's only recounted when the process's fd count
-changed since the previous poll, or every INODE_RECOUNT_POLLS polls otherwise.
+JSON, before that). Inode numbers are only unique within a filesystem, so the key also
+includes the `mnt_id:` line; two filesystems can reuse the same inode number without
+being conflated. (Two bind mounts of the same file have different mount IDs and are
+therefore counted separately.) It's counted over at most MAX_FDINFO_READS fds, so for
+a process with more it's a lower bound, and it's only recounted when the process's fd
+count changed since the previous poll, or every INODE_RECOUNT_POLLS polls otherwise.
 
 All of a process's files are read through its procfs handle, so a pid reused mid-scan
 can't mix in another process's fds. The scan runs on the blocking pool under a
@@ -285,6 +290,33 @@ pub fn parse_fdinfo_ino(fdinfo: &str) -> Option<u64> {
         .and_then(|v| v.trim().parse().ok())
 }
 
+/// The `mnt_id:` field of a /proc/<pid>/fdinfo/<fd> file: the mount the fd's file was
+/// reached through. Inode numbers are only unique per filesystem, so `(mnt_id, ino)`
+/// distinguishes files with the same inode number on different filesystems.
+pub fn parse_fdinfo_mnt_id(fdinfo: &str) -> Option<u64> {
+    fdinfo
+        .lines()
+        .find_map(|line| line.strip_prefix("mnt_id:"))
+        .and_then(|v| v.trim().parse().ok())
+}
+
+/// Identity used for Unique_Inodes: the fd's mount and inode. `mnt_id` is None on a
+/// kernel whose fdinfo lacks it, in which case the old inode-only behavior remains.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FdinfoInode {
+    pub mnt_id: Option<u64>,
+    pub ino: u64,
+}
+
+impl FdinfoInode {
+    pub fn from_fdinfo(fdinfo: &str) -> Option<Self> {
+        Some(Self {
+            mnt_id: parse_fdinfo_mnt_id(fdinfo),
+            ino: parse_fdinfo_ino(fdinfo)?,
+        })
+    }
+}
+
 /// Number of open fds of `pid`; 0 if unreadable.
 pub fn count_fds(pid: i32) -> usize {
     Process::new(pid)
@@ -300,11 +332,12 @@ pub fn count_unique_inodes(pid: i32, max_reads: usize) -> UniqueInodes {
     }
 }
 
-/// Distinct target inodes of `proc`'s open fds, from its fdinfo directory. Only procfs
+/// Distinct target files of `proc`'s open fds, from its fdinfo directory. Only procfs
 /// is read: following the fd links (fs::metadata) would stat the target, which can
 /// hang on a stuck NFS/Lustre mount. Everything is read relative to the process's
 /// procfs handle, never by /proc/<pid> path, so a reused pid can't be counted instead.
-/// At most `max_reads` fdinfo files are read.
+/// At most `max_reads` fdinfo files are read. Identities include the mount ID because
+/// inode numbers alone collide across filesystems.
 pub fn count_process_unique_inodes(proc: &Process, max_reads: usize) -> UniqueInodes {
     let Ok(dir) = proc.open_relative("fdinfo") else {
         return UniqueInodes::Unavailable;
@@ -331,10 +364,10 @@ pub fn count_process_unique_inodes(proc: &Process, max_reads: usize) -> UniqueIn
             .ok()
             .and_then(|mut file| file.read_to_string(&mut info).ok())
             .is_some()
-            && let Some(ino) = parse_fdinfo_ino(&info)
+            && let Some(inode) = FdinfoInode::from_fdinfo(&info)
         {
             saw_ino = true;
-            unique_inodes.insert(ino);
+            unique_inodes.insert(inode);
         }
     }
     unique_inodes_result(reads, saw_ino, truncated, unique_inodes.len())

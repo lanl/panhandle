@@ -129,12 +129,12 @@ pub struct RawArgs {
     #[serde(default)]
     pub memory: bool,
 
-    /// Receive a report of per-PID I/O usage over time, such as disk reads/writes, open fds and unique inodes. Processes with no I/O and no open fds, and kernel threads, are skipped. Unique inodes need kernel 5.14+ (n/a otherwise) and are counted over at most 4096 fds per process; past that the count is a lower bound. Filter by pid using --pid-list. Specify information polling interval with --poll.
+    /// Receive a report of per-PID I/O usage over time, such as disk reads/writes, open fds and unique inodes. Processes with no I/O and no open fds, and kernel threads, are skipped. Unique inodes need kernel 5.14+ (n/a otherwise) and are counted over at most 4096 fds per process; past that the count is a lower bound. Inode identity includes the fdinfo mount ID, since inode numbers are only unique per filesystem. Filter by pid using --pid-list. Specify information polling interval with --poll.
     #[arg(long, global = true)]
     #[serde(default)]
     pub io: bool,
 
-    /// Receive a report of what processes are bound by through per process delay counts and delay times. Includes memory, cpu, io, and network. Requires kernel BTF; network wait times need fentry/fexit (5.5+). Block I/O, swap-in and page waits need delay accounting (kernel.task_delayacct=1 or the delayacct boot option) and are n/a without it. If taskstats doesn't work on the kernel, only network waits are reported.
+    /// Receive a report of what processes are bound by through per process delay counts and delay times. Includes memory, cpu, io, and network. Requires kernel BTF; network wait times need fentry/fexit (5.5+). Network waits cover TCP and UDP receives, including IPv6 UDP when the kernel provides udpv6_recvmsg. Block I/O, swap-in and page waits need delay accounting (kernel.task_delayacct=1 or the delayacct boot option) and are n/a without it. If taskstats doesn't work on the kernel, only network waits are reported.
     #[arg(long, global = true)]
     #[serde(default)]
     pub bound: bool,
@@ -160,9 +160,10 @@ pub struct RawArgs {
 
     /// Specify a comma separated list of file paths to be blocked when blocking processes using --syscalls.
     /// Provide comm_allow or comm_deny to control which processes are blocked. Paths are matched
-    /// on the file actually opened, so symlinks in a path (e.g. /bin -> /usr/bin) are resolved at
-    /// startup; a path that does not exist yet is matched as written. Maximum 64 paths, 255 bytes
-    /// each after symlinks are resolved.
+    /// on the file actually opened. Existing symlinks are resolved and relative paths, "." and
+    /// ".." are normalized at startup, even when the final file does not exist yet, so a file
+    /// created later at that resolved path is blocked too. Maximum 64 paths, 255 bytes each after
+    /// resolution.
     #[arg(long, value_parser = validate_path_length, num_args = 1, value_delimiter = ',', global = true)]
     #[serde(default)]
     pub block_paths: Option<Vec<String>>,

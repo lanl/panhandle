@@ -200,7 +200,6 @@ fn test_executable_filter_exact_match() {
 
 #[tokio::test]
 async fn test_output_message_no_channels() {
-    let client = Client::new();
     let hostname = Arc::new("node1".to_string());
     let syslog_address = Arc::new(String::new());
     let global_url = Arc::new(String::new());
@@ -216,7 +215,7 @@ async fn test_output_message_no_channels() {
         &true,
         &plain,
         &json,
-        &client,
+        None,
         &false,
     )
     .await;
@@ -230,7 +229,7 @@ async fn test_output_message_no_channels() {
         &false,
         &plain,
         &json,
-        &client,
+        None,
         &true,
     )
     .await;

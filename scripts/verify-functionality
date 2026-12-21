@@ -7,10 +7,11 @@
 # order that breaks a later program's relocation). Every check here was written to
 # catch a real regression found by hand during manual testing.
 #
-# NOT run as part of CI and not wired into scripts/lint or scripts/update: it needs
-# CAP_SYS_ADMIN/root and a kernel with working eBPF (tracepoints/fentry/fexit/uprobes/BTF
-# tracepoints), which most CI runners don't have. Run it by hand, as your normal user
-# (it builds as you and only reaches for sudo on the individual eBPF-loading checks),
+# Not wired into scripts/lint or scripts/update: it needs CAP_SYS_ADMIN/root and a
+# kernel with working eBPF (tracepoints/fentry/fexit/uprobes/BTF tracepoints), which
+# most CI runners don't have. CI runs it on an opt-in self-hosted "ebpf" runner (see
+# .github/workflows/checks.yml); otherwise run it by hand as your normal user (it
+# builds as you and only reaches for sudo on the individual eBPF-loading checks),
 # before a release:
 #
 #   scripts/verify-functionality
@@ -44,13 +45,55 @@ if ! sudo -v; then
     exit 1
 fi
 
-WORKDIR="$(mktemp -d /tmp/panhandle-verify.XXXXXX)"
+WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/panhandle-verify.XXXXXX")"
+
+# PIDs of panhandle processes running this checkout's test binary. Used to clean up
+# after an interrupted run: `timeout`/sudo can die without forwarding a signal to the
+# root panhandle child, leaving its probes attached and affecting later runs.
+test_panhandle_pids() {
+    local proc exe
+    for proc in /proc/[0-9]*; do
+        # /proc/<pid>/exe can be unreadable for a root process even when its cmdline
+        # is visible; the first NUL-delimited cmdline argument is the executable.
+        exe=
+        IFS= read -r -d '' exe <"$proc/cmdline" 2>/dev/null || true
+        if [ "$exe" = "$BIN" ]; then
+            printf '%s\n' "${proc##*/}"
+        fi
+    done
+}
+
+stop_test_panhandles() {
+    local pids=()
+    mapfile -t pids < <(test_panhandle_pids)
+    [ "${#pids[@]}" -gt 0 ] || return 0
+    echo "Stopping leftover test panhandle process(es): ${pids[*]}" >&2
+    sudo kill -INT "${pids[@]}" 2>/dev/null || true
+    local _
+    for _ in $(seq 1 20); do
+        mapfile -t pids < <(test_panhandle_pids)
+        [ "${#pids[@]}" -eq 0 ] && return 0
+        sleep 0.25
+    done
+    sudo kill -TERM "${pids[@]}" 2>/dev/null || true
+    for _ in $(seq 1 12); do
+        mapfile -t pids < <(test_panhandle_pids)
+        [ "${#pids[@]}" -eq 0 ] && return 0
+        sleep 0.25
+    done
+    sudo kill -KILL "${pids[@]}" 2>/dev/null || true
+}
+
 cleanup() {
     jobs -p | xargs -r kill 2>/dev/null
     wait 2>/dev/null
+    stop_test_panhandles
     rm -rf "$WORKDIR"
 }
 trap cleanup EXIT
+
+# An earlier interrupted run may have left its root child behind.
+stop_test_panhandles
 
 PASS=0
 FAIL=0
@@ -92,14 +135,58 @@ fi
 MATRIX_BIN=""
 if [ "${VERIFY_SKIP_MATRIX:-0}" != "1" ]; then
     echo "=== Building the option matrix ==="
-    matrix_rel=$(cd "$PANHANDLE_DIR" && cargo test -p panhandle --test functional_integration --no-run 2>&1 |
-        grep -o 'target/debug/build/panhandle/[0-9a-f]*/out/functional_integration-[0-9a-f]*' | tail -1)
-    if [ -z "$matrix_rel" ]; then
+    matrix_json="$WORKDIR/matrix_build.json"
+    if ! (cd "$PANHANDLE_DIR" && cargo test -p panhandle --test functional_integration \
+        --no-run --message-format=json) >"$matrix_json"; then
         echo "Option matrix build failed, aborting." >&2
+        python3 - "$matrix_json" <<'PY' >&2
+import json, sys
+for line in open(sys.argv[1]):
+    try:
+        msg = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    if msg.get("reason") == "compiler-message":
+        rendered = (msg.get("message") or {}).get("rendered")
+        if rendered:
+            sys.stderr.write(rendered)
+PY
         exit 1
     fi
-    MATRIX_BIN="$PANHANDLE_DIR/$matrix_rel"
+    MATRIX_BIN=$(python3 - "$matrix_json" <<'PY'
+import json, sys
+for line in open(sys.argv[1]):
+    try:
+        msg = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    if (msg.get("reason") == "compiler-artifact"
+            and (msg.get("target") or {}).get("name") == "functional_integration"
+            and msg.get("executable")):
+        print(msg["executable"])
+        break
+PY
+)
+    if [ -z "$MATRIX_BIN" ] || [ ! -x "$MATRIX_BIN" ]; then
+        echo "Option matrix build failed: cargo reported no functional_integration executable." >&2
+        exit 1
+    fi
 fi
+
+# Wait (up to ~10s) until panhandle reports its probes are live, so event and
+# enforcement checks don't race the attach. An early startup error is a failure, not a
+# reason to continue with a dead process.
+wait_monitoring() {
+    local _
+    for _ in $(seq 1 40); do
+        if grep -q "^Error:" "$1" 2>/dev/null; then
+            return 1
+        fi
+        grep -q "monitoring for events" "$1" 2>/dev/null && return 0
+        sleep 0.25
+    done
+    return 1
+}
 
 ### --- Input validation (no eBPF involved, but exercised here for completeness) --- ###
 
@@ -168,9 +255,9 @@ test_default_execve_attaches() {
 
 test_default_execve_captures_real_event() {
     local log="$WORKDIR/execve_event.log"
-    timeout 3 sudo "$BIN" --json >"$log" 2>&1 &
+    timeout 3 sudo "$BIN" --json --debug >"$log" 2>&1 &
     local ph_pid=$!
-    sleep 0.5
+    wait_monitoring "$log" || return 1
     /bin/true
     wait "$ph_pid" 2>/dev/null
     grep -q '"application":"panhandle"' "$log" && grep -q '"filename":"/bin/true"' "$log"
@@ -311,10 +398,24 @@ test_socket_attaches() {
 ### --- Process-bounds monitoring (--bound): regression test for the network_bound.rs ###
 ### pid/tgid key mismatch fix (NET_WAIT keyed by thread id instead of process id)     ###
 
+# Wait until the test client has completed one blocking receive, so the first
+# poll is guaranteed to overlap an actual network wait rather than racing process
+# startup (a receive only counts when its fexit fires).
+wait_for_first_receive() {
+    local netlog="$1"
+    local net_pid="$2"
+    for _ in $(seq 1 40); do
+        grep -q 'received: message 0' "$netlog" 2>/dev/null && return 0
+        kill -0 "$net_pid" 2>/dev/null || return 1
+        sleep 0.2
+    done
+    return 1
+}
+
 test_bound_network_wait() {
     local log="$WORKDIR/bound.log"
     local netlog="$WORKDIR/bound_net.log"
-    python3 -u "$SCRIPT_DIR/bound_test.py" 0.3 6 >"$netlog" 2>&1 &
+    python3 -u "$SCRIPT_DIR/bound_test.py" 0.25 20 >"$netlog" 2>&1 &
     local net_pid=$!
     local target_pid=""
     for _ in $(seq 1 20); do
@@ -322,8 +423,12 @@ test_bound_network_wait() {
         [ -n "$target_pid" ] && break
         sleep 0.2
     done
-    sleep 0.5 # let it get through its first blocking recv() call too
-    timeout 3 sudo "$BIN" --bound --poll 1 --json >"$log" 2>&1
+    if ! wait_for_first_receive "$netlog" "$net_pid"; then
+        kill "$net_pid" 2>/dev/null
+        wait "$net_pid" 2>/dev/null
+        return 1
+    fi
+    timeout 5 sudo "$BIN" --bound --poll 1 --json >"$log" 2>&1
     kill "$net_pid" 2>/dev/null
     wait "$net_pid" 2>/dev/null
     [ -n "$target_pid" ] || return 1
@@ -366,6 +471,54 @@ EOF
     [ -n "$line" ] || return 1
     count=$(echo "$line" | grep -oE '"Network_Wait_Count":[[:space:]]*[0-9]+' | grep -oE '[0-9]+$')
     [ "${count:-0}" -eq 0 ]
+}
+
+ipv6_udp_available() {
+    python3 - <<'PY'
+import socket
+import sys
+try:
+    s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+    s.bind(("::1", 0))
+    s.close()
+except OSError:
+    sys.exit(1)
+PY
+}
+
+# --bound can only attach udpv6_recvmsg when it is in vmlinux BTF. With modular IPv6
+# the function belongs to the module's BTF instead, so the probe is unavailable even
+# though an IPv6 UDP socket works; skip rather than report a false failure.
+ipv6_udp_bound_available() {
+    ipv6_udp_available && [ -r /sys/kernel/btf/vmlinux ] \
+        && grep -aq 'udpv6_recvmsg' /sys/kernel/btf/vmlinux
+}
+
+test_bound_ipv6_udp_network_wait() {
+    local log="$WORKDIR/bound_udp6.log"
+    local netlog="$WORKDIR/bound_udp6_net.log"
+    python3 -u "$SCRIPT_DIR/bound_udp6_test.py" 0.3 20 >"$netlog" 2>&1 &
+    local net_pid=$!
+    local target_pid=""
+    for _ in $(seq 1 20); do
+        target_pid=$(grep -oE 'PID: [0-9]+' "$netlog" 2>/dev/null | head -1 | grep -oE '[0-9]+')
+        [ -n "$target_pid" ] && break
+        sleep 0.2
+    done
+    if [ -z "$target_pid" ] || ! wait_for_first_receive "$netlog" "$net_pid"; then
+        kill "$net_pid" 2>/dev/null
+        wait "$net_pid" 2>/dev/null
+        return 1
+    fi
+    timeout 4 sudo "$BIN" --bound --poll 1 --pid-list "$target_pid" --json >"$log" 2>&1
+    kill "$net_pid" 2>/dev/null
+    wait "$net_pid" 2>/dev/null
+    [ -n "$target_pid" ] || return 1
+    local target_line count
+    target_line=$(grep -E "\"PID\":[[:space:]]*${target_pid}," "$log" | tail -1)
+    [ -n "$target_line" ] || return 1
+    count=$(echo "$target_line" | grep -oE '"Network_Wait_Count":[[:space:]]*[0-9]+' | grep -oE '[0-9]+$')
+    [ -n "$count" ] && [ "$count" -gt 0 ]
 }
 
 ### --- Config file loading: YAML, merge precedence, output-type merge --- ###
@@ -425,7 +578,9 @@ test_all_monitors_combined() {
 
 test_bash_zsh_shells_combined() {
     local log="$WORKDIR/bzs.log"
-    timeout 2 sudo "$BIN" --bash --zsh --syscall-execve --shells --debug >"$log" 2>&1
+    # Debug output is large here; allow enough startup time on a loaded runner for
+    # all three probe types to attach before checking the log.
+    timeout 5 sudo "$BIN" --bash --zsh --syscall-execve --shells --debug >"$log" 2>&1
     grep -q "attached eBPF uprobe 'readline'" "$log" \
         && grep -q "attached eBPF uprobes 'zlentry_cmd' and 'zlentry'" "$log" \
         && grep -q "attached eBPF tracepoint 'syscalls:sys_enter_execve'" "$log"
@@ -446,16 +601,6 @@ stop_panhandle() {
     done
     kill "$1" 2>/dev/null
     wait "$1" 2>/dev/null
-}
-
-# Wait (up to ~10s) until panhandle reports its probes are live, so enforcement checks
-# don't race the LSM attach.
-wait_monitoring() {
-    local _
-    for _ in $(seq 1 40); do
-        grep -q "monitoring for events\|^Error:" "$1" 2>/dev/null && return 0
-        sleep 0.25
-    done
 }
 
 # --comm-deny with execve matches both sides of the exec: a deny-listed comm can't
@@ -550,42 +695,62 @@ test_syscalls_block_open_path() {
     local other="$WORKDIR/other.txt"
     local real="$WORKDIR/real.txt"
     local relative="$WORKDIR/relative.txt"
+    local future="$WORKDIR/future.txt"
+    local dotdot="$WORKDIR/dotdot.txt"
+    local dangling="$WORKDIR/dangling.txt"
     ln -sf /bin/cat "$target"
     echo secret >"$secret"
     echo other >"$other"
     echo real >"$real"
     echo relative >"$relative"
     ln -sf "$real" "$WORKDIR/link.txt"
+    ln -sf "dangling.txt" "$WORKDIR/dangling-link.txt"
     chmod 644 "$secret" "$other" "$real" "$relative"
 
     local log="$WORKDIR/open_block.log"
     (cd "$WORKDIR" && exec timeout 15 sudo "$BIN" --syscalls openat --comm-deny "$(basename "$target")" \
-        --block-paths "$secret,$WORKDIR/link.txt,relative.txt" --debug >"$log" 2>&1) &
+        --block-paths "$secret,$WORKDIR/link.txt,relative.txt,future.txt,future-dir/../dotdot.txt,dangling-link.txt" \
+        --debug >"$log" 2>&1) &
     local ph_pid=$!
     wait_monitoring "$log"
 
+    # These didn't exist at startup: the configured spellings must still resolve to
+    # the absolute path the kernel reports once they are created.
+    echo future >"$future"
+    mkdir -p "$WORKDIR/future-dir"
+    echo dotdot >"$dotdot"
+    echo dangling >"$dangling"
+    chmod 644 "$future" "$dotdot" "$dangling"
+
     local blocked_rc=0 other_rc=0 control_rc=0 link_rc=0 relative_rc=0
+    local future_rc=0 dotdot_rc=0 dangling_rc=0
     "$target" "$secret" >/dev/null 2>&1 || blocked_rc=$?
     "$target" "$other" >/dev/null 2>&1 || other_rc=$?
     /bin/cat "$secret" >/dev/null 2>&1 || control_rc=$?
     "$target" "$real" >/dev/null 2>&1 || link_rc=$?
     "$target" "$relative" >/dev/null 2>&1 || relative_rc=$?
+    (cd "$WORKDIR" && "$target" future.txt >/dev/null 2>&1) || future_rc=$?
+    (cd "$WORKDIR" && "$target" future-dir/../dotdot.txt >/dev/null 2>&1) || dotdot_rc=$?
+    (cd "$WORKDIR" && "$target" dangling-link.txt >/dev/null 2>&1) || dangling_rc=$?
 
     stop_panhandle "$ph_pid"
 
     [ "$blocked_rc" -ne 0 ] && [ "$other_rc" -eq 0 ] && [ "$control_rc" -eq 0 ] \
-        && [ "$link_rc" -ne 0 ] && [ "$relative_rc" -ne 0 ]
+        && [ "$link_rc" -ne 0 ] && [ "$relative_rc" -ne 0 ] \
+        && [ "$future_rc" -ne 0 ] && [ "$dotdot_rc" -ne 0 ] && [ "$dangling_rc" -ne 0 ]
 }
 
 # Run the bash snippet $2 (builtins only: once panhandle is up, anything it execs is
 # subject to the rule under test) inside a fresh scratch cgroup while panhandle runs with
-# "--syscalls execve --cgroup <it>" plus the remaining args. The snippet starts after
-# panhandle is ready; its stdout is written to $1, followed by the exit codes of
-# $WORKDIR/pnh_al_ok and /bin/true run outside the cgroup (outside_ok=, outside_true=). Scoping to the cgroup is what makes
-# an allow list safe to test: everything outside it keeps running normally.
+# "--syscalls ${PNH_TEST_SYSCALLS:-execve} --cgroup <it>" plus the remaining args. The
+# snippet starts after panhandle is ready; its stdout is written to $1. Before panhandle
+# stops, PNH_TEST_OUTSIDE (if set) runs outside the cgroup, followed by $WORKDIR/pnh_al_ok
+# and /bin/true (outside_ok=, outside_true=). Scoping to the cgroup is what makes an
+# allow list safe to test: everything outside it keeps running normally.
 run_in_scratch_cgroup() {
     local result="$1" snippet="$2"
     shift 2
+    local syscalls="${PNH_TEST_SYSCALLS:-execve}"
     local cg="/sys/fs/cgroup/pnh_verify_$$_$RANDOM"
     local ready="$WORKDIR/cg_ready" fifo="$WORKDIR/cg_fifo"
     rm -f "$ready" "$fifo" "$result"
@@ -600,12 +765,15 @@ run_in_scratch_cgroup() {
     echo "$inner" | sudo tee "$cg/cgroup.procs" >/dev/null
 
     local log="$WORKDIR/cgroup_enforce.log"
-    timeout 15 sudo "$BIN" --syscalls execve --cgroup "$cg" "$@" --debug >"$log" 2>&1 &
+    timeout 15 sudo "$BIN" --syscalls "$syscalls" --cgroup "$cg" "$@" --debug >"$log" 2>&1 &
     local ph_pid=$!
     wait_monitoring "$log"
     : >"$ready"
     wait "$inner"
-    # the same programs run outside the cgroup while panhandle is still enforcing
+    # the same operations run outside the cgroup while panhandle is still enforcing
+    if [ -n "${PNH_TEST_OUTSIDE:-}" ]; then
+        W="$WORKDIR" bash -c "$PNH_TEST_OUTSIDE" >>"$result"
+    fi
     local rc
     rc=0; "$WORKDIR/pnh_al_ok" || rc=$?; echo "outside_ok=$rc" >>"$result"
     rc=0; /bin/true || rc=$?; echo "outside_true=$rc" >>"$result"
@@ -652,6 +820,26 @@ test_cgroup_deny_execve() {
 
     grep -q "^denied=[1-9]" "$result" && grep -qx "other=0" "$result" \
         && grep -q "^via_fd=[1-9]" "$result" && grep -qx "outside_ok=0" "$result"
+}
+
+# Open-path enforcement must be scoped to the cgroup too: the denied program can open
+# the listed file outside the cgroup, while an unlisted file stays accessible inside it.
+test_cgroup_open_path_enforcement() {
+    ln -sf /bin/cat "$WORKDIR/pnh_cg_cat"
+    echo secret >"$WORKDIR/cg_secret.txt"
+    echo other >"$WORKDIR/cg_other.txt"
+    chmod 644 "$WORKDIR/cg_secret.txt" "$WORKDIR/cg_other.txt"
+    local result="$WORKDIR/cg_open.rc"
+    # shellcheck disable=SC2016 # $W is expanded by the inner shell
+    PNH_TEST_SYSCALLS=openat \
+    PNH_TEST_OUTSIDE='"$W/pnh_cg_cat" "$W/cg_secret.txt" >/dev/null 2>&1; echo outside_secret=$?' \
+    run_in_scratch_cgroup "$result" '
+        "$W/pnh_cg_cat" "$W/cg_secret.txt" >/dev/null 2>&1; echo denied=$?
+        "$W/pnh_cg_cat" "$W/cg_other.txt" >/dev/null 2>&1; echo other=$?' \
+        --comm-deny pnh_cg_cat --block-paths "$WORKDIR/cg_secret.txt"
+
+    grep -q "^denied=[1-9]" "$result" && grep -qx "other=0" "$result" \
+        && grep -qx "outside_secret=0" "$result"
 }
 
 # Open blocking alone doesn't stop a denied program from starting: the kernel's own open
@@ -872,6 +1060,12 @@ echo "=== Socket and process-bounds monitors ==="
 check "--socket probes attach" test_socket_attaches
 check "--bound reports nonzero network wait" test_bound_network_wait
 check "--bound: receives that fail at once (EAGAIN) are not network waits" test_bound_failed_recv_not_a_wait
+if ipv6_udp_bound_available; then
+    check "--bound reports nonzero network wait for IPv6 UDP" test_bound_ipv6_udp_network_wait
+else
+    skip "--bound IPv6 UDP network wait" \
+        "IPv6 UDP or udpv6_recvmsg in vmlinux BTF is unavailable on this host"
+fi
 
 echo
 echo "=== Config file loading ==="
@@ -901,6 +1095,7 @@ check "--cgroup scoped LSM hook attaches without error" test_cgroup_blocking_att
 if grep -q "bpf" /sys/kernel/security/lsm 2>/dev/null; then
     check "--cgroup --comm-allow: only listed programs (and interpreters) start, inside the cgroup only" test_cgroup_allow_execve
     check "--cgroup --comm-deny: the denied program can't start inside the cgroup (also via /dev/fd), can outside" test_cgroup_deny_execve
+    check "--cgroup open blocking: a listed path is denied only inside the cgroup" test_cgroup_open_path_enforcement
     check "--syscalls openat --comm-deny: the program still starts, only its opens are denied" test_syscalls_open_block_allows_exec
     check "--cgroup --comm-allow never blocks panhandle itself" test_cgroup_allow_exempts_panhandle
     check "exec paths longer than 511 bytes resolve to the program's name (deny, and allow in a cgroup)" test_long_exec_path

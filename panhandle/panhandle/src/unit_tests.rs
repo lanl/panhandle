@@ -5588,6 +5588,32 @@ mod monitor_review_tests {
     }
 
     #[test]
+    fn taskstats_layout_check_only_separates_v15() {
+        for version in [1, 8, 13, 14, 16, 17, 18] {
+            assert!(taskstats_layout_matches(version, false), "v{version}");
+            assert!(!taskstats_layout_matches(version, true), "v{version}");
+        }
+        assert!(!taskstats_layout_matches(15, false));
+        assert!(taskstats_layout_matches(15, true));
+    }
+
+    #[test]
+    fn taskstats_reply_with_another_layout_is_not_used() {
+        let query = |version: u16| {
+            let mut reply = vec![0u8; std::mem::size_of::<linux_taskstats::taskstats>()];
+            reply[..2].copy_from_slice(&version.to_ne_bytes());
+            guarded_taskstats_query(|| Ok(TaskStats::from(&reply[..])))
+        };
+        // exactly one of the two layouts is the one this test was built with
+        let (v15, v16) = (query(15), query(16));
+        assert!(matches!(
+            (&v15, &v16),
+            (TaskstatsQuery::LayoutMismatch(15), TaskstatsQuery::Ok(_))
+                | (TaskstatsQuery::Ok(_), TaskstatsQuery::LayoutMismatch(16))
+        ));
+    }
+
+    #[test]
     fn taskstats_disabled_when_every_first_poll_query_fails() {
         let fresh = || BoundMonitorState {
             delayacct: true,
@@ -5616,7 +5642,7 @@ mod monitor_review_tests {
         let mut state = fresh();
         state.delayacct = false;
         assert_eq!(state.fields(), BoundFields::NoDelayacct);
-        state.disable_taskstats();
+        state.disable_taskstats("test");
         assert_eq!(state.fields(), BoundFields::NetworkOnly);
     }
 
@@ -6110,7 +6136,7 @@ mod round3_review_tests {
         state.finish_taskstats_check(5, 2);
         assert_eq!(state.fields(), BoundFields::All);
 
-        state.disable_taskstats();
+        state.disable_taskstats("test");
         for _ in 0..TASKSTATS_REPROBE_POLLS * 3 {
             state.begin_poll();
         }

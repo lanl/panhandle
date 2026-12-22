@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use aya::maps::{MapData, RingBuf};
-use linux_taskstats::{self, TaskStats};
+use linux_taskstats::{self, TaskStats, taskstats};
 use panhandle_common::NetWaitEvent;
 use tokio::io::unix::AsyncFd;
 
@@ -180,7 +180,8 @@ pub struct BoundMonitorState {
     pub taskstats_disabled: bool,
     /// Set once a poll has made at least one taskstats query.
     pub taskstats_checked: bool,
-    /// Set when a query panicked: taskstats is never tried again.
+    /// Set when a query panicked or the struct layout doesn't match: taskstats is never
+    /// tried again.
     pub taskstats_permanently_disabled: bool,
     /// While taskstats is disabled (not permanently), polls left until it's retried.
     pub polls_until_reprobe: u32,
@@ -252,12 +253,11 @@ impl BoundMonitorState {
         }
     }
 
-    /// Stop using taskstats for good (a query panicked).
-    pub fn disable_taskstats(&mut self) {
+    /// Stop using taskstats for good: a query panicked, or the kernel's struct layout
+    /// isn't the one panhandle was built with.
+    pub fn disable_taskstats(&mut self, reason: &str) {
         if !self.taskstats_permanently_disabled {
-            log::warn!(
-                "--bound: taskstats queries fail on this kernel, reporting network waits only"
-            );
+            log::warn!("--bound: {reason}, reporting network waits only");
         }
         self.taskstats_disabled = true;
         self.taskstats_checked = true;
@@ -271,10 +271,30 @@ impl Default for BoundMonitorState {
     }
 }
 
+/// The one `struct taskstats` version whose fields aren't where every other version has
+/// them: v15 inserted each delay's max/min right after its total, and v16 moved them to
+/// the end of the struct.
+const TASKSTATS_INLINE_MAX_MIN_VERSION: u16 = 15;
+
+/// Whether this binary was built with the v15 layout. linux-taskstats generates its
+/// struct from the build host's <linux/taskstats.h>, so this depends on where it was built.
+const BUILT_WITH_INLINE_MAX_MIN: bool = std::mem::offset_of!(taskstats, blkio_count)
+    != std::mem::offset_of!(taskstats, cpu_delay_total) + std::mem::size_of::<u64>();
+
+/// Whether a reply of kernel taskstats version `version` can be read with a struct that
+/// does (`built_inline`) or doesn't have the v15 layout. The other versions only append
+/// fields, so they agree on every field panhandle reads.
+pub fn taskstats_layout_matches(version: u16, built_inline: bool) -> bool {
+    (version == TASKSTATS_INLINE_MAX_MIN_VERSION) == built_inline
+}
+
 /// Outcome of one taskstats query.
 pub enum TaskstatsQuery {
     Ok(Box<TaskStats>),
     Failed,
+    /// The kernel's taskstats version (given) lays the struct out differently from the one
+    /// panhandle was built with, so its fields would be misread. Same for every pid.
+    LayoutMismatch(u16),
     /// The query panicked. linux-taskstats copies a fixed-size struct out of the reply,
     /// which panics if the running kernel's struct is shorter than the one it was built
     /// against; that happens for every pid, so the caller gives up on taskstats.
@@ -285,7 +305,15 @@ pub fn guarded_taskstats_query(
     query: impl FnOnce() -> Result<TaskStats, linux_taskstats::Error>,
 ) -> TaskstatsQuery {
     match catch_unwind_quietly(query) {
-        Ok(Ok(stats)) => TaskstatsQuery::Ok(Box::new(stats)),
+        Ok(Ok(stats)) => {
+            // the first field, at the same place in every version
+            let version = stats.inner().version;
+            if taskstats_layout_matches(version, BUILT_WITH_INLINE_MAX_MIN) {
+                TaskstatsQuery::Ok(Box::new(stats))
+            } else {
+                TaskstatsQuery::LayoutMismatch(version)
+            }
+        }
         Ok(Err(_)) => TaskstatsQuery::Failed,
         Err(_) => TaskstatsQuery::Panicked,
     }
@@ -522,8 +550,15 @@ pub async fn monitor_process_bounds(
                         // this pid only (it may have exited): still report its
                         // network waits, if it has any
                         TaskstatsQuery::Failed => None,
+                        TaskstatsQuery::LayoutMismatch(version) => {
+                            state.disable_taskstats(&format!(
+                                "this kernel's taskstats version {version} has a different \
+                                 struct layout from the kernel headers panhandle was built with"
+                            ));
+                            None
+                        }
                         TaskstatsQuery::Panicked => {
-                            state.disable_taskstats();
+                            state.disable_taskstats("taskstats queries fail on this kernel");
                             None
                         }
                     }

@@ -1,4 +1,4 @@
-.TH PANHANDLE 1 "1 December 2026" "panhandle 1.0.26" "User Commands"
+.TH PANHANDLE 1 "22 December 2026" "panhandle 1.0.27" "User Commands"
 .SH NAME
 panhandle - User activity monitoring
 .SH SYNOPSIS

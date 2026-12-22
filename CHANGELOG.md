@@ -1,13 +1,42 @@
 # CHANGELOG
 
+## v1.0.27
+
+- Fixed: `--bound` could report wrong values when the kernel's `struct taskstats`
+  layout isn't the one panhandle was built with (taskstats version 15 has fields
+  in different places from every other version). It now warns and reports only
+  network waits.
+- `--bound` also counts IPv6 UDP receive waits when `udpv6_recvmsg` is in vmlinux
+  BTF. If IPv6 is built as a module, a warning explains that they can't be
+  counted.
+- `--block-paths` also resolves entries whose target does not exist yet: relative
+  paths are based at panhandle's startup directory, `.`/`..` are normalized, and
+  symlinks (including dangling ones) are followed, so files created later at the
+  resolved path are blocked. A component that can't be inspected (for example, a
+  permission error) is a startup error rather than silently leaving the target
+  unblocked.
+- `--io` identifies files by fdinfo mount ID and inode number, so equal inode
+  numbers on different filesystems are not conflated (two bind mounts of one file
+  count separately).
+- HTTP 408 and 429 responses are retried twice like 5xx, then count as failed
+  deliveries. HTTP client construction fails rather than falling back to a client
+  with a different redirect policy, and local and syslog-only runs don't construct
+  one.
+- All four ring-buffer consumers drain bounded batches, so a continuously readable
+  ring cannot keep a consumer from processing what it drained.
+- CI fails when the committed SBOM doesn't match the locked dependencies
+  (`scripts/check-sbom`), and the opt-in self-hosted live-kernel job is no longer
+  `continue-on-error`.
+- `scripts/verify-functionality` accepts the 4-parameter `tcp_recvmsg` probe,
+  still load-checks the blocking programs when the `bpf` LSM isn't active, and
+  allows more time for the cgroup LSM attach check. It waits for startup instead
+  of sleeping a fixed time in the default execve check, and has new checks for
+  `--block-paths` entries created after startup, cgroup-scoped open-path
+  enforcement, and IPv6 UDP network waits.
+- Updated dependencies.
+
 ## v1.0.26
 
-- `--bound` checks that the kernel's `struct taskstats` layout is the one panhandle
-  was built with. taskstats version 15 has fields in different places from every
-  other version, so a mismatch would report wrong values; now only network waits
-  are reported, with a warning.
-- `scripts/verify-functionality` accepts the 4-parameter `tcp_recvmsg` probe, and
-  still load-checks the blocking programs when the `bpf` LSM isn't active.
 - Changed: `--syscalls execve` now also matches the program being started.
   `--comm-deny cat` stops `cat` from running at all (and scripts whose
   interpreter is listed), not just `cat` launching other programs.
@@ -19,13 +48,6 @@
   the path are now cleared before the lookup.
 - `--block-paths` resolves symlinks at startup (e.g. `/bin/su` also blocks
   `/usr/bin/su`), since the kernel reports the resolved path of the file opened.
-- `--block-paths` now also resolves entries whose target does not exist yet:
-  relative paths are based at panhandle's startup directory, `.`/`..` are
-  normalized, and existing symlinks (including dangling ones) are followed.
-  Files created later at that resolved path are blocked; a missing final
-  component no longer prevents the rest of the path from being normalized.
-  A component that exists but cannot be inspected (for example, a permission
-  error) is a startup error rather than silently leaving the target unblocked.
 - Docs: the man page explains how process names (comm) are matched,
   including symlinked interpreters and directly-run scripts; `--help`
   summarises it.
@@ -50,11 +72,6 @@
   `scripts/lint`. Tests that load the eBPF object skip when creating BPF maps
   isn't permitted (CI's container runs as root but can't), instead of only when
   not root.
-- CI now fails when the committed SBOM differs from `cargo sbom` output for
-  the locked dependencies (`scripts/check-sbom`, normalizing the timestamp,
-  namespace and array order). The opt-in self-hosted live-kernel job is no
-  longer `continue-on-error`, so an enabled job can't report success after
-  `scripts/verify-functionality` fails.
 - Clippy is clean with `-D warnings`: `too_many_arguments` is allowed in the
   workspace `Cargo.toml` rather than on each command line. CI, `scripts/lint`
   and the pre-commit hook also lint the eBPF crate for its BPF target.
@@ -68,11 +85,7 @@
   bytes, renamed threads, symlinks and hard links to a denied program, the
   255-byte `--block-paths` limit, Ctrl-D in bash, failed receives under
   `--bound`, and per-interval `--memory-faults` with a helper that takes real
-  major faults. The default execve event check now waits for startup instead
-  of racing a fixed 500 ms sleep; the option matrix executable is found from
-  Cargo's JSON build messages; and live checks cover `--block-paths` entries
-  created after startup, cgroup-scoped open-path enforcement, and IPv6 UDP
-  network waits.
+  major faults.
 - The option matrix always stops panhandle, even when a case fails or panics,
   instead of leaving it running as root.
 - A unit test checks that the `linux_binprm` offsets read from kernel BTF are
@@ -180,13 +193,6 @@
     its context slot (found from BTF), so it still runs on kernels before
     5.17.
   - Socket and network-wait events have explicit, zeroed padding.
-  - `--bound` also counts IPv6 UDP receive waits when `udpv6_recvmsg` is in
-    vmlinux BTF (including 4-, 5- and 6-argument kernel variants). It is
-    optional, so kernels without IPv6 UDP support do not fail `--bound`; if
-    IPv6 is built as a module, a warning explains that IPv6 UDP waits cannot
-    be counted from vmlinux BTF.
-  - All four ring-buffer consumers drain bounded batches, so a continuously
-    readable ring cannot keep a consumer from processing what it drained.
 - Output:
   - Text output stops at the first NUL in each field, and invalid UTF-8 no
     longer blanks a field.
@@ -197,10 +203,7 @@
   - Syslog keeps one connection open and reconnects with backoff. UDP
     messages are cut at 1800 bytes.
   - HTTP treats any non-2xx response as a failure, and retries connection
-    and request errors, timeouts, 5xx, 408 (request timeout) and 429 (too
-    many requests) twice. HTTP client construction fails rather than
-    falling back to a client with a different redirect policy. Local and
-    syslog-only runs don't construct an HTTP client.
+    and request errors, timeouts and 5xx twice.
   - Usernames are cached (4096 entries, 5-minute expiry).
   - SIGTERM (`systemctl stop`) shuts down cleanly. panhandle exits with an
     error if any monitor or consumer task stops unexpectedly.
@@ -253,9 +256,6 @@
     reported once per poll.
   - Major faults are reported per poll instead of as a lifetime total.
   - `--io` counts unique files by inode.
-  - `--io` identifies files by fdinfo mount ID and inode number, so equal
-    inode numbers on different filesystems are not conflated (two bind
-    mounts of one file count separately).
   - A reused PID no longer inherits the previous process's history.
   - Socket tables are read once per network namespace.
   - Every per-process table is pruned after each successful scan and
@@ -289,8 +289,7 @@
   reports are counted separately.
 - Failed HTTP and syslog sends count as dropped. HTTP redirects are no longer
   followed, connects time out after 2 seconds, and response bodies are capped
-  at 64 KiB. Only a permanent 4xx reply counts as the endpoint being up; 408
-  and 429 exhaust their retries and count as failed deliveries.
+  at 64 KiB. Only a 4xx reply counts as the endpoint being up.
 - Local and UDP syslog writes time out instead of blocking. UDP picks a
   local address in the server's address family.
 - Log text that looks like colour markup (`<red>`) is written unchanged.

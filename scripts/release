@@ -1,19 +1,31 @@
 #!/bin/bash
-# Release script: version bump, changelog, tag, build
+# Release script, in two steps because main only takes pull requests:
+#   1. scripts/release <version>        on a new release-<version> branch: version bump,
+#                                       changelog, man page, SBOM, lint, build, commit
+#   2. scripts/release --tag <version>  once that branch's PR is merged: tag the merged
+#                                       commit on origin/main
+# Neither step pushes anything.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 
-# Usage: ./scripts/release <version> [--dry-run]
-# Example: ./scripts/release 1.0.25
+usage() {
+    echo "Usage: $0 <version> [--dry-run]        prepare the release branch"
+    echo "       $0 --tag <version> [--dry-run]  tag the merged release on origin/main"
+    echo "Example: $0 1.0.25"
+}
 
+MODE=prepare
+if [[ "${1:-}" == "--tag" ]]; then
+    MODE=tag
+    shift
+fi
 VERSION="${1:-}"
 DRY_RUN="${2:-}"
 
-if [[ -z "$VERSION" ]]; then
-    echo "Usage: $0 <version> [--dry-run]"
-    echo "Example: $0 1.0.25"
+if [[ -z "$VERSION" || $# -gt 2 ]] || [[ -n "$DRY_RUN" && "$DRY_RUN" != "--dry-run" ]]; then
+    usage
     exit 1
 fi
 
@@ -24,9 +36,51 @@ if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]]; then
 fi
 
 echo "=== Project root: $PROJECT_ROOT ==="
-echo "=== Releasing version: $VERSION ==="
-
 cd "$PROJECT_ROOT"
+
+git fetch --quiet --tags origin
+if git rev-parse --quiet --verify "refs/tags/v$VERSION" >/dev/null; then
+    echo "Error: tag v$VERSION already exists" >&2
+    exit 1
+fi
+
+if [[ "$MODE" == "tag" ]]; then
+    echo "=== Tagging version: $VERSION ==="
+    VERSION_FILE=panhandle/panhandle/Cargo.toml
+    main_version=$(git show "origin/main:$VERSION_FILE" | sed -n 's/^version = "\(.*\)"$/\1/p' | head -n 1)
+    if [[ "$main_version" != "$VERSION" ]]; then
+        echo "Error: origin/main is at version $main_version, not $VERSION; is the release PR merged?" >&2
+        exit 1
+    fi
+    # the commit on main that set this version, even if others were merged after it
+    commit=$(git log -1 --first-parent -m --format=%H -S"version = \"$VERSION\"" origin/main -- "$VERSION_FILE")
+    if [[ -z "$commit" ]]; then
+        echo "Error: couldn't find the commit on origin/main that set version $VERSION" >&2
+        exit 1
+    fi
+    git log -1 --format='Release commit: %h %s' "$commit"
+    if [[ "$DRY_RUN" == "--dry-run" ]]; then
+        echo "[DRY RUN] Would create git tag v$VERSION on $commit"
+    else
+        git tag -a "v$VERSION" -m "Release v$VERSION" "$commit"
+        echo "Created tag v$VERSION"
+        echo "Run 'git push origin v$VERSION' to publish"
+    fi
+    exit 0
+fi
+
+echo "=== Preparing release: $VERSION ==="
+BRANCH="release-$VERSION"
+if git rev-parse --quiet --verify "refs/heads/$BRANCH" >/dev/null; then
+    echo "Error: branch $BRANCH already exists" >&2
+    exit 1
+fi
+
+# Needed for the SBOM below; checked before anything is changed
+if ! command -v cargo-sbom >/dev/null 2>&1; then
+    echo "Error: cargo-sbom is not installed (cargo install cargo-sbom)" >&2
+    exit 1
+fi
 
 # Check for uncommitted changes
 if [[ -n "$(git status --porcelain)" ]]; then
@@ -39,6 +93,12 @@ if [[ -n "$(git status --porcelain)" ]]; then
             exit 1
         fi
     fi
+fi
+
+if [[ "$DRY_RUN" == "--dry-run" ]]; then
+    echo "[DRY RUN] Would create branch $BRANCH"
+else
+    git switch -c "$BRANCH"
 fi
 
 # Update Cargo.toml version
@@ -78,6 +138,16 @@ else
     echo "Updated man page date to $TODAY and version to $VERSION"
 fi
 
+# Regenerate the SBOM: it includes panhandle's own version, and CI fails if it's stale
+SBOM="$PROJECT_ROOT/panhandle-sbom.spdx"
+if [[ "$DRY_RUN" == "--dry-run" ]]; then
+    echo "[DRY RUN] Would update Cargo.lock and regenerate $SBOM"
+else
+    # cargo metadata writes the new version to Cargo.lock, which check-sbom requires
+    (cd "$PROJECT_ROOT/panhandle" && cargo metadata --format-version 1 >/dev/null && cargo sbom >"$SBOM")
+    "$SCRIPT_DIR/check-sbom"
+fi
+
 # Run linting
 if [[ "$DRY_RUN" != "--dry-run" ]]; then
     echo "=== Running lint checks ==="
@@ -93,16 +163,15 @@ else
     cargo build --release
 fi
 
-# Create git tag
+# Commit the release
 if [[ "$DRY_RUN" == "--dry-run" ]]; then
-    echo "[DRY RUN] Would create git tag v$VERSION"
+    echo "[DRY RUN] Would commit the release on $BRANCH"
+    echo "=== Dry run for $VERSION complete ==="
 else
-    echo "=== Creating git tag ==="
-    git add "$CARGO_TOML" "$PROJECT_ROOT/panhandle/Cargo.lock" "$CHANGELOG" "$MAN_PAGE"
+    echo "=== Committing release ==="
+    git add "$CARGO_TOML" "$PROJECT_ROOT/panhandle/Cargo.lock" "$CHANGELOG" "$MAN_PAGE" "$SBOM"
     git commit -m "v$VERSION: Release version $VERSION"
-    git tag -a "v$VERSION" -m "Release v$VERSION"
-    echo "Created tag v$VERSION"
-    echo "Run 'git push origin v$VERSION' to publish"
+    echo "=== Release $VERSION prepared on $BRANCH ==="
+    echo "Next: git push -u origin $BRANCH, open a PR, and merge it once CI passes."
+    echo "Then: $0 --tag $VERSION"
 fi
-
-echo "=== Release $VERSION complete! ==="

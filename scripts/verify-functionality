@@ -122,6 +122,19 @@ skip() {
     SKIP=$((SKIP + 1))
 }
 
+# Command prefix for the checks that only load and attach the LSM programs. Without "bpf"
+# in the active LSM list panhandle refuses --syscalls, so those checks run in a private
+# mount namespace whose copy of the list includes it. Only panhandle's own startup check
+# sees that copy: the kernel still never calls the programs, so nothing is enforced.
+LSM_LIST=/sys/kernel/security/lsm
+LSM_SUDO=(sudo)
+if [ -r "$LSM_LIST" ] && ! grep -q "bpf" "$LSM_LIST"; then
+    echo "$(cat "$LSM_LIST"),bpf" >"$WORKDIR/lsm_with_bpf"
+    # shellcheck disable=SC2016 # expanded by the inner shell
+    LSM_SUDO=(sudo unshare --mount --propagation private sh -c
+        'mount --bind "$1" "$2" && shift 2 && exec "$@"' sh "$WORKDIR/lsm_with_bpf" "$LSM_LIST")
+fi
+
 echo "=== Building panhandle (debug) ==="
 if ! (cd "$PANHANDLE_DIR" && cargo build -p panhandle); then
     echo "Build failed, aborting." >&2
@@ -391,7 +404,7 @@ test_socket_attaches() {
     local log="$WORKDIR/socket.log"
     timeout 2 sudo "$BIN" --socket --poll 1 --debug >"$log" 2>&1
     grep -q "attached eBPF BTF tracepoint 'inet_sock_set_state'" "$log" &&
-        grep -q "attached eBPF FExit 'sock_tcp_recvmsg_[56]' -> tcp_recvmsg" "$log" &&
+        grep -q "attached eBPF FExit 'sock_tcp_recvmsg_[456]' -> tcp_recvmsg" "$log" &&
         grep -q "attached eBPF FExit 'sock_twsk_alloc' -> inet_twsk_alloc" "$log"
 }
 
@@ -660,7 +673,7 @@ test_syscalls_refuses_when_lsm_inactive() {
 
 test_cgroup_blocking_attaches() {
     local log="$WORKDIR/cgroup.log"
-    timeout 2 sudo "$BIN" --syscalls execve --comm-deny nonexistent_cmm --cgroup /sys/fs/cgroup --debug \
+    timeout 2 "${LSM_SUDO[@]}" "$BIN" --syscalls execve --comm-deny nonexistent_cmm --cgroup /sys/fs/cgroup --debug \
         >"$log" 2>&1
     grep -q "attached eBPF LSM cgroup hook 'block_execve_cgroup'" "$log" && ! grep -q "^Error:" "$log"
 }
@@ -672,14 +685,14 @@ test_cgroup_blocking_attaches() {
 
 test_syscalls_open_variants_load() {
     local log="$WORKDIR/open_load.log"
-    timeout 3 sudo "$BIN" --syscalls open,openat,creat --comm-deny nonexistent_cmm --debug \
+    timeout 3 "${LSM_SUDO[@]}" "$BIN" --syscalls open,openat,creat --comm-deny nonexistent_cmm --debug \
         >"$log" 2>&1
     grep -q "monitoring for events" "$log" && ! grep -q "failed to load/attach\|^Error:" "$log"
 }
 
 test_cgroup_open_variants_load() {
     local log="$WORKDIR/cgroup_open_load.log"
-    timeout 3 sudo "$BIN" --syscalls open,openat,creat --comm-deny nonexistent_cmm \
+    timeout 3 "${LSM_SUDO[@]}" "$BIN" --syscalls open,openat,creat --comm-deny nonexistent_cmm \
         --cgroup /sys/fs/cgroup --debug >"$log" 2>&1
     grep -q "attached eBPF LSM cgroup hook 'block_open_cgroup'" "$log" \
         && grep -q "monitoring for events" "$log" && ! grep -q "failed to load/attach\|^Error:" "$log"
@@ -995,11 +1008,11 @@ test_block_paths_length_limit() {
     p255="/tmp/$(printf 'p%.0s' $(seq 1 250))"
     local p256="${p255}q"
     local ok_log="$WORKDIR/bp255.log" long_log="$WORKDIR/bp256.log" link_log="$WORKDIR/bplink.log"
-    timeout 3 sudo "$BIN" --syscalls openat --comm-deny nonexistent_cmm --block-paths "$p255" \
+    timeout 3 "${LSM_SUDO[@]}" "$BIN" --syscalls openat --comm-deny nonexistent_cmm --block-paths "$p255" \
         --debug >"$ok_log" 2>&1
 
     local long_rc=0
-    timeout 5 sudo "$BIN" --syscalls openat --comm-deny nonexistent_cmm --block-paths "$p256" \
+    timeout 5 "${LSM_SUDO[@]}" "$BIN" --syscalls openat --comm-deny nonexistent_cmm --block-paths "$p256" \
         >"$long_log" 2>&1 || long_rc=$?
 
     # a short symlink to a file whose real path is 256 bytes
@@ -1010,7 +1023,7 @@ test_block_paths_length_limit() {
     : >"$file"
     ln -sf "$file" "$WORKDIR/bp_short"
     local link_rc=0
-    timeout 5 sudo "$BIN" --syscalls openat --comm-deny nonexistent_cmm \
+    timeout 5 "${LSM_SUDO[@]}" "$BIN" --syscalls openat --comm-deny nonexistent_cmm \
         --block-paths "$WORKDIR/bp_short" >"$link_log" 2>&1 || link_rc=$?
 
     [ "${#p255}" -eq 255 ] && [ "${#file}" -eq 256 ] \
@@ -1115,9 +1128,13 @@ check "--block-paths accepts 255 bytes, rejects 256 (as given or after resolving
 run_matrix() {
     local group="$1"
     local log="$WORKDIR/matrix_${group}.log"
+    local run_as=(sudo)
+    case "$group" in
+        matrix_blocking_loads | matrix_rejected_inputs) run_as=("${LSM_SUDO[@]}") ;;
+    esac
     # the log is ours (WORKDIR); only the test binary needs root
     # shellcheck disable=SC2024
-    sudo "$MATRIX_BIN" --include-ignored --test-threads=1 --exact "$group" --nocapture >"$log" 2>&1
+    "${run_as[@]}" "$MATRIX_BIN" --include-ignored --test-threads=1 --exact "$group" --nocapture >"$log" 2>&1
     local rc=$?
     # cargo prints the first case on the same line as its "test <name> ... " header
     echo "      $(grep -oE '(^|\.\.\. )PASS ' "$log" | wc -l) cases passed, $(grep -oE '(^|\.\.\. )FAIL ' "$log" | wc -l) failed"

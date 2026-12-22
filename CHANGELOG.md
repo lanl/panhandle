@@ -2,6 +2,12 @@
 
 ## v1.0.26
 
+- `--bound` checks that the kernel's `struct taskstats` layout is the one panhandle
+  was built with. taskstats version 15 has fields in different places from every
+  other version, so a mismatch would report wrong values; now only network waits
+  are reported, with a warning.
+- `scripts/verify-functionality` accepts the 4-parameter `tcp_recvmsg` probe, and
+  still load-checks the blocking programs when the `bpf` LSM isn't active.
 - Changed: `--syscalls execve` now also matches the program being started.
   `--comm-deny cat` stops `cat` from running at all (and scripts whose
   interpreter is listed), not just `cat` launching other programs.

@@ -83,8 +83,10 @@ cargo docs-rs
 # Install git hooks for automatic pre-commit/pre-push checks
 ./scripts/install-hooks
 
-# Create a release (version bump, changelog, tag, build)
-./scripts/release <version>   # e.g. 1.0.27
+# Prepare a release branch (version bump, changelog, man page, SBOM, build)
+./scripts/release <version>         # e.g. 1.0.28
+# After its PR is merged, tag the release commit on main
+./scripts/release --tag <version>
 ```
 
 ## Cross-compiling on macOS

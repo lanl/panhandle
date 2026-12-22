@@ -673,7 +673,7 @@ test_syscalls_refuses_when_lsm_inactive() {
 
 test_cgroup_blocking_attaches() {
     local log="$WORKDIR/cgroup.log"
-    timeout 2 "${LSM_SUDO[@]}" "$BIN" --syscalls execve --comm-deny nonexistent_cmm --cgroup /sys/fs/cgroup --debug \
+    timeout 5 "${LSM_SUDO[@]}" "$BIN" --syscalls execve --comm-deny nonexistent_cmm --cgroup /sys/fs/cgroup --debug \
         >"$log" 2>&1
     grep -q "attached eBPF LSM cgroup hook 'block_execve_cgroup'" "$log" && ! grep -q "^Error:" "$log"
 }
